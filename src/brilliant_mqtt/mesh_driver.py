@@ -157,8 +157,14 @@ class MeshDriver:
                     if lane.worker is not None and not lane.revoking:
                         lane.revoking = True
                         lane.worker.cancel()
-                elif not owner.active and lane.worker is not None:
-                    lane.worker.cancel()
+                elif not owner.active:
+                    if lane.worker is not None:
+                        lane.worker.cancel()
+                    else:
+                        self._cancel_timer(lane)
+                        lane.idle.set()
+                        if self._lanes.get(owner) is lane:
+                            self._lanes.pop(owner)
             elif isinstance(effect, CancelExpiry):
                 if lane.window == effect.window:
                     self._cancel_timer(lane)

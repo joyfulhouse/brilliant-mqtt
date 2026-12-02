@@ -849,3 +849,39 @@ run and the test-only typing correction remain visible in separate artifacts.
 Fresh internal SPEC then QUALITY, generated shipping and later authorized
 external review remain controller-owned. Refs #225; live response/CPU acceptance
 and issues #225/#232 remain open.
+
+### Round Six Exact Inactive Lane Cleanup
+
+Fresh SPEC found one remaining lifecycle gap at `25b5a5f`: a disabled
+intermediate generation could allocate a publication lane without a worker.
+Two or three actual inline foreign reconnect hooks then revoked that owner,
+but no worker completion callback existed to release its lane. The retained
+removed ID incorrectly kept a later genuine 256-ID inventory disabled/offline.
+
+The existing driver `RevokeEffects` branch now cancels the timer, signals idle
+and removes the exact inactive owner/lane when neither a worker nor a pending
+child remains. Existing child cancellation, bounded joins and worker completion
+cleanup retain their paths. Capacity accounting and owner/ticket authority do
+not change; no new map, stamp, native read, polling or retry is introduced.
+
+The typed `test_mesh_round6_lane_cleanup.py` ports all 12 independent SPEC
+cases, three fitting-256 cases and two exact-ticket completion cases, plus
+four real lifecycle controls. Before runtime edits, its 21 cases reproduced
+seven semantic failures with 14 controls passing; the 17 unchanged original
+executions reproduced six semantic failures with 11 passes. The controls
+cover one/two/three actual hooks, accepted null/config and route cleanup,
+every inactive lane, fitting-256 online recovery, exact ticket return without
+rearm, later trusted OFF, timer/worker cancellation and zero extra reads or
+native starts. Originals and baseline RED evidence remain immutable.
+
+Validation uses only new `pr297-r5fix-specfix-*` artifacts: 2,086 affected
+passes across 74 files, preserving every prior 2,065 node; exact historical
+148; 76 original executions (including the five existing frozen-parent
+controls); and the prior 166 correction executions. Root Ruff, format and
+strict mypy pass. Existing tests, including all three approved stimulus
+adaptations, are unchanged in this correction. The 75 historical mapping rows,
+16 baseline hashes, 33 schedule groups, 28 frozen hashes and prior case sets
+remain preserved. Fresh execution logs and archive/hash audits are identified
+separately in the handoff. Source-only completion leaves SPEC recheck, fresh
+QUALITY and generated shipping with the controller; issues #225/#232 and live
+physical response/CPU acceptance remain open.
