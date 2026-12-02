@@ -788,3 +788,64 @@ Root Ruff, format and strict mypy pass; 75 mapping rows, 16 baseline digests,
 33 schedule groups and prior hashes remain preserved. New evidence uses only
 `pr297-r4fix-specfix2-*`. Fresh spec/quality and payload/shipping gates remain
 controller-owned; this is source completion only.
+
+### Focused Round Five Continuation
+
+At frozen source `7f282dbb8190ea97b9c39f073e1596d3d1ff3c72`, the eight
+permanent ports and unchanged final Astra/Kimi probes each reproduce five
+semantic failures and three passing controls on both source and old payload.
+All four initial RED XMLs, original probes/reports and their controller hashes
+remain unchanged under unique `pr297-r5fix-*` evidence. Runtime edits begin
+only after the controller RED milestone. Payload rebuilding remains separate.
+
+Missing bindings now require the existing reliable per-PID capture scope.
+Copied unmarked/duplicate masks retain safe known-owner metadata handling but
+cannot create an owner, route or capacity obligation. Push capacity counts
+only reliable positive PID reports present in the mirror, with at most 257
+mask IDs inspected before overflow is known. An oversized unmarked mirror
+does not establish inventory; complete oversize reads and explicit positive
+oversize reports still disable admission before extracting fields.
+
+Capacity retirement validates its existing lifecycle generation and current
+binding. It folds absence before revoking waiting work, restores a binding if
+retirement was refused, and lets the next generation's ordinary fanout carry
+unfinished absence. Existing generation replacement and allocator paths retain
+exact outstanding-ticket holds. No new stamp type, owner authority, history,
+map, native read, polling or retry loop is introduced. Accepted tombstones with
+unfinished forget re-enter the existing serialized routing worker on the next
+ordinary poll, without republishing accepted bytes. Warm readiness survives a
+fenced fitting read only when its entire membership remains represented by
+live owners with no retirement; missing first sightings remain offline.
+
+Two typed permanent modules add 28 cases: all eight final probe cases, copied
+oversize and absent/deleted/unreliable-mask controls, safe known metadata,
+finite one/two/three foreign hooks, held-null ordering through cleanup/online,
+removed/reappearing fitting membership, interrupted retired absence, and exact
+outstanding-ticket completion across removal/replacement. Checks cover actual
+retained null/config bytes, subscriptions, routing indexes, driver lanes,
+read counts and fake-native starts. They do not establish physical actuation.
+
+Three existing stimuli were narrowly adapted with explicit coordinator approval;
+their case IDs and every original assertion remain. First-push leadership and
+reacquisition now use explicit positive PID notifications instead of unmarked
+mirrors, preserving publication counts, identity and obsolete-child joins.
+The oversize preflight uses 257 validated positive IDs, a poison 258th ID,
+poison field access and poison mirror iteration. Its former zero-mask-ID
+inspection assumption conflicts with positive admission and is replaced by
+exactly one bounded pass of 257 IDs. Instrumented owner creation and routing
+requests plus the before-disable snapshot reject transient owners/routes,
+field copies and native starts. The original capacity-disable, admission-open
+and no-fatal assertions remain. No production exception or skip was added.
+
+Source validation passes 2,065 affected cases across 73 files (all prior 2,037
+nodes plus 28), exact historical 148, 59 unchanged original executions and the
+prior 166 correction executions. The external total retains five intentional
+frozen-parent controls; counts overlap. All 68 prior round-four cases, 75
+byte-identical mapping rows, 16 baseline hashes, 33 schedule groups and 28
+frozen artifact hashes remain. Root Ruff/format and strict mypy are required;
+the final handoff names their fresh logs and distinguishes runs from archive
+audits. Initial implementation/control failures, the pre-adaptation affected
+run and the test-only typing correction remain visible in separate artifacts.
+Fresh internal SPEC then QUALITY, generated shipping and later authorized
+external review remain controller-owned. Refs #225; live response/CPU acceptance
+and issues #225/#232 remain open.

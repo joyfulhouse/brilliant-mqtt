@@ -19,6 +19,7 @@ Two independent optimizations are proven here:
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -28,6 +29,7 @@ from brilliant_mqtt.bridge import Bridge
 from brilliant_mqtt.bus import RpcBusAdapter
 from brilliant_mqtt.model import BrilliantDevice, Variable
 from tests.fakes import FakeMqtt
+from tests.test_mesh_bus_ingress import ObserverBase, delta
 
 _MESH_DEVICE_ID = "ble_mesh"
 _OWN_DEVICE_ID = "own-device"
@@ -200,7 +202,18 @@ class TestLeadershipTransitionAdmitsFirstPush:
         leader.is_leader = True
         assert bridge.mesh_registry is not None
         bridge.mesh_registry.acquire()
-        adapter._dispatch_raw_device(_raw_snapshot(_MESH_DEVICE_ID, "leader"))
+        raw = _raw_snapshot(_MESH_DEVICE_ID, "leader")
+        observer_cls = bus_mod._make_observer_class(ObserverBase)
+        observer = observer_cls(
+            asyncio.get_running_loop(), adapter._dispatch_raw_device, lambda: None
+        )
+        await observer.handle_notification(
+            SimpleNamespace(
+                updated_device=raw,
+                deleted=False,
+                modified_peripherals=[delta(pid, "on", "intensity") for pid in raw.peripherals],
+            )
+        )
         await asyncio.gather(*adapter._pending_tasks)
 
         # Mesh ingress owns primitive fields; the bridge receives only metadata.

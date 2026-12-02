@@ -229,7 +229,13 @@ class MeshRegistry:
                     return
             if not current or boundary.sequence < self.bus.mesh_creation_floor:
                 if current:
-                    self.inventory_ready = False
+                    self.inventory_ready = (
+                        self.inventory_ready
+                        and not self.disabled
+                        and not self._retired
+                        and ids == frozenset(self._bindings)
+                        and all(self.live(owner) for owner in self.owners)
+                    )
                     self.changed()
                 # Readiness/creation may be fenced while independent field
                 # omissions still precede their own watermarks on known owners.
@@ -266,18 +272,36 @@ class MeshRegistry:
         self.bus.revoke_mesh_waiting()
         # The read orders capacity; disabling now must retire newer bindings too.
         retirement = self.bus.reserve_mesh_boundary("capacity_disable")
-        # Retired owners can publish their own unknown document and finish exact
-        # cleanup while command/field admission remains closed.
-        for pid, binding in tuple(self._bindings.items()):
-            owner = binding.owner
-            self._bindings.pop(pid)
-            self._retired[pid] = owner
-            self._release_native_listener(owner)
-            self.revoked(owner)
-            self.dispatch(owner, RetireAbsent(self.envelope(owner, retirement)))
-            self.removed(owner)
+        self._retire_capacity(retirement)
         self.bus.advance_mesh_creation_floor(boundary)
         self.changed()
+
+    def _retire_capacity(self, boundary: CaptureProvenance) -> None:
+        # A newer generation's existing fanout owns any deferred retirement.
+        if boundary.source_generation != self.bus.capture_generation:
+            return
+        # Retired owners can publish their own unknown document and finish exact
+        # cleanup while command/field admission remains closed.
+        for pid, binding in tuple(self._bindings.items()) if self.disabled else ():
+            owner = binding.owner
+            if self._bindings.get(pid) is not binding or not self.bus.mesh_owner_live(owner):
+                continue
+            self._bindings.pop(pid)
+            self._retired[pid] = owner
+            self.dispatch(owner, RetireAbsent(self.envelope(owner, boundary)))
+            if not owner.retired:
+                if self._retired.get(pid) is owner:
+                    self._retired.pop(pid)
+                    self._bindings[pid] = binding
+                return
+            self._release_native_listener(owner)
+            self.revoked(owner)
+            self.removed(owner)
+        for owner in tuple(self._retired.values()):
+            if not owner.retired and self.live(owner, publication=True):
+                self.dispatch(owner, RetireAbsent(self.envelope(owner, boundary)))
+                if owner.retired:
+                    self.removed(owner)
 
     def _absence(self, binding: _Binding, boundary: CaptureProvenance) -> None:
         owner = binding.owner
@@ -359,6 +383,8 @@ class MeshRegistry:
             return
         binding = self._bindings.get(pid)
         if binding is None:
+            if not event.capture.reliable:
+                return
             if boundary.sequence < self.bus.mesh_creation_floor:
                 return
             records = set(self._bindings) | set(self._retired) | self.retained_ids()
@@ -488,7 +514,7 @@ class MeshRegistry:
     def _generation(self, boundary: CaptureProvenance) -> None:
         if boundary.source_generation != self.bus.capture_generation:
             return
-        self.bus.revoke_mesh_waiting()
+        retired = tuple(self._retired.items())
         for pid, binding in tuple(self._bindings.items()):
             old = binding.owner
             if old.generation == boundary.source_generation:
@@ -498,8 +524,17 @@ class MeshRegistry:
             self._bindings[pid] = _Binding(successor, boundary.sequence, boundary.sequence)
             self.effects(successor, (WakePublication(successor),))
         # Keep unfinished routing cleanup, without reviving old state/admission.
-        for owner in tuple(self._retired.values()):
+        for pid, owner in retired:
+            unfinished = owner.view.ordinary_debt is not None or owner.view.terminal is not None
             self._revoke(owner, boundary)
+            if unfinished and self._retired.get(pid) is owner:
+                successor = self._new(owner.metadata, boundary, replaced=True)
+                self._retired[pid] = successor
+        if self.disabled or any(not owner.retired for owner in self._retired.values()):
+            self._retire_capacity(self.bus.reserve_mesh_boundary("capacity_disable"))
+        # Revocation can publish another foreign generation. Fold current
+        # retirement first; its successor fanout carries unfinished absence.
+        self.bus.revoke_mesh_waiting()
 
     def finish_retired(self, owner: MeshSettlement) -> None:
         pid = owner.metadata.peripheral_id

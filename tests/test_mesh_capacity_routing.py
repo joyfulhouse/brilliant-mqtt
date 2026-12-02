@@ -320,21 +320,95 @@ async def test_cold_overflow_offline_precedes_read_without_blocking_heartbeat_th
 
 async def test_oversized_push_counts_before_copying_masks_or_fields(
     connected: Connected,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
+
+    from brilliant_mqtt.mesh_routing import DesiredTopic
+    from brilliant_mqtt.mesh_settlement import MeshSettlement
+    from brilliant_mqtt.mesh_settlement_types import MeshMetadata
+    from brilliant_mqtt.model import CaptureProvenance
 
     class PoisonMask:
         @property
         def peripheral_id(self) -> str:
             raise AssertionError("overflow must preflight before copying mask IDs")
 
+    class PositiveInventory(dict[str, _RawPeripheral]):
+        def __iter__(self) -> Iterator[str]:
+            raise AssertionError("overflow must not enumerate the copied mirror")
+
+        def __getitem__(self, key: str) -> _RawPeripheral:
+            raise AssertionError("overflow must preflight before field extraction")
+
+    inspected = 0
+
+    class PositiveMask:
+        deleted = False
+        modified_variables: tuple[()] = ()
+        deleted_variables: tuple[()] = ()
+
+        def __init__(self, pid: str) -> None:
+            self.pid = pid
+
+        @property
+        def peripheral_id(self) -> str:
+            nonlocal inspected
+            inspected += 1
+            return self.pid
+
     rig = connected
-    rig.raw.peripherals = CountOnlyInventory()
+    registry = rig.bridge.mesh_registry
+    assert registry is not None
+    owners_before = registry.owners
+    routes_before = dict(rig.bridge._mesh_route_owners)
+    commands_before = dict(rig.bridge._by_cmd_topic)
+    topics_before = set(rig.bridge._mesh_routing.records)
+    subscriptions_before = set(rig.bridge._subscribed)
+    created: list[MeshSettlement] = []
+    new_routes: list[str] = []
+    disable_calls = 0
+    new, request, disable = registry._new, rig.bridge._mesh_routing.request, registry._disable
+    registry_before = registry
+
+    def record_owner(
+        metadata: MeshMetadata, boundary: CaptureProvenance, *, replaced: bool = False
+    ) -> MeshSettlement:
+        owner = new(metadata, boundary, replaced=replaced)
+        created.append(owner)
+        return owner
+
+    def record_route(
+        topic: str, desired: DesiredTopic, *, force: bool = False, revoke: bool = False
+    ) -> asyncio.Task[None]:
+        if topic not in topics_before or (
+            desired.membership is True and topic not in subscriptions_before
+        ):
+            new_routes.append(topic)
+        return request(topic, desired, force=force, revoke=revoke)
+
+    def before_disable(boundary: CaptureProvenance) -> None:
+        nonlocal disable_calls
+        disable_calls += 1
+        assert not created and not new_routes
+        assert registry_before.owners == owners_before
+        assert rig.bridge._mesh_route_owners == routes_before
+        assert rig.bridge._by_cmd_topic == commands_before
+        assert set(rig.bridge._mesh_routing.records) == topics_before
+        assert set(rig.bridge._subscribed) == subscriptions_before
+        assert not rig.harness.write_starts
+        disable(boundary)
+
+    monkeypatch.setattr(registry, "_new", record_owner)
+    monkeypatch.setattr(registry, "_disable", before_disable)
+    monkeypatch.setattr(rig.bridge._mesh_routing, "request", record_route)
+    rig.raw.peripherals = PositiveInventory((f"positive-{i}", _RawPeripheral()) for i in range(257))
     await rig.harness.observers[0].handle_notification(
         SimpleNamespace(
             updated_device=rig.raw,
             deleted=False,
-            modified_peripherals=[PoisonMask()],
+            modified_peripherals=[PositiveMask(f"positive-{i}") for i in range(257)]
+            + [PoisonMask()],
         )
     )
     registry = rig.bridge.mesh_registry
@@ -343,6 +417,9 @@ async def test_oversized_push_counts_before_copying_masks_or_fields(
     assert registry.disabled
     assert rig.adapter.mesh_admission_open
     assert not rig.adapter.consume_mesh_fatal()
+    assert inspected == 257
+    assert not rig.harness.write_starts
+    assert disable_calls == 1 and not created and not new_routes
 
 
 async def test_withdrawn_pending_topics_share_capacity_with_next_acquisition(

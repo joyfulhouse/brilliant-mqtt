@@ -23,6 +23,7 @@ from brilliant_mqtt.mesh_settlement_types import (
 from brilliant_mqtt.model import CaptureProvenance, PrimitiveCapture, PrimitiveField
 from tests.fakes import FakeClock, FakeMqtt, FakeSleeper, _RawDevice
 from tests.mesh_regression_support import turns
+from tests.test_mesh_bus_ingress import delta, notify
 from tests.test_mesh_registry import registry_rig as registry_rig
 
 
@@ -442,7 +443,7 @@ async def test_reacquisition_joins_obsolete_child_before_new_owner_attempt(
         old = registry.current("load")
         registry.close()
         registry.acquire()
-        adapter._dispatch_raw_device(raw)
+        await notify(adapter, raw, [delta("load", "on")])
         new = registry.current("load")
         assert new is not None and new is not old
         await turns(40)

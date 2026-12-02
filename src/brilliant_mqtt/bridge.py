@@ -471,6 +471,7 @@ class Bridge:
                         or (record.worker is not None and not record.worker.done())
                         or (record.applied is None and not desired.forget)
                         or record.applied is desired
+                        and not desired.forget
                     ):
                         continue
                     if desired.payload is not None and not desired.forget:
