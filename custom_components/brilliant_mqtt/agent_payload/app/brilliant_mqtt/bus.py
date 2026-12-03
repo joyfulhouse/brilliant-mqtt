@@ -307,7 +307,9 @@ class _NotificationDevice:
     deleted: bool
 
 
-def _notification_masks(notification: Any) -> tuple[_PeripheralMask, ...] | None:
+def _notification_masks(
+    notification: Any, *, limit: int | None = None
+) -> tuple[_PeripheralMask, ...] | None:
     """Copy only names/deletion flags, never unvalidated delta values."""
     modified = getattr(notification, "modified_peripherals", None)
     if not isinstance(modified, (list, tuple)):
@@ -315,6 +317,9 @@ def _notification_masks(notification: Any) -> tuple[_PeripheralMask, ...] | None
     result: list[_PeripheralMask] = []
     seen: set[str] = set()
     for peripheral in modified:
+        # One extra explicit PID is sufficient to prove capacity overflow.
+        if limit is not None and len(result) > limit:
+            break
         pid = getattr(peripheral, "peripheral_id", None)
         if not isinstance(pid, str) or not pid or pid in seen:
             return None
@@ -556,19 +561,14 @@ def _make_observer_class(base: Any) -> Any:
                     # Not a device we bridge (own panel or configured extra).
                     return
                 peripherals = getattr(updated, "peripherals", None)
-                modified = getattr(notification, "modified_peripherals", None)
-                bounded_masks = updated.id != "ble_mesh" or (
-                    (peripherals is None or len(peripherals) <= MESH_RECORD_LIMIT)
-                    and (
-                        not isinstance(modified, (list, tuple))
-                        or len(modified) <= MESH_RECORD_LIMIT
-                    )
-                )
                 self._dispatch(
                     _NotificationDevice(
                         updated.id,
                         peripherals,
-                        _notification_masks(notification) if bounded_masks else None,
+                        _notification_masks(
+                            notification,
+                            limit=MESH_RECORD_LIMIT if updated.id == "ble_mesh" else None,
+                        ),
                         getattr(notification, "deleted", False) is True,
                     )
                 )
@@ -1469,9 +1469,20 @@ class RpcBusAdapter:
         masks: tuple[_PeripheralMask, ...] | None = getattr(raw_device, "masks", None)
         if peripherals is None:
             return
-        count = len(peripherals)
+        count = (
+            sum(
+                not mask.deleted and mask.reliable and mask.peripheral_id in peripherals
+                for mask in masks
+            )
+            if masks is not None
+            else 0
+        )
         if count > MESH_RECORD_LIMIT:
             self._mesh_control(MeshInventory(push_boundary(), None, count))
+            return
+        # An oversized copied mirror has no inventory authority. Explicit
+        # bounded deltas remain useful without enumerating unrelated entries.
+        if masks is None and len(peripherals) > MESH_RECORD_LIMIT:
             return
         candidates = (
             tuple((mask.peripheral_id, mask) for mask in masks)

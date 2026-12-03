@@ -116,6 +116,7 @@ class MeshRouting:
             self._withdrawn.discard(topic)
         if (
             not force
+            and not record.desired.forget
             and record.applied is record.desired
             and record.worker is not None
             and record.worker.done()
