@@ -29,7 +29,7 @@ from custom_components.brilliant_mqtt.const import (
 )
 from custom_components.brilliant_mqtt.fleet_manager import FleetManager
 from custom_components.brilliant_mqtt.manager import PanelManager
-from custom_components.brilliant_mqtt.shell import PanelShell, _LegacyAsyncsshShell
+from custom_components.brilliant_mqtt.shell import AsyncsshShell, PanelShell
 from custom_components.brilliant_mqtt.update import AgentUpdate
 from tests.fakes import FakeShell
 from tests.test_fleet_manager import _fleet_entry, _noop_setup, _panel
@@ -92,18 +92,19 @@ class _Connection:
 class _UploadingShell(FakeShell):
     """Use real upload operations; emulate only remote SSH and shell responses."""
 
-    def __init__(self, label: str, timeline: list[str], gate: asyncio.Event | None) -> None:
-        super().__init__(connect_gate=gate)
+    def __init__(
+        self, label: str, timeline: list[str], gate: asyncio.Event | None, pin: str
+    ) -> None:
+        super().__init__(connect_gate=gate, pinned=pin)
         self.label, self.timeline = label, timeline
         self.sftp = _SFTP()
-        self.transport = _LegacyAsyncsshShell("panel.example", "test", None)
+        self.transport = AsyncsshShell(f"{label}.example.com", "test", pin)
         self.transport._conn = cast(asyncssh.SSHClientConnection, _Connection(self.sftp))
 
     async def connect(self) -> None:
         self.timeline.append(f"{self.label}:connect")
         await super().connect()
-        async with asyncio.timeout(2):
-            await asyncio.sleep(0)
+        await asyncio.sleep(0)
 
     async def put_bytes(self, data: bytes, remote_path: str, mode: int) -> None:
         await self.transport.put_bytes(data, remote_path, mode)
@@ -147,10 +148,6 @@ async def test_concurrent_installs_queue_without_starving_connects(
 ) -> None:
     first_connect = asyncio.Event()
     timeline: list[str] = []
-    shells = [
-        _UploadingShell(f"panel-{index}", timeline, first_connect if index == 0 else None)
-        for index in range(panel_count)
-    ]
     panels = []
     for index in range(panel_count):
         panel = _panel(
@@ -172,6 +169,15 @@ async def test_concurrent_installs_queue_without_starving_connects(
                 ),
             )
         )
+    shells = [
+        _UploadingShell(
+            f"panel-{index}",
+            timeline,
+            first_connect if index == 0 else None,
+            str(panel.data[CONF_SSH_HOST_KEY]),
+        )
+        for index, panel in enumerate(panels)
+    ]
     entry = _fleet_entry(*panels)
     entry.add_to_hass(hass)
     hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_SCENE_PANEL: "panel-0"})
@@ -217,6 +223,7 @@ async def test_concurrent_installs_queue_without_starving_connects(
             resume = threading.Event()
             walk_gates.append(resume)
             loop.call_soon_threadsafe(walks.put_nowait, resume)
+            # The worker's handoff deadline bounds the independent fake connect.
             assert resume.wait(3), "fake connect could not run during payload tree walk"
         return listdir(path)
 
@@ -227,8 +234,7 @@ async def test_concurrent_installs_queue_without_starving_connects(
         for _ in range(panel_count):
             resume = await walks.get()
             try:
-                async with asyncio.timeout(2):
-                    await asyncio.sleep(0)
+                await asyncio.sleep(0)
             finally:
                 resume.set()
 
