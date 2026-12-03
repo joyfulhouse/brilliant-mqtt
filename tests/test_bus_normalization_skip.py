@@ -19,6 +19,7 @@ Two independent optimizations are proven here:
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -28,6 +29,7 @@ from brilliant_mqtt.bridge import Bridge
 from brilliant_mqtt.bus import RpcBusAdapter
 from brilliant_mqtt.model import BrilliantDevice, Variable
 from tests.fakes import FakeMqtt
+from tests.test_mesh_bus_ingress import ObserverBase, delta
 
 _MESH_DEVICE_ID = "ble_mesh"
 _OWN_DEVICE_ID = "own-device"
@@ -122,8 +124,12 @@ class _Leader:
 
 
 def _mesh_state_publishes(mqtt: FakeMqtt) -> list[str]:
-    """Topics published under the mesh namespace (the gated data output)."""
-    return [topic for topic, _payload, _retain in mqtt.published if topic.startswith("brilliant/")]
+    """State topics published under the mesh namespace (the gated data output)."""
+    return [
+        topic
+        for topic, _payload, _retain in mqtt.published
+        if topic.startswith("brilliant/") and topic.endswith("/state")
+    ]
 
 
 class TestMeshStandbySkipsNormalization:
@@ -179,7 +185,7 @@ class TestLeadershipTransitionAdmitsFirstPush:
         mqtt = FakeMqtt()
         leader = _Leader(is_leader=False)
 
-        Bridge(
+        bridge = Bridge(
             adapter,
             mqtt,
             "mesh",
@@ -194,11 +200,25 @@ class TestLeadershipTransitionAdmitsFirstPush:
 
         # Leadership acquired: the VERY NEXT push must be admitted and delivered.
         leader.is_leader = True
-        adapter._dispatch_raw_device(_raw_snapshot(_MESH_DEVICE_ID, "leader"))
+        assert bridge.mesh_registry is not None
+        bridge.mesh_registry.acquire()
+        raw = _raw_snapshot(_MESH_DEVICE_ID, "leader")
+        observer_cls = bus_mod._make_observer_class(ObserverBase)
+        observer = observer_cls(
+            asyncio.get_running_loop(), adapter._dispatch_raw_device, lambda: None
+        )
+        await observer.handle_notification(
+            SimpleNamespace(
+                updated_device=raw,
+                deleted=False,
+                modified_peripherals=[delta(pid, "on", "intensity") for pid in raw.peripherals],
+            )
+        )
         await asyncio.gather(*adapter._pending_tasks)
 
-        assert counters.normalizations == _N_PERIPHERALS
-        assert counters.variables == _N_PERIPHERALS * _N_VARIABLES
+        # Mesh ingress owns primitive fields; the bridge receives only metadata.
+        assert counters.normalizations == 0
+        assert counters.variables == 0
         assert len(_mesh_state_publishes(mqtt)) == _N_PERIPHERALS
 
 
