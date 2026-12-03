@@ -3,32 +3,36 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import os
+import tarfile
 import threading
-import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import asyncssh
 import pytest
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.brilliant_mqtt.const import CONF_PANEL, DOMAIN
-from custom_components.brilliant_mqtt.entry_data import LegacyPanelStore
-from custom_components.brilliant_mqtt.fleet_manager import (
-    _shared_ssh_lock,
-    legacy_fleet_config,
+from custom_components.brilliant_mqtt.const import (
+    COMPONENT_BRIDGE,
+    CONF_COMPONENTS,
+    CONF_IDENTITY_FINGERPRINT,
+    CONF_SCENE_PANEL,
+    CONF_SSH_HOST_KEY,
 )
+from custom_components.brilliant_mqtt.fleet_manager import FleetManager
 from custom_components.brilliant_mqtt.manager import PanelManager
 from custom_components.brilliant_mqtt.shell import PanelShell, _LegacyAsyncsshShell
 from custom_components.brilliant_mqtt.update import AgentUpdate
 from tests.fakes import FakeShell
-from tests.test_init import ENTRY_DATA
+from tests.test_fleet_manager import _fleet_entry, _noop_setup, _panel
 
 
 class _RemoteFile:
@@ -96,12 +100,10 @@ class _UploadingShell(FakeShell):
         self.transport._conn = cast(asyncssh.SSHClientConnection, _Connection(self.sftp))
 
     async def connect(self) -> None:
-        started = time.monotonic()
         self.timeline.append(f"{self.label}:connect")
         await super().connect()
-        await asyncio.sleep(0)
-        if time.monotonic() - started > 1:
-            raise OSError("fake connect deadline exceeded")
+        async with asyncio.timeout(2):
+            await asyncio.sleep(0)
 
     async def put_bytes(self, data: bytes, remote_path: str, mode: int) -> None:
         await self.transport.put_bytes(data, remote_path, mode)
@@ -125,6 +127,17 @@ async def _admitted_update(
     yield UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
 
 
+def _assert_archive(data: bytes, payload_dir: Path) -> None:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        expected = {"."} | {f"./{path.relative_to(payload_dir)}" for path in payload_dir.rglob("*")}
+        assert set(archive.getnames()) == expected
+        for path in payload_dir.rglob("*"):
+            if path.is_file():
+                member = archive.extractfile(f"./{path.relative_to(payload_dir)}")
+                assert member is not None
+                assert member.read() == path.read_bytes()
+
+
 @pytest.mark.parametrize("panel_count", [2, 4])
 async def test_concurrent_installs_queue_without_starving_connects(
     hass: HomeAssistant,
@@ -138,48 +151,86 @@ async def test_concurrent_installs_queue_without_starving_connects(
         _UploadingShell(f"panel-{index}", timeline, first_connect if index == 0 else None)
         for index in range(panel_count)
     ]
-    managers: list[PanelManager] = []
-    entities: list[AgentUpdate] = []
+    panels = []
     for index in range(panel_count):
-        panel = f"panel-{index}"
-        entry = MockConfigEntry(
-            domain=DOMAIN, unique_id=panel, data={**ENTRY_DATA, CONF_PANEL: panel}
+        panel = _panel(
+            f"panel-{index}", f"panel-{index}", subentry_id=f"panel-{index}", mesh_priority=0
         )
-        entry.add_to_hass(hass)
-        manager = PanelManager(
-            hass, LegacyPanelStore(hass, entry), legacy_fleet_config(entry), _shared_ssh_lock(hass)
+        key = asyncssh.generate_private_key("ssh-ed25519")
+        fingerprint = key.get_fingerprint("sha256")
+        panels.append(
+            replace(
+                panel,
+                unique_id=fingerprint,
+                data=MappingProxyType(
+                    {
+                        **panel.data,
+                        CONF_IDENTITY_FINGERPRINT: fingerprint,
+                        CONF_SSH_HOST_KEY: key.export_public_key().decode().strip(),
+                        CONF_COMPONENTS: {COMPONENT_BRIDGE: True},
+                    }
+                ),
+            )
         )
+    entry = _fleet_entry(*panels)
+    entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_SCENE_PANEL: "panel-0"})
+    monkeypatch.setattr(PanelManager, "async_setup", _noop_setup)
+    monkeypatch.setattr(
+        "custom_components.brilliant_mqtt.fleet_manager.mqtt.is_connected", Mock(return_value=True)
+    )
+    monkeypatch.setattr(
+        "custom_components.brilliant_mqtt.fleet_manager.mqtt.async_subscribe_connection_status",
+        Mock(return_value=Mock()),
+    )
+    monkeypatch.setattr(
+        "custom_components.brilliant_mqtt.fleet_manager.async_purge_stale_discovery_configs",
+        AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "custom_components.brilliant_mqtt.fleet_manager.async_wait_config_entry_persisted",
+        AsyncMock(),
+    )
+    fleet = FleetManager(hass, entry)
+    await fleet.async_setup()
+    managers = list(fleet.panels.values())
+    entities: list[AgentUpdate] = []
+    for manager in managers:
         entity = AgentUpdate(manager, "0.2.0")
         monkeypatch.setattr(entity, "async_write_ha_state", Mock())
-        managers.append(manager)
         entities.append(entity)
     factory = Mock(side_effect=shells)
-    monkeypatch.setattr("custom_components.brilliant_mqtt.manager.LegacyAsyncsshShell", factory)
+    monkeypatch.setattr("custom_components.brilliant_mqtt.manager.AsyncsshShell", factory)
     monkeypatch.setattr(PanelManager, "_async_canary_update", _admitted_update)
 
-    walk_started = asyncio.Event()
-    resume_walk = threading.Event()
+    walks: asyncio.Queue[threading.Event] = asyncio.Queue()
     loop = asyncio.get_running_loop()
+    owner_thread = threading.get_ident()
     listdir = os.listdir
-    started_at: list[float] = []
+    observed_walks: list[int] = []
+    walk_gates: list[threading.Event] = []
 
     def slow_listdir(path: Any) -> Any:
-        if str(path) == str(payload_dir) and not started_at:
-            started_at.append(time.monotonic())
-            loop.call_soon_threadsafe(walk_started.set)
-            resume_walk.wait(3)
+        if str(path) == str(payload_dir):
+            assert threading.get_ident() != owner_thread, "payload tree walk reached event loop"
+            observed_walks.append(threading.get_ident())
+            resume = threading.Event()
+            walk_gates.append(resume)
+            loop.call_soon_threadsafe(walks.put_nowait, resume)
+            assert resume.wait(3), "fake connect could not run during payload tree walk"
         return listdir(path)
 
     monkeypatch.setattr(os, "listdir", slow_listdir)
 
     async def unrelated_connect() -> None:
         # Config-flow identity checks need not hold the fleet management lock.
-        await walk_started.wait()
-        try:
-            await asyncio.sleep(0)
-            assert time.monotonic() - started_at[0] < 1, "local tree walk starved fake connect"
-        finally:
-            resume_walk.set()
+        for _ in range(panel_count):
+            resume = await walks.get()
+            try:
+                async with asyncio.timeout(2):
+                    await asyncio.sleep(0)
+            finally:
+                resume.set()
 
     installs: list[asyncio.Task[None]] = []
     probe = asyncio.create_task(unrelated_connect())
@@ -196,14 +247,15 @@ async def test_concurrent_installs_queue_without_starving_connects(
             await asyncio.gather(*installs, probe)
     finally:
         first_connect.set()
-        resume_walk.set()
+        for gate in walk_gates:
+            gate.set()
         for task in [*installs, probe]:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*installs, probe, return_exceptions=True)
-        await asyncio.gather(*(manager.async_shutdown() for manager in managers))
+        await fleet.async_shutdown()
 
-    assert started_at, "real archive traversal was not reached"
+    assert len(observed_walks) == panel_count
     assert factory.call_count == panel_count
     for index, (shell, entity) in enumerate(zip(shells, entities, strict=True)):
         assert shell.connect_count == 1
@@ -211,6 +263,11 @@ async def test_concurrent_installs_queue_without_starving_connects(
         assert entity.update_percentage is None
         assert "/var/brilliant-mqtt.staging.tar.gz" in shell.sftp.files
         assert shell.sftp.modes["/var/brilliant-mqtt.staging.tar.gz"] == 0o600
+        await hass.async_add_executor_job(
+            _assert_archive,
+            bytes(shell.sftp.files["/var/brilliant-mqtt.staging.tar.gz"]),
+            payload_dir,
+        )
         assert "systemctl restart brilliant-mqtt" in shell.commands
         if index:
             assert timeline.index(f"panel-{index - 1}:close") < timeline.index(
