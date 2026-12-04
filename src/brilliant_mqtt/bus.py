@@ -430,6 +430,7 @@ def _reported_mesh_bindings(
     reports = getattr(notification, "modified_peripherals", None)
     if not isinstance(reports, (list, tuple)):
         return frozenset()
+    missing = object()
     seen: set[str] = set()
     positive: set[str] = set()
     for report in reports:
@@ -449,8 +450,8 @@ def _reported_mesh_bindings(
         type_changed = getattr(report, "peripheral_type_changed", None)
         if type_changed is not None and not isinstance(type_changed, bool):
             continue
-        if type_changed:
-            declared_type = getattr(report, "peripheral_type", None)
+        declared_type = getattr(report, "peripheral_type", None)
+        if declared_type is not None or type_changed:
             if (
                 isinstance(declared_type, bool)
                 or not isinstance(declared_type, int)
@@ -460,10 +461,25 @@ def _reported_mesh_bindings(
         field_names: set[str] = set()
         for field in fields:
             name = getattr(field, "variable_name", None)
-            deletion = getattr(field, "deletion", None)
-            if not isinstance(name, str) or not name or not isinstance(deletion, bool):
+            variable = getattr(field, "variable", missing)
+            deletion_timestamp = getattr(field, "deletion_timestamp", missing)
+            if (
+                not isinstance(name, str)
+                or not name
+                or variable is missing
+                or deletion_timestamp is missing
+            ):
                 break
             if name in field_names:
+                break
+            # Native updates carry a Variable, even when its value is None.
+            # Only the frozen mirror supplies values; delta names and markers
+            # establish whether this PID report agrees with that mirror.
+            deletion = variable is None
+            if deletion:
+                if isinstance(deletion_timestamp, bool) or not isinstance(deletion_timestamp, int):
+                    break
+            elif deletion_timestamp is not None or getattr(variable, "name", None) != name:
                 break
             # Updates require presence; deletions require absence.
             if deletion == (name in frozen.variables):
