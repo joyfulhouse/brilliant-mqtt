@@ -289,7 +289,14 @@ class _PendingPeripheral:
     peripheral id.
     """
 
-    __slots__ = ("capture_provenance", "peripheral_id", "snapshot", "normalized", "hardware_count")
+    __slots__ = (
+        "capture_provenance",
+        "peripheral_id",
+        "snapshot",
+        "normalized",
+        "hardware_count",
+        "binding_reported",
+    )
 
     def __init__(
         self,
@@ -297,11 +304,13 @@ class _PendingPeripheral:
         snapshot: _PeripheralSnapshot,
         capture_provenance: CaptureProvenance,
         hardware_count: int,
+        binding_reported: bool,
     ) -> None:
         self.peripheral_id = peripheral_id
         self.snapshot = snapshot
         self.capture_provenance = capture_provenance
         self.hardware_count = hardware_count
+        self.binding_reported = binding_reported
         self.normalized: BrilliantDevice | None = None
 
 
@@ -412,6 +421,36 @@ def _resolve_name(variables: dict[str, Variable], raw: Any, peripheral_id: str) 
     return peripheral_id
 
 
+def _reported_mesh_bindings(notification: Any) -> frozenset[str]:
+    """Identify reliable positive PID reports without trusting copied members."""
+    if getattr(notification, "deleted", None) is not False:
+        return frozenset()
+    reports = getattr(notification, "modified_peripherals", None)
+    if not isinstance(reports, (list, tuple)):
+        return frozenset()
+    seen: set[str] = set()
+    positive: set[str] = set()
+    for report in reports:
+        peripheral_id = getattr(report, "peripheral_id", None)
+        if not isinstance(peripheral_id, str) or not peripheral_id:
+            continue
+        if peripheral_id in seen:
+            positive.discard(peripheral_id)
+            continue
+        seen.add(peripheral_id)
+        fields = getattr(report, "modified_variables", None)
+        if getattr(report, "deleted", None) is not False or not isinstance(fields, (list, tuple)):
+            continue
+        if all(
+            isinstance(getattr(field, "variable_name", None), str)
+            and bool(field.variable_name)
+            and isinstance(getattr(field, "deletion", None), bool)
+            for field in fields
+        ):
+            positive.add(peripheral_id)
+    return frozenset(positive)
+
+
 def _make_observer_class(base: Any) -> Any:
     """Build the ``_BridgeObserver`` subclass against the lazily-imported base.
 
@@ -429,7 +468,7 @@ def _make_observer_class(base: Any) -> Any:
         def __init__(
             self,
             loop: asyncio.AbstractEventLoop,
-            dispatch: Callable[[Any], None],
+            dispatch: Callable[[Any, Any], None],
             mark_push: Callable[[], None],
         ) -> None:
             super().__init__(loop)
@@ -465,7 +504,7 @@ def _make_observer_class(base: Any) -> Any:
                 if self._device_ids and updated.id not in self._device_ids:
                     # Not a device we bridge (own panel or configured extra).
                     return
-                self._dispatch(updated)
+                self._dispatch(updated, notification)
             except Exception:
                 # Broad by design: a raise here would kill the bus receive loop.
                 logger.exception("handle_notification failed; ignoring notification")
@@ -724,7 +763,9 @@ class RpcBusAdapter:
         # liveness clock of — the current session.
         obs = observer_cls(
             loop,
-            lambda raw: self._dispatch_raw_device(raw, session),
+            lambda raw, notification: self._dispatch_raw_device(
+                raw, session, notification=notification
+            ),
             lambda: self._note_push(session),
         )
         try:
@@ -810,7 +851,14 @@ class RpcBusAdapter:
             raise RuntimeError("RpcBusAdapter.start() must be called before use")
         return self._obs, self._own_device_id
 
-    def _dispatch_raw_device(self, raw_device: Any, session: int | None = None) -> None:
+    def _dispatch_raw_device(
+        self,
+        raw_device: Any,
+        session: int | None = None,
+        *,
+        reported_peripheral_ids: frozenset[str] = frozenset(),
+        notification: Any = None,
+    ) -> None:
         """Normalize a wanted changed device and dispatch by callback policy.
 
         A live per-callback scope predicate (``want_device``) is evaluated on
@@ -823,8 +871,9 @@ class RpcBusAdapter:
         snapshot for this raw device with the newest one — discarding the
         superseded snapshot before it is ever normalized — while a lossless
         callback drains every snapshot in arrival order after any in-flight call.
-        The bus delta metadata is not trusted, so the whole device is always
-        (re)captured.
+        The whole device is always (re)captured for compatible state updates.
+        Reliable positive mesh PID reports are retained separately so copied
+        members cannot establish or change a command binding.
 
         The device id comes from the RAW device itself (the bus device the
         peripherals actually live on — "ble_mesh" for mesh pushes, the own
@@ -867,6 +916,10 @@ class RpcBusAdapter:
         peripherals = getattr(raw_device, "peripherals", None)
         if not peripherals:
             return
+        # Parse only wanted mesh notifications, synchronously. Queued captures
+        # retain the resulting evidence bits, never the mutable notification.
+        if device_id == "ble_mesh" and notification is not None:
+            reported_peripheral_ids = _reported_mesh_bindings(notification)
         # Capture an immutable primitive snapshot of every peripheral NOW,
         # synchronously (issue #98). This is the only place the raw structs are
         # touched: no raw Thrift reference — peripheral or variable — is ever
@@ -896,6 +949,7 @@ class RpcBusAdapter:
                     dict(raw_peripheral.variables),
                 ),
                 hardware_count,
+                peripheral_id in reported_peripheral_ids,
             )
             for peripheral_id, raw_peripheral in raw_peripherals.items()
         )
@@ -972,6 +1026,7 @@ class RpcBusAdapter:
                                 ),
                                 capture_provenance=pending_peripheral.capture_provenance,
                                 capture_complete=False,
+                                capture_binding_reported=pending_peripheral.binding_reported,
                                 capture_hardware_count=pending_peripheral.hardware_count,
                             )
                             pending_peripheral.normalized = device

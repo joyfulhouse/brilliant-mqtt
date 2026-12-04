@@ -1188,6 +1188,31 @@ class Bridge:
         # bridge — an out-of-scope device must not even be snapshotted.
         if not self._included(device):
             return
+        if device.device_id == _MESH_DEVICE_ID and not (
+            device.capture_complete or device.capture_binding_reported
+        ):
+            previous = self._devices.get(device.peripheral_id)
+            if previous is None or previous.device_id != device.device_id:
+                return
+            # Copied mirror entries may refresh values and names, but membership,
+            # writability and brightness scaling require positive binding evidence.
+            variables = {
+                name: (
+                    variable
+                    if name == "max_intensity_value"
+                    else replace(
+                        device.variables.get(name, variable),
+                        externally_settable=variable.externally_settable,
+                    )
+                )
+                for name, variable in previous.variables.items()
+            }
+            device = replace(
+                device,
+                kind=previous.kind,
+                peripheral_type=previous.peripheral_type,
+                variables=variables,
+            )
         if self._wired_feedback_enabled:
             self._observe_privacy(device)
         if self._is_wired_primary(device) and not self._wired_feedback_enabled:
