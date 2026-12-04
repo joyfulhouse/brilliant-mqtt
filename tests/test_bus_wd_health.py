@@ -80,6 +80,9 @@ from brilliant_mqtt import __main__ as main_mod, heartbeat
 from brilliant_mqtt.config import Settings
 
 class RecoveredBus:
+    capture_generation = 0
+    def on_mesh_inventory(self, callback, *, tracked_ids, want_device, can_write):
+        pass
     def on_reconnect(self, callback):
         pass
     def on_change(self, callback, **kwargs):

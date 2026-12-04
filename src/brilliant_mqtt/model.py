@@ -93,6 +93,20 @@ class CaptureProvenance:
     issued_values: tuple[tuple[str, str], ...] = ()
 
 
+MESH_CAPACITY = 256
+
+
+@dataclass(frozen=True)
+class MeshInventory:
+    """Bounded membership evidence, separate from coalescible value captures."""
+
+    count: int
+    peripheral_ids: frozenset[str] = frozenset()
+    deleted_ids: frozenset[str] = frozenset()
+    complete: bool = False
+    provenance: CaptureProvenance | None = None
+
+
 @dataclass
 class BrilliantDevice:
     """Normalized representation of one load/sensor peripheral on a Brilliant panel."""

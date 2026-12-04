@@ -25,7 +25,13 @@ from brilliant_ha_mirror.mapping import HaEntity, PeripheralSpec, ServiceCall
 from brilliant_mqtt import mqttio
 from brilliant_mqtt import retained_topics as retained_topics_module
 from brilliant_mqtt.commands import VarSet
-from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance, DeviceKind, Variable
+from brilliant_mqtt.model import (
+    BrilliantDevice,
+    CaptureProvenance,
+    DeviceKind,
+    MeshInventory,
+    Variable,
+)
 from brilliant_mqtt.write_admission import AdmissionTicket, WriteClass
 
 
@@ -68,6 +74,7 @@ class FakeBus:
         self._capture_generation = 1
         self._capture_sequence = 0
         self._field_eras: dict[tuple[str, str, str], int] = {}
+        self._mesh_inventory_cbs: list[Callable[[MeshInventory], bool]] = []
 
     @property
     def capture_generation(self) -> int:
@@ -85,7 +92,24 @@ class FakeBus:
         pass
 
     async def get_all(self) -> list[BrilliantDevice]:
-        return [self._captured(device, complete=True) for device in self._devices]
+        devices = [self._captured(device, complete=True) for device in self._devices]
+        ids = frozenset(d.peripheral_id for d in devices if d.device_id == "ble_mesh")
+        evidence = MeshInventory(len(ids), ids, complete=True)
+        accepted = all([callback(evidence) for callback in self._mesh_inventory_cbs])
+        return [d for d in devices if accepted or d.device_id != "ble_mesh"]
+
+    def on_mesh_inventory(
+        self,
+        callback: Callable[[MeshInventory], bool],
+        *,
+        tracked_ids: Callable[[], frozenset[str]],
+        want_device: Callable[[str], bool],
+        can_write: Callable[[str], bool],
+    ) -> None:
+        def deliver(evidence: MeshInventory) -> bool:
+            return callback(evidence) if want_device("ble_mesh") else True
+
+        self._mesh_inventory_cbs.append(deliver)
 
     async def get_peripheral(self, device_id: str, peripheral_id: str) -> BrilliantDevice | None:
         self.scoped_reads.append((device_id, peripheral_id))

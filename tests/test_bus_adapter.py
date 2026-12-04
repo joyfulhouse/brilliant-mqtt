@@ -644,6 +644,14 @@ class TestInteractiveScheduling:
         bridge = Bridge(harness.adapter, FakeMqtt(), "test", sleep=FakeSleeper())
         topic = "brilliant/test/slider/set"
         bridge._devices["slider"] = device
+        for gate_pid in ("blocker", "successor"):
+            bridge._devices[gate_pid] = BrilliantDevice(
+                "ble_mesh",
+                gate_pid,
+                "Admitted gate load",
+                DeviceKind.LIGHT,
+                variables={"on": Variable("on", "1", True)},
+            )
         bridge._by_cmd_topic[topic] = ("slider", None)
 
         async def handle(message: _InboundMessage) -> None:
@@ -744,6 +752,14 @@ class TestInteractiveScheduling:
             else "brilliant/test/slider/set"
         )
         bridge._devices["slider"] = device
+        if device_id == "ble_mesh":
+            bridge._devices["blocker"] = BrilliantDevice(
+                "ble_mesh",
+                "blocker",
+                "Admitted gate load",
+                DeviceKind.LIGHT,
+                variables={"on": Variable("on", "1", True)},
+            )
         descriptor = (
             EntityDescriptor(
                 "number",
