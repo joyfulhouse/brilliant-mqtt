@@ -128,6 +128,14 @@ bidirectional control.
   entities regardless of which panel serves them. In-process this is a second
   `Bridge` instance (panel slug `mesh`) gated by an include predicate that
   checks leadership, fed by the same bus adapter subscribed to both devices.
+  A new mesh binding or a change to its type or command capabilities requires
+  a reliable positive report for that peripheral or a complete read. Copied
+  notification entries can refresh an existing binding's names and values,
+  while preserving its type, variable membership, writability and brightness
+  scale. Reports must agree with the frozen peripheral type and field
+  membership; unmarked, duplicate or contradictory reports cannot grant new
+  authority. Retaining an absent field in that binding does not make it a
+  fresh observation for an issued command.
 - **Scene/mode bridge (opt-in):** when `SCENE_BRIDGE_ENABLED=1`, a
   `SceneBridge` runs on the *same* bus and MQTT sessions (no second adapter):
   it publishes the panel's scene/mode catalogs and execution events under

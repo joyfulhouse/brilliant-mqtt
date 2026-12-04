@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Mesh binding admission now requires a reliable report for that peripheral or
+  a complete read before adding a load or changing its command capabilities.
+  Copied notification entries can refresh known values and names without
+  turning a sensor into a writable load (Refs #225).
+
 ## [0.13.0] - 2026-11-26
 
 Prerelease candidate. This release updates the Home Assistant integration to
