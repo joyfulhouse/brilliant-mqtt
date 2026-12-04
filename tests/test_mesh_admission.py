@@ -18,8 +18,16 @@ import pytest
 
 from brilliant_mqtt.bridge import Bridge
 from brilliant_mqtt.bus import RpcBusAdapter
-from brilliant_mqtt.model import DeviceKind
-from tests.fakes import FakeMqtt, _RawDevice, _RawPeripheral, _RawVariable, _StartHarness
+from brilliant_mqtt.model import DeviceKind, Variable
+from tests.fakes import (
+    FakeClock,
+    FakeMqtt,
+    FakeSleeper,
+    _RawDevice,
+    _RawPeripheral,
+    _RawVariable,
+    _StartHarness,
+)
 
 _UNTRUSTED_REPORTS = (
     "absent",
@@ -93,9 +101,10 @@ class _MeshRig:
     raw: _RawDevice
 
     async def notify(self, raw: _RawDevice, source: str, peripheral_id: str) -> None:
-        await self.harness.observers[0].handle_notification(
-            notification=_notification(raw, source, peripheral_id)
-        )
+        await self.deliver(_notification(raw, source, peripheral_id))
+
+    async def deliver(self, frame: SimpleNamespace) -> None:
+        await self.harness.observers[0].handle_notification(notification=frame)
         # The observer schedules delivery; drain its actual tasks rather than
         # relying on an arbitrary number of event-loop turns.
         while self.adapter._push_tasks:
@@ -333,19 +342,25 @@ async def test_standby_observer_skips_delta_fields_until_mesh_scope_is_active(
     class Field:
         deletion = False
 
+        def __init__(self, name: str) -> None:
+            self.name = name
+
         @property
         def variable_name(self) -> str:
-            touched.append("power")
-            return "power"
+            touched.append(self.name)
+            return self.name
 
     load = _RawPeripheral()
     load.peripheral_type = 27
+    load.variables.update({f"field-{index}": _RawVariable("1") for index in range(29)})
     frame = SimpleNamespace(
         updated_device=_RawDevice("ble_mesh", {"load": load}),
         deleted=False,
         modified_peripherals=[
             SimpleNamespace(
-                peripheral_id="load", deleted=False, modified_variables=[Field() for _ in range(30)]
+                peripheral_id="load",
+                deleted=False,
+                modified_variables=[Field(name) for name in load.variables],
             )
         ],
     )
@@ -365,3 +380,225 @@ async def test_standby_observer_skips_delta_fields_until_mesh_scope_is_active(
     finally:
         await bridge.shutdown_mesh_feedback()
         await adapter.shutdown()
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    (
+        "update_then_delete",
+        "delete_then_update",
+        "duplicate_same_field",
+        "duplicate_same_deletion",
+        "type_conflict",
+        "update_for_absent_field",
+        "no_type_declaration",
+        "matching_type_declaration",
+    ),
+)
+async def test_conflicting_own_pid_report_cannot_reopen_existing_route(
+    mesh_rig: _MeshRig, evidence: str
+) -> None:
+    rig = mesh_rig
+    command = "brilliant/mesh/blocker/set"
+    route = rig.bridge._by_cmd_topic[command]
+    assert command in rig.mqtt.subscriptions
+    old_light = copy.deepcopy(rig.peripherals["blocker"])
+    sensor = _RawPeripheral("1", "movement_detected")
+    sensor.peripheral_type = 5
+    rig.peripherals["blocker"] = sensor
+    sensor_frame = _notification(rig.raw, "positive", "blocker")
+    sensor_frame.modified_peripherals[0].modified_variables[0].variable_name = "movement_detected"
+    await rig.deliver(sensor_frame)
+    assert rig.bridge._devices["blocker"].kind is DeviceKind.BINARY_SENSOR
+    await rig.mqtt.inject(command, '{"state":"OFF"}')
+    assert rig.harness.write_starts == []
+
+    old_light.name = "Copied display name"
+    mirror = _RawDevice("ble_mesh", {"blocker": old_light, "other": copy.deepcopy(old_light)})
+    frame = _notification(mirror, "positive", "blocker")
+    report = frame.modified_peripherals[0]
+    if evidence in ("update_then_delete", "delete_then_update"):
+        deletion = SimpleNamespace(variable_name="on", deletion=True)
+        if evidence == "update_then_delete":
+            report.modified_variables.append(deletion)
+        else:
+            report.modified_variables.insert(0, deletion)
+    elif evidence in ("type_conflict", "matching_type_declaration"):
+        report.peripheral_type_changed = True
+        report.peripheral_type = 5 if evidence == "type_conflict" else 27
+    elif evidence == "update_for_absent_field":
+        report.modified_variables[0].variable_name = "intensity"
+    elif evidence == "duplicate_same_field":
+        report.modified_variables.append(SimpleNamespace(variable_name="on", deletion=False))
+    elif evidence == "duplicate_same_deletion":
+        report.modified_variables = [
+            SimpleNamespace(variable_name="intensity", deletion=True) for _ in range(2)
+        ]
+    frame.modified_peripherals.append(_report("other"))
+    valid = evidence in ("no_type_declaration", "matching_type_declaration")
+    if valid:
+        rig.peripherals["blocker"] = copy.deepcopy(old_light)
+    await rig.deliver(frame)
+    await rig.mqtt.inject(command, '{"state":"OFF"}')
+
+    assert rig.bridge._by_cmd_topic[command] == route
+    assert command in rig.mqtt.subscriptions
+    assert rig.bridge._devices["other"].kind is DeviceKind.LIGHT
+    assert rig.bridge._devices["blocker"].name == "Copied display name"
+    actual = (
+        rig.bridge._devices["blocker"].kind,
+        rig.bridge._devices["blocker"].peripheral_type,
+        rig.harness.write_starts,
+    )
+    expected = (DeviceKind.LIGHT, 27, ["ble_mesh"]) if valid else (DeviceKind.BINARY_SENSOR, 5, [])
+    assert actual == expected
+    if not valid:
+        assert rig.peripherals["blocker"].peripheral_type == 5
+
+
+@pytest.mark.parametrize("command", ("ON", "OFF"))
+@pytest.mark.parametrize("observation", ("missing", "matching", "contradicting"))
+async def test_mesh_pending_feedback_uses_present_target_values(
+    mesh_rig: _MeshRig, monkeypatch: pytest.MonkeyPatch, command: str, observation: str
+) -> None:
+    rig = mesh_rig
+    clock = FakeClock()
+    monkeypatch.setattr(rig.bridge, "_clock", clock)
+    await rig.mqtt.inject("brilliant/mesh/blocker/set", f'{{"state":"{command}"}}')
+    assert rig.harness.write_starts == ["ble_mesh"]
+    pending = rig.bridge._pending_mesh["blocker"]
+    assert pending.last_observed_at is None
+    mirror = copy.deepcopy(rig.peripherals)
+    wanted = "1" if command == "ON" else "0"
+    if observation == "missing":
+        del mirror["blocker"].variables["on"]
+    else:
+        value = wanted if observation == "matching" else ("0" if wanted == "1" else "1")
+        mirror["blocker"].variables["on"].value = value
+    clock.advance(7)
+    await rig.notify(_RawDevice("ble_mesh", mirror), "absent", "blocker")
+
+    assert rig.harness.write_starts == ["ble_mesh"]
+    if observation == "contradicting":
+        assert "blocker" not in rig.bridge._pending_mesh
+        assert rig.bridge._mesh_feedback["blocker"].status == "contradicted"
+    else:
+        assert rig.bridge._mesh_feedback["blocker"].status == "pending"
+        assert rig.bridge._pending_mesh["blocker"] is pending
+    assert pending.last_observed_at == (7 if observation == "matching" else None)
+
+
+@pytest.mark.parametrize("command", ("ON", "OFF"))
+async def test_missing_target_cannot_refresh_an_old_match_at_confirmation_deadline(
+    mesh_rig: _MeshRig, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    rig = mesh_rig
+    clock = FakeClock()
+    sleeper = FakeSleeper()
+    monkeypatch.setattr(rig.bridge, "_clock", clock)
+    monkeypatch.setattr(rig.bridge, "_sleep", sleeper)
+    await rig.mqtt.inject("brilliant/mesh/blocker/set", f'{{"state":"{command}"}}')
+    assert rig.harness.write_starts == ["ble_mesh"]
+    pending = rig.bridge._pending_mesh["blocker"]
+    mirror = copy.deepcopy(rig.peripherals)
+    mirror["blocker"].variables["on"].value = "1" if command == "ON" else "0"
+    clock.advance(1)
+    await rig.notify(_RawDevice("ble_mesh", mirror), "absent", "blocker")
+    assert pending.last_observed_at == 1
+
+    del mirror["blocker"].variables["on"]
+    clock.advance(70)
+    await rig.notify(_RawDevice("ble_mesh", mirror), "absent", "blocker")
+    clock.advance(9)
+    await sleeper.release_all()
+
+    assert rig.harness.write_starts == ["ble_mesh"]
+    assert pending.last_observed_at == 1
+    assert rig.bridge._mesh_feedback["blocker"].status == "unconfirmed"
+
+
+@pytest.mark.parametrize("copied_change", ("none", "missing", "writability"))
+async def test_known_copied_mesh_loads_reuse_compatible_immutable_variables(
+    mesh_rig: _MeshRig, monkeypatch: pytest.MonkeyPatch, copied_change: str
+) -> None:
+    rig = mesh_rig
+    rig.peripherals.clear()
+    for index in range(40):
+        peripheral = _RawPeripheral()
+        peripheral.peripheral_type = 27
+        peripheral.variables.update(
+            {f"field-{field}": _RawVariable(str(field)) for field in range(29)}
+        )
+        rig.peripherals[f"load-{index}"] = peripheral
+    await rig.bridge.reconcile()
+    mirror = copy.deepcopy(rig.peripherals)
+    if copied_change == "missing":
+        del mirror["load-1"].variables["field-0"]
+    elif copied_change == "writability":
+        mirror["load-1"].variables["field-0"].externally_settable = False
+    created = 0
+    original_init = Variable.__init__
+
+    def counting_init(
+        self: Variable,
+        name: str,
+        value: str,
+        externally_settable: bool = False,
+        timestamp_ms: int | None = None,
+    ) -> None:
+        nonlocal created
+        created += 1
+        original_init(self, name, value, externally_settable, timestamp_ms)
+
+    monkeypatch.setattr(Variable, "__init__", counting_init)
+    await rig.notify(_RawDevice("ble_mesh", mirror), "positive", "load-0")
+
+    assert rig.bridge._devices["load-1"].variables["field-0"].externally_settable is True
+    expected = {"none": 1200, "missing": 1199, "writability": 1201}
+    assert created == expected[copied_change]
+
+
+@pytest.mark.parametrize("evidence", ("present_deleted", "absent_deleted", "present_updated"))
+async def test_deleted_field_report_must_agree_with_frozen_snapshot_membership(
+    mesh_rig: _MeshRig, evidence: str
+) -> None:
+    rig = mesh_rig
+    load = _RawPeripheral()
+    load.peripheral_type = 27
+    if evidence == "absent_deleted":
+        load.variables["intensity"] = _RawVariable("500")
+    rig.peripherals["load"] = load
+    await rig.bridge.reconcile()
+    assert rig.bridge._devices["load"].is_dimmable == (evidence == "absent_deleted")
+    command = "brilliant/mesh/load/set"
+    route = rig.bridge._by_cmd_topic[command]
+    assert command in rig.mqtt.subscriptions
+
+    mirror = copy.deepcopy(rig.peripherals)
+    if evidence == "absent_deleted":
+        del mirror["load"].variables["intensity"]
+        del rig.peripherals["load"].variables["intensity"]
+    else:
+        mirror["load"].variables["intensity"] = _RawVariable("500")
+        if evidence == "present_updated":
+            rig.peripherals["load"].variables["intensity"] = _RawVariable("500")
+    mirror["other"] = copy.deepcopy(rig.peripherals["blocker"])
+    frame = _notification(_RawDevice("ble_mesh", mirror), "positive", "load")
+    frame.modified_peripherals[0].modified_variables = [
+        SimpleNamespace(variable_name="intensity", deletion=evidence != "present_updated")
+    ]
+    frame.modified_peripherals.append(_report("other"))
+    await rig.deliver(frame)
+    await rig.mqtt.inject(command, '{"brightness":128}')
+
+    assert rig.bridge._by_cmd_topic[command] == route
+    assert command in rig.mqtt.subscriptions
+    assert rig.bridge._devices["other"].kind is DeviceKind.LIGHT
+    assert "brilliant/mesh/other/set" not in rig.bridge._by_cmd_topic
+    assert "brilliant/mesh/other/set" not in rig.mqtt.subscriptions
+    actual = (rig.bridge._devices["load"].is_dimmable, rig.harness.write_starts)
+    expected = (True, ["ble_mesh"]) if evidence == "present_updated" else (False, [])
+    assert actual == expected
+    assert (
+        rig.peripherals["load"].variables.get("intensity") is None or evidence == "present_updated"
+    )

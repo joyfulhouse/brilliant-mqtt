@@ -421,7 +421,9 @@ def _resolve_name(variables: dict[str, Variable], raw: Any, peripheral_id: str) 
     return peripheral_id
 
 
-def _reported_mesh_bindings(notification: Any) -> frozenset[str]:
+def _reported_mesh_bindings(
+    notification: Any, peripherals: Mapping[str, _PeripheralSnapshot]
+) -> frozenset[str]:
     """Identify reliable positive PID reports without trusting copied members."""
     if getattr(notification, "deleted", None) is not False:
         return frozenset()
@@ -438,15 +440,36 @@ def _reported_mesh_bindings(notification: Any) -> frozenset[str]:
             positive.discard(peripheral_id)
             continue
         seen.add(peripheral_id)
+        frozen = peripherals.get(peripheral_id)
+        if frozen is None:
+            continue
         fields = getattr(report, "modified_variables", None)
         if getattr(report, "deleted", None) is not False or not isinstance(fields, (list, tuple)):
             continue
-        if all(
-            isinstance(getattr(field, "variable_name", None), str)
-            and bool(field.variable_name)
-            and isinstance(getattr(field, "deletion", None), bool)
-            for field in fields
-        ):
+        type_changed = getattr(report, "peripheral_type_changed", None)
+        if type_changed is not None and not isinstance(type_changed, bool):
+            continue
+        if type_changed:
+            declared_type = getattr(report, "peripheral_type", None)
+            if (
+                isinstance(declared_type, bool)
+                or not isinstance(declared_type, int)
+                or declared_type != frozen.peripheral_type
+            ):
+                continue
+        field_names: set[str] = set()
+        for field in fields:
+            name = getattr(field, "variable_name", None)
+            deletion = getattr(field, "deletion", None)
+            if not isinstance(name, str) or not name or not isinstance(deletion, bool):
+                break
+            if name in field_names:
+                break
+            # Updates require presence; deletions require absence.
+            if deletion == (name in frozen.variables):
+                break
+            field_names.add(name)
+        else:
             positive.add(peripheral_id)
     return frozenset(positive)
 
@@ -916,10 +939,6 @@ class RpcBusAdapter:
         peripherals = getattr(raw_device, "peripherals", None)
         if not peripherals:
             return
-        # Parse only wanted mesh notifications, synchronously. Queued captures
-        # retain the resulting evidence bits, never the mutable notification.
-        if device_id == "ble_mesh" and notification is not None:
-            reported_peripheral_ids = _reported_mesh_bindings(notification)
         # Capture an immutable primitive snapshot of every peripheral NOW,
         # synchronously (issue #98). This is the only place the raw structs are
         # touched: no raw Thrift reference — peripheral or variable — is ever
@@ -933,25 +952,32 @@ class RpcBusAdapter:
         # bridge AND the lossless scene bridge on the own device) is normalized
         # at most once total — like main, which shared one BrilliantDevice.
         capture_provenance = self._next_capture_provenance()
-        raw_peripherals = dict(peripherals)
+        frozen_peripherals = {
+            peripheral_id: _snapshot_peripheral(raw_peripheral)
+            for peripheral_id, raw_peripheral in dict(peripherals).items()
+        }
+        # Compare declarations with the same frozen fields and types delivered below.
+        # Queued captures retain evidence bits, never the mutable notification.
+        if device_id == "ble_mesh" and notification is not None:
+            reported_peripheral_ids = _reported_mesh_bindings(notification, frozen_peripherals)
         hardware_count = sum(
-            kind_for_peripheral_type(int(raw.peripheral_type)) is DeviceKind.HARDWARE
-            for raw in raw_peripherals.values()
+            kind_for_peripheral_type(frozen.peripheral_type) is DeviceKind.HARDWARE
+            for frozen in frozen_peripherals.values()
         )
         snapshot = tuple(
             _PendingPeripheral(
                 peripheral_id,
-                _snapshot_peripheral(raw_peripheral),
+                frozen,
                 self._field_capture(
                     capture_provenance,
                     device_id,
                     peripheral_id,
-                    dict(raw_peripheral.variables),
+                    frozen.variables,
                 ),
                 hardware_count,
                 peripheral_id in reported_peripheral_ids,
             )
-            for peripheral_id, raw_peripheral in raw_peripherals.items()
+            for peripheral_id, frozen in frozen_peripherals.items()
         )
         self._capture_privacy_revocation(
             device_id, capture_provenance, (p.snapshot for p in snapshot)

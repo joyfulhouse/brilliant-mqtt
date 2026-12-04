@@ -1188,6 +1188,7 @@ class Bridge:
         # bridge — an out-of-scope device must not even be snapshotted.
         if not self._included(device):
             return
+        native_observation = device
         if device.device_id == _MESH_DEVICE_ID and not (
             device.capture_complete or device.capture_binding_reported
         ):
@@ -1196,17 +1197,14 @@ class Bridge:
                 return
             # Copied mirror entries may refresh values and names, but membership,
             # writability and brightness scaling require positive binding evidence.
-            variables = {
-                name: (
-                    variable
-                    if name == "max_intensity_value"
-                    else replace(
-                        device.variables.get(name, variable),
-                        externally_settable=variable.externally_settable,
-                    )
-                )
-                for name, variable in previous.variables.items()
-            }
+            variables = {}
+            for name, variable in previous.variables.items():
+                current = device.variables.get(name, variable)
+                if name == "max_intensity_value":
+                    current = variable
+                elif current.externally_settable != variable.externally_settable:
+                    current = replace(current, externally_settable=variable.externally_settable)
+                variables[name] = current
             device = replace(
                 device,
                 kind=previous.kind,
@@ -1227,7 +1225,11 @@ class Bridge:
 
         observed = self._derived(device)
         device = self._remember_native_observation(observed)
-        self._observe_mesh_pending(device)
+        # Cached membership may retain missing values for authority/display.
+        # Pending writes consume only values present in this native capture.
+        self._observe_mesh_pending(
+            native_observation if device.device_id == _MESH_DEVICE_ID else device
+        )
 
         fields = self._payload_fields(device)
         if fields:
