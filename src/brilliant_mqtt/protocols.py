@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from brilliant_mqtt.commands import VarSet
-from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance
+from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance, MeshInventory
 from brilliant_mqtt.write_admission import AdmissionTicket, WriteClass, WriteResult
 
 
@@ -84,6 +84,22 @@ class BusClient(Protocol):
         over-admit (a false positive just wastes one normalization) but MUST
         never be narrower than this callback's own downstream include check, or
         real state would be silently dropped.
+        """
+        ...
+
+    def on_mesh_inventory(
+        self,
+        callback: Callable[[MeshInventory], bool],
+        *,
+        tracked_ids: Callable[[], frozenset[str]],
+        want_device: Callable[[str], bool],
+        can_write: Callable[[str], bool],
+    ) -> None:
+        """Apply membership/revocation synchronously, before fields or delivery.
+
+        A false callback result defers materialization while cleanup owns slots.
+        Complete evidence commits only after the whole aggregate read succeeds.
+        The write predicate is checked again after the native device lock.
         """
         ...
 

@@ -136,6 +136,21 @@ bidirectional control.
   membership; unmarked, duplicate or contradictory reports cannot grant new
   authority. Retaining an absent field in that binding does not make it a
   fresh observation for an issued command.
+  The raw mesh inventory is limited to 256 members, including infrastructure
+  without an HA entity. Capacity is checked before inspecting variables or
+  materializing peripheral snapshots. Overflow disables mesh command service
+  and clears its routes, subscriptions and feedback; wired service continues.
+  A load is retired only on coherent explicit peripheral/device deletion or a
+  successful, non-empty complete inventory that lacks its ID. Empty inventories
+  preserve existing loads and command eligibility because the observer's mirror can
+  silently freeze or return empty (poc-findings section 8b). Partial pushes do
+  not prove absence. Revocation blocks unissued writes at the native issue
+  boundary; already-issued RPCs keep their existing completion contract.
+  Retirement clears that member's motion hold along with its cached state and
+  feedback, while preserving healthy members' motion state. Outstanding broker
+  cleanup still counts toward capacity but does not block fitting, current
+  observations or valid issued completions for healthy members. A deletion
+  frame's copied siblings do not become fresh write-confirmation evidence.
 - **Scene/mode bridge (opt-in):** when `SCENE_BRIDGE_ENABLED=1`, a
   `SceneBridge` runs on the *same* bus and MQTT sessions (no second adapter):
   it publishes the panel's scene/mode catalogs and execution events under

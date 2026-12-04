@@ -138,6 +138,11 @@ the public schema and implementation, not a new live-panel observation:
   make a supplied current type irrelevant. The consumer in
   `src/lib/message_bus_api/notification_utils.py` also applies the current type
   independently of that flag.
+- The pinned `SubscriptionNotification` schema distinguishes whole-device
+  deletion (`deleted=True`, an empty modified-peripheral list, and no populated
+  peripheral map) from `ModifiedPeripheral.deleted`. These are explicit
+  deletion signals. An ordinary empty complete read has neither signal and
+  must not be treated as deletion evidence.
 
 No disagreement with the recorded pilot observations was found. No recorded
 notification payload is checked into the repository, so schema-shaped test

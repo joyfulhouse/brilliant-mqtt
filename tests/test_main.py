@@ -31,7 +31,7 @@ from brilliant_mqtt.config import Settings
 from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.ha_control_protocol import mode_command_topic, scene_command_topic
 from brilliant_mqtt.mesh_leader import MESH_LEADER_TOPIC, MeshLeader
-from brilliant_mqtt.model import BrilliantDevice, DeviceKind, Variable
+from brilliant_mqtt.model import BrilliantDevice, DeviceKind, MeshInventory, Variable
 from brilliant_mqtt.protocols import CommandSubscribeError
 from brilliant_mqtt.retained_topics import RetainedLedgerError
 from brilliant_mqtt.write_admission import AdmissionTicket, WriteClass
@@ -466,6 +466,7 @@ class _SessionBus:
         self.write_timeout_checks = 0
         self.last_push_age: float | None = None
         self.commands: list[tuple[str, str, list[VarSet]]] = []
+        self._mesh_inventory_cbs: list[Callable[[MeshInventory], bool]] = []
 
     def on_reconnect(self, callback: Callable[[], Awaitable[None]]) -> None:
         self.events.append("bus_reconnect_callback")
@@ -479,6 +480,19 @@ class _SessionBus:
         want_device: Callable[[str], bool] | None = None,
     ) -> None:
         del callback, coalesce_pushes, want_device
+
+    def on_mesh_inventory(
+        self,
+        callback: Callable[[MeshInventory], bool],
+        *,
+        tracked_ids: Callable[[], frozenset[str]],
+        want_device: Callable[[str], bool],
+        can_write: Callable[[str], bool],
+    ) -> None:
+        def deliver(evidence: MeshInventory) -> bool:
+            return callback(evidence) if want_device("ble_mesh") else True
+
+        self._mesh_inventory_cbs.append(deliver)
 
     async def start(self) -> None:
         self.events.append("bus_start")
@@ -496,6 +510,15 @@ class _SessionBus:
             effect = self.get_all_effects.pop(0)
             if effect is not None:
                 raise effect
+        devices = self._get_all_snapshot()
+        if include_extras:
+            ids = frozenset(d.peripheral_id for d in devices if d.device_id == "ble_mesh")
+            evidence = MeshInventory(len(ids), ids, complete=True)
+            accepted = all([callback(evidence) for callback in self._mesh_inventory_cbs])
+            return [d for d in devices if accepted or d.device_id != "ble_mesh"]
+        return devices
+
+    def _get_all_snapshot(self) -> list[BrilliantDevice]:
         return self.snapshot
 
     def seconds_since_last_push(self) -> float | None:
@@ -1791,8 +1814,8 @@ class _OfflineOnDisconnectMqtt(_SessionMqtt):
 class _GrowingSessionBus(_SessionBus):
     """A second commandable device appears after the initial reconcile."""
 
-    async def get_all(self, *, include_extras: bool = True) -> list[BrilliantDevice]:
-        devices = await super().get_all(include_extras=include_extras)
+    def _get_all_snapshot(self) -> list[BrilliantDevice]:
+        devices = super()._get_all_snapshot()
         if len(self.get_all_calls) == 1:
             return [_panel_dimmer()]
         return [

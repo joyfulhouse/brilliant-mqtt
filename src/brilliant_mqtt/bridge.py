@@ -34,7 +34,14 @@ from brilliant_mqtt.mapping import (
     has_calibrated_motion_thresholds,
     payload_fields,
 )
-from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance, DeviceKind, Variable
+from brilliant_mqtt.model import (
+    MESH_CAPACITY,
+    BrilliantDevice,
+    CaptureProvenance,
+    DeviceKind,
+    MeshInventory,
+    Variable,
+)
 from brilliant_mqtt.motion_derive import MotionDeriver
 from brilliant_mqtt.protocols import BusClient, MqttClient
 from brilliant_mqtt.retained_topics import RetainedTopicLedger
@@ -286,8 +293,8 @@ class Bridge:
         # command topic → (peripheral_id, descriptor). descriptor is None for the
         # PRIMARY JSON light/switch topic; an EntityDescriptor for each aux topic.
         self._by_cmd_topic: dict[str, tuple[str, EntityDescriptor | None]] = {}
-        # Admission ownership, separate from mesh confirmation generations.
-        # Keep epochs across withdrawal/rebinding to reject an A -> B -> A route.
+        # Admission ownership uses fresh serial values across rebinding, so
+        # dropped bindings need no historical entry to reject an old hook.
         self._command_generation: dict[str, int] = {}
         # Command topics this session has already SUBSCRIBEd (#76): the periodic
         # resync must not re-issue them. Bridge lifetime == MQTT session, and
@@ -307,9 +314,9 @@ class Bridge:
         # its pending entry before publishing the confirmation, and must stay
         # cancellable (supersession, withdraw) through that final publish.
         self._mesh_confirm_tasks: dict[str, asyncio.Task[None]] = {}
-        # Monotonic per-peripheral command counter — NEVER cleared or reused
-        # within a Bridge lifetime, so a stalled bus write from before a
-        # withdraw can never match a generation minted after re-acquisition.
+        # New bindings use the Bridge-wide serial. Withdrawal invalidates
+        # retained generations; retirement reclaims entries without reusing
+        # the values a stalled issued write can still observe.
         self._mesh_write_generation: dict[str, int] = {}
         self._mesh_feedback: dict[str, _PendingMeshWrite] = {}
         # Only the new feedback publications, NOT the existing confirm timers.
@@ -320,9 +327,294 @@ class Bridge:
         self._wired_source_generation = getattr(bus, "capture_generation", 0)
         self._wired_feedback_enabled = True
         self._wired_lifecycle = 0
+        self._generation_serial = 0
+        self._mesh_disabled = False
+        self._mesh_invalid_through = -1
+        self._mesh_inventory_source = bus.capture_generation
+        self._mesh_availability: str | None = None
 
         bus.on_change(self._on_change, want_device=self._include)
+        bus.on_mesh_inventory(
+            self._on_mesh_inventory,
+            tracked_ids=self._tracked_mesh_ids,
+            want_device=lambda device_id: self._include is None or self._include(device_id),
+            can_write=self._mesh_can_write,
+        )
         mqtt.on_command(self._on_command)
+
+    def _next_generation(self) -> int:
+        # Globally unique within this Bridge, so retired PID entries can be
+        # reclaimed without an ABA match against a still-running old command.
+        self._generation_serial += 1
+        return self._generation_serial
+
+    def _tracked_mesh_ids(self) -> frozenset[str]:
+        return frozenset(
+            pid for pid, device in self._devices.items() if device.device_id == _MESH_DEVICE_ID
+        )
+
+    def _retiring_mesh_ids(self) -> frozenset[str]:
+        return frozenset(
+            pid
+            for task, pid in self._mesh_feedback_tasks.items()
+            if task.get_name().startswith("brilliant-mqtt-mesh-retire-")
+        )
+
+    def _mesh_can_write(self, peripheral_id: str) -> bool:
+        device = self._devices.get(peripheral_id)
+        return (
+            not self._mesh_disabled
+            and device is not None
+            and device.device_id == _MESH_DEVICE_ID
+            and peripheral_id not in self._retiring_mesh_ids()
+            and self._included(device)
+        )
+
+    def _mesh_capture_current(
+        self, device: BrilliantDevice, *, check_sequence: bool = True
+    ) -> bool:
+        if device.device_id != _MESH_DEVICE_ID:
+            return True
+        if self._mesh_disabled or device.peripheral_id in self._retiring_mesh_ids():
+            return False
+        provenance = device.capture_provenance
+        return provenance is None or (
+            provenance.source_generation == self._bus.capture_generation
+            and (
+                not check_sequence
+                or provenance.source_generation != self._mesh_inventory_source
+                or provenance.sequence > self._mesh_invalid_through
+            )
+        )
+
+    def _mesh_binding_current(self, device: BrilliantDevice, generation: int | None) -> bool:
+        if device.device_id != _MESH_DEVICE_ID:
+            return True
+        current = self._devices.get(device.peripheral_id)
+        return (
+            self._mesh_feedback_enabled
+            and self._mesh_can_write(device.peripheral_id)
+            # Completion authority follows the saved binding, not another PID's removal.
+            and self._mesh_capture_current(device, check_sequence=False)
+            and self._command_generation.get(device.peripheral_id) == generation
+            and current is not None
+            and self._same_binding(current, device)
+        )
+
+    def _retire_mesh(self, peripheral_id: str) -> None:
+        device = self._devices.get(peripheral_id)
+        if device is None or device.device_id != _MESH_DEVICE_ID:
+            return
+        for task, pid in tuple(self._mesh_feedback_tasks.items()):
+            if pid == peripheral_id and task.get_name().startswith("brilliant-mqtt-mesh-retire-"):
+                if not task.done():
+                    return
+                self._mesh_feedback_tasks.pop(task, None)
+        prefix = f"brilliant/{self._panel}/{peripheral_id}/"
+        topics = tuple(
+            sorted(
+                {topic for topic, (pid, _) in self._by_cmd_topic.items() if pid == peripheral_id}
+                | {topic for topic in self._subscribed if topic.startswith(prefix)}
+            )
+        )
+        configs = tuple(config_topic(d) for d in entities_for(device, self._panel))
+        self._command_generation.pop(peripheral_id, None)
+        self._mesh_write_generation.pop(peripheral_id, None)
+        for topic in topics:
+            self._by_cmd_topic.pop(topic, None)
+        timer = self._mesh_confirm_tasks.get(peripheral_id)
+        self._drop_pending_mesh(peripheral_id)
+        if timer is not None:
+            self._mesh_feedback_tasks[timer] = peripheral_id
+        for task, pid in self._mesh_feedback_tasks.items():
+            if pid == peripheral_id:
+                task.cancel()
+        self._mesh_feedback.pop(peripheral_id, None)
+        self._last_state_fields.pop(peripheral_id, None)
+        self._last_state_payload.pop(peripheral_id, None)
+        if self._deriver is not None:
+            self._deriver.forget(peripheral_id)
+        for mapping in (self._last_reassert, self._reassert_retry_interval_s):
+            for key in tuple(mapping):
+                if key[0] == peripheral_id:
+                    mapping.pop(key, None)
+        self._missing_var_logged = {
+            key for key in self._missing_var_logged if key[0] != peripheral_id
+        }
+        task = asyncio.create_task(
+            self._clean_mesh_device(device, configs, topics),
+            name=f"brilliant-mqtt-mesh-retire-{peripheral_id}",
+        )
+        self._mesh_feedback_tasks[task] = peripheral_id
+
+    def _on_mesh_inventory(self, evidence: MeshInventory) -> bool:
+        provenance = evidence.provenance
+        if provenance is not None:
+            if provenance.source_generation != self._bus.capture_generation:
+                return False
+            if provenance.source_generation != self._mesh_inventory_source:
+                self._mesh_inventory_source = provenance.source_generation
+                self._mesh_invalid_through = -1
+            if provenance.sequence <= self._mesh_invalid_through:
+                return False
+        removals = set(evidence.deleted_ids)
+        if evidence.complete and evidence.peripheral_ids:
+            for pid in self._tracked_mesh_ids() - evidence.peripheral_ids:
+                captured = self._devices[pid].capture_provenance
+                if (
+                    provenance is None
+                    or captured is None
+                    or (captured.source_generation, captured.sequence)
+                    <= (provenance.source_generation, provenance.sequence)
+                ):
+                    removals.add(pid)
+        overflow = evidence.count > MESH_CAPACITY
+        if not overflow and not evidence.complete:
+            overflow = len(self._tracked_mesh_ids() | evidence.peripheral_ids) > MESH_CAPACITY
+        if overflow:
+            self._mesh_disabled = True
+            removals.update(self._tracked_mesh_ids())
+            for task in self._mesh_feedback_tasks:
+                if task.get_name() == "brilliant-mqtt-mesh-online":
+                    task.cancel()
+        if removals:
+            if provenance is not None:
+                # A fitting deletion frame can also carry healthy observations;
+                # retiring IDs are excluded separately by their cleanup slots.
+                self._mesh_invalid_through = max(
+                    self._mesh_invalid_through,
+                    provenance.sequence - (0 if overflow else 1),
+                )
+            for pid in removals:
+                self._retire_mesh(pid)
+        retiring = self._retiring_mesh_ids()
+        for pid in retiring:
+            self._retire_mesh(pid)
+        if evidence.complete and evidence.peripheral_ids and not overflow and not retiring:
+            self._mesh_disabled = False
+        if self._mesh_disabled and not any(
+            task.get_name() == "brilliant-mqtt-mesh-offline" and not task.done()
+            for task in self._mesh_feedback_tasks
+        ):
+            task = asyncio.create_task(
+                self._publish_mesh_offline(), name="brilliant-mqtt-mesh-offline"
+            )
+            self._mesh_feedback_tasks[task] = ""
+        return not self._mesh_disabled and (
+            len(self._tracked_mesh_ids() | evidence.peripheral_ids) <= MESH_CAPACITY
+        )
+
+    async def _clean_mesh_device(
+        self, device: BrilliantDevice, configs: tuple[str, ...], topics: tuple[str, ...]
+    ) -> None:
+        current = asyncio.current_task()
+        pid = device.peripheral_id
+        try:
+            tasks = [
+                task
+                for task, owner in self._mesh_feedback_tasks.items()
+                if owner == pid and task is not current
+            ]
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+                for task in tasks:
+                    self._mesh_feedback_tasks.pop(task, None)
+            for topic in topics:
+                await self._mqtt.unsubscribe(topic)
+                self._subscribed.discard(topic)
+            for topic in (*configs, state_topic(self._panel, pid)):
+                if not self._included(device):
+                    return
+                await self._async_publish_retained(topic, "")
+            if not self._included(device):
+                return
+            if self._devices.get(pid) is device:
+                self._devices.pop(pid, None)
+            if current is not None:
+                self._mesh_feedback_tasks.pop(current, None)
+        except Exception:
+            # Retain this device/task slot until a later inventory retries.
+            logger.exception("mesh cleanup failed for %s; retaining its capacity slot", pid)
+
+    async def _publish_mesh_offline(self) -> None:
+        try:
+            online = [
+                task
+                for task in self._mesh_feedback_tasks
+                if task.get_name() == "brilliant-mqtt-mesh-online"
+            ]
+            if online:
+                await asyncio.gather(*online, return_exceptions=True)
+            if (
+                self._mesh_disabled
+                and self._panel == _MESH_PANEL
+                and (self._include is None or self._include(_MESH_DEVICE_ID))
+                and self._mesh_availability != "offline"
+            ):
+                await self._async_publish_retained(availability_topic(self._panel), "offline")
+                self._mesh_availability = "offline"
+        except Exception:
+            logger.exception("mesh offline publish failed; next inventory will retry")
+        finally:
+            task = asyncio.current_task()
+            if task is not None:
+                self._mesh_feedback_tasks.pop(task, None)
+
+    async def _wait_mesh_cleanup(self) -> None:
+        tasks = [
+            task
+            for task in self._mesh_feedback_tasks
+            if task.get_name().startswith(
+                ("brilliant-mqtt-mesh-retire-", "brilliant-mqtt-mesh-offline")
+            )
+        ]
+        if tasks:
+            await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+
+    async def _publish_mesh_online(self) -> None:
+        if self._mesh_disabled:
+            return
+        task = asyncio.create_task(
+            self._async_publish_retained(availability_topic(self._panel), "online"),
+            name="brilliant-mqtt-mesh-online",
+        )
+        self._mesh_feedback_tasks[task] = ""
+        try:
+            await task
+            if not self._mesh_disabled:
+                self._mesh_availability = "online"
+        except asyncio.CancelledError:
+            if not self._mesh_disabled:
+                raise
+        finally:
+            self._mesh_feedback_tasks.pop(task, None)
+
+    async def _mesh_broker_operation(
+        self, device: BrilliantDevice, operation: Callable[[], Awaitable[None]]
+    ) -> bool:
+        if not self._mesh_capture_current(device):
+            return False
+        pid = device.peripheral_id
+        generation = self._command_generation.get(pid)
+
+        async def run() -> None:
+            await operation()
+
+        task = asyncio.create_task(run(), name=f"brilliant-mqtt-mesh-broker-{pid}")
+        self._mesh_feedback_tasks[task] = pid
+        try:
+            await task
+        except asyncio.CancelledError:
+            if (
+                self._mesh_capture_current(device)
+                and self._command_generation.get(pid) == generation
+            ):
+                raise
+        finally:
+            self._mesh_feedback_tasks.pop(task, None)
+        return (
+            self._mesh_capture_current(device) and self._command_generation.get(pid) == generation
+        )
 
     def _included(self, device: BrilliantDevice) -> bool:
         """True when *device* is in this bridge's scope (no filter = everything).
@@ -357,9 +649,12 @@ class Bridge:
         if previous is None or not self._same_binding(previous, device):
             # These are translate_command's snapshot inputs. Observed values
             # and a new snapshot object do not change the command binding.
-            self._command_generation[device.peripheral_id] = (
-                self._command_generation.get(device.peripheral_id, 0) + 1
-            )
+            self._command_generation[device.peripheral_id] = self._next_generation()
+        if (
+            device.device_id == _MESH_DEVICE_ID
+            and device.peripheral_id not in self._mesh_write_generation
+        ):
+            self._mesh_write_generation[device.peripheral_id] = self._next_generation()
         self._devices[device.peripheral_id] = device
 
     def is_privacy_off(self) -> bool:
@@ -501,11 +796,8 @@ class Bridge:
     async def reconcile(self) -> None:
         """Publish availability, discovery configs, and initial state for all devices.
 
-        Idempotent for re-publishing and additions: safe to call repeatedly;
-        already-subscribed command topics are skipped. Stale
-        peripherals are NOT pruned — out of scope; removal is handled
-        operationally by clearing the retained config topic (see
-        docs/reference/deployment.md).
+        Idempotent for re-publishing and additions. Mesh membership/removal
+        evidence arrives separately from the bus before this list is delivered.
         """
         # Read the bus and stamp the liveness heartbeat BEFORE any broker-dependent
         # publish. A broker that rejects or hangs the availability PUBLISH (or
@@ -524,6 +816,9 @@ class Bridge:
         if not self._feedback_alive(lifecycle):
             return
         self._beat()
+        await self._wait_mesh_cleanup()
+        if not self._feedback_alive(lifecycle):
+            return
         self._mesh_feedback_enabled = True
         self._observe_privacy_snapshot(devices)
 
@@ -534,10 +829,12 @@ class Bridge:
                 observed = self._derived(captured)
                 self._remember_native_observation(observed)
 
-        await self._async_publish_retained(
-            availability_topic(self._panel),
-            "online",
-        )
+        status = "offline" if self._panel == _MESH_PANEL and self._mesh_disabled else "online"
+        if self._panel == _MESH_PANEL and status == "online":
+            await self._publish_mesh_online()
+        elif status != "offline" or self._mesh_availability != status:
+            await self._async_publish_retained(availability_topic(self._panel), status)
+            self._mesh_availability = status
         if not self._feedback_alive(lifecycle):
             return
 
@@ -564,6 +861,8 @@ class Bridge:
 
         n_devices = n_entities = 0
         for device in devices:
+            if not self._mesh_capture_current(device):
+                continue
             descriptors = entities_for(device, self._panel)
             if not descriptors:
                 # UNKNOWN / SENSOR — no HA entity; skip entirely.
@@ -598,12 +897,27 @@ class Bridge:
                 device = self._remember_native_observation(observed)
                 self._observe_mesh_pending(device)
                 for descriptor in descriptors:
-                    await self._async_publish_retained(
-                        config_topic(descriptor),
-                        config_payload(descriptor, sw_version=sw_version),
-                    )
+                    discovery_topic = config_topic(descriptor)
+                    discovery_payload = config_payload(descriptor, sw_version=sw_version)
+                    if device.device_id == _MESH_DEVICE_ID:
+
+                        async def publish_config(
+                            target_topic: str = discovery_topic,
+                            target_payload: str = discovery_payload,
+                        ) -> None:
+                            await self._async_publish_retained(target_topic, target_payload)
+
+                        if not await self._mesh_broker_operation(device, publish_config):
+                            break
+                    else:
+                        await self._async_publish_retained(discovery_topic, discovery_payload)
                     if not self._feedback_alive(lifecycle):
                         return
+                    if not self._mesh_capture_current(device):
+                        break
+
+            if not self._mesh_capture_current(device):
+                continue
 
             n_devices += 1
             n_entities += len(descriptors)
@@ -621,13 +935,26 @@ class Bridge:
             # Subscribe command topics: the primary JSON topic for light/switch,
             # plus a per-variable topic for every aux switch/number/button.
             for descriptor in descriptors:
+                if not self._mesh_capture_current(device):
+                    break
                 self._register_command_topic(device.peripheral_id, descriptor)
                 topic = self._command_topic_for(device.peripheral_id, descriptor)
                 if topic is None or topic in self._subscribed:
                     continue
-                await self._mqtt.subscribe(topic)
+                if device.device_id == _MESH_DEVICE_ID:
+
+                    async def subscribe_command(target_topic: str = topic) -> None:
+                        await self._mqtt.subscribe(target_topic)
+
+                    if not await self._mesh_broker_operation(device, subscribe_command):
+                        break
+                else:
+                    await self._mqtt.subscribe(topic)
                 if not self._feedback_alive(lifecycle):
                     return
+                if not self._mesh_capture_current(device):
+                    await self._mqtt.unsubscribe(topic)
+                    break
                 self._subscribed.add(topic)
 
         logger.info(
@@ -673,9 +1000,7 @@ class Bridge:
         route = (peripheral_id, d if d.command_var is not None else None)
         previous = self._by_cmd_topic.get(topic)
         if previous is not None and previous != route:
-            self._command_generation[peripheral_id] = (
-                self._command_generation.get(peripheral_id, 0) + 1
-            )
+            self._command_generation[peripheral_id] = self._next_generation()
         self._by_cmd_topic[topic] = route
 
     async def withdraw(self) -> None:
@@ -698,16 +1023,17 @@ class Bridge:
         # past its pending entry, mid-publish).
         topics = list(self._by_cmd_topic)
         for peripheral_id in self._command_generation:
-            self._command_generation[peripheral_id] += 1
+            self._command_generation[peripheral_id] = self._next_generation()
         self._by_cmd_topic.clear()
-        self._subscribed.clear()
+        retiring_prefixes = tuple(
+            f"brilliant/{self._panel}/{pid}/" for pid in self._retiring_mesh_ids()
+        )
+        self._subscribed = {t for t in self._subscribed if t.startswith(retiring_prefixes)}
         for peripheral_id in set(self._pending_mesh) | set(self._mesh_confirm_tasks):
             self._drop_pending_mesh(peripheral_id)
-        # Invalidate — never clear — the write generations: a pre-withdraw bus
-        # write still in flight (it looked up its route before this point)
-        # must not match a generation minted after re-acquisition and
-        # resurrect its stale command (ABA); its completion is rejected, so it
-        # cannot arm a pending or publish either.
+        # Invalidate retained write generations before waiting. Retirement can
+        # reclaim entries; fresh bindings use the Bridge-wide serial so old
+        # issued completions cannot arm feedback after re-acquisition.
         await self.shutdown_mesh_feedback()
         await self.shutdown_wired_feedback()
         unsubscribed = 0
@@ -721,7 +1047,16 @@ class Bridge:
                 logger.exception("withdraw: unsubscribe failed for %s; continuing", topic)
         self._last_state_payload.clear()
         self._last_state_fields.clear()
-        self._devices.clear()
+        retiring = self._retiring_mesh_ids()
+        retiring_prefixes = tuple(f"brilliant/{self._panel}/{pid}/" for pid in retiring)
+        self._subscribed = {t for t in self._subscribed if t.startswith(retiring_prefixes)}
+        for pid in tuple(self._devices):
+            if pid not in retiring:
+                self._devices.pop(pid, None)
+        for generations in (self._command_generation, self._mesh_write_generation):
+            for pid in tuple(generations):
+                if pid not in self._devices:
+                    generations.pop(pid, None)
         self._wired_feedback_enabled = True
         if self._deriver is not None:
             # An ex-leader must not carry hold state into a re-acquisition;
@@ -753,6 +1088,7 @@ class Bridge:
                 # write timeouts from the rest of this method.
                 raise HotPollReadTimeout("hot poll bus read timed out") from error
             self._beat()
+        await self._wait_mesh_cleanup()
         if not self._feedback_alive(lifecycle):
             return
         self._observe_privacy_snapshot(devices)
@@ -760,6 +1096,8 @@ class Bridge:
             # Same scope filter as reconcile: the shared get_all returns every
             # bus device, including the other bridge's.
             if not self._included(device):
+                continue
+            if not self._mesh_capture_current(device):
                 continue
             if not entities_for(device, self._panel):
                 continue
@@ -813,6 +1151,8 @@ class Bridge:
             if not self._feedback_alive(lifecycle):
                 return
             if not self._included(device):
+                continue
+            if not self._mesh_capture_current(device):
                 continue
             wanted = {
                 **self._motion_default_wants(device),
@@ -873,6 +1213,7 @@ class Bridge:
                 self._last_reassert[(device.peripheral_id, vs.name)] = now
             self._throttle.last_ts = now
             writes += 1
+            generation = self._command_generation.get(device.peripheral_id)
             try:
                 await self._bus.set_variables(
                     device.device_id,
@@ -892,6 +1233,13 @@ class Bridge:
                 )
                 continue
             except Exception:
+                if device.device_id == _MESH_DEVICE_ID and (
+                    not self._mesh_feedback_enabled
+                    or not self._included(device)
+                    or not self._mesh_capture_current(device, check_sequence=False)
+                    or self._command_generation.get(device.peripheral_id) != generation
+                ):
+                    continue
                 for vs in drifted:
                     key = (device.peripheral_id, vs.name)
                     interval = self._reassert_retry_interval_s.get(
@@ -904,8 +1252,17 @@ class Bridge:
                     device.peripheral_id,
                 )
                 continue
+            if device.device_id == _MESH_DEVICE_ID and (
+                not self._mesh_feedback_enabled
+                or not self._included(device)
+                or not self._mesh_capture_current(device, check_sequence=False)
+                or self._command_generation.get(device.peripheral_id) != generation
+            ):
+                continue
             for vs in drifted:
                 self._reassert_retry_interval_s.pop((device.peripheral_id, vs.name), None)
+            if not self._mesh_binding_current(device, generation):
+                continue
             logger.info(
                 "reconcile-desired %s/%s: %s",
                 device.device_id,
@@ -954,8 +1311,14 @@ class Bridge:
             await self._publish_wired_slot(peripheral_id, force=force)
             return
         fields = self._project_pending_mesh(peripheral_id, fields)
-        mesh_feedback = "mesh_write_status" in fields
-        if mesh_feedback and (not self._mesh_feedback_enabled or not self._included(device)):
+        mesh_feedback = device.device_id == _MESH_DEVICE_ID
+        if mesh_feedback and (
+            not self._mesh_feedback_enabled
+            or not self._mesh_can_write(peripheral_id)
+            or not self._mesh_capture_current(
+                device, check_sequence=self._devices.get(peripheral_id) is not device
+            )
+        ):
             return
         # Accepted parity exception: dict equality treats numerically-equal
         # values as equal (-0.0 == 0.0, 1 == 1.0), so such a re-rendering keeps
@@ -1153,7 +1516,11 @@ class Bridge:
 
     def _set_mesh_feedback(self, peripheral_id: str, record: _PendingMeshWrite | None) -> None:
         for task, pid in self._mesh_feedback_tasks.items():
-            if pid == peripheral_id and task.cancel():
+            if (
+                pid == peripheral_id
+                and not task.get_name().startswith("brilliant-mqtt-mesh-broker-")
+                and task.cancel()
+            ):
                 # Bytes may already be retained before local completion/cache commit.
                 # The next publish must repair that uncertain broker state.
                 self._last_state_fields.pop(peripheral_id, None)
@@ -1168,12 +1535,20 @@ class Bridge:
         self._mesh_feedback_enabled = False
         self._mesh_feedback.clear()
         for peripheral_id in self._mesh_write_generation:
-            self._mesh_write_generation[peripheral_id] += 1
+            self._mesh_write_generation[peripheral_id] = self._next_generation()
         tasks = list(self._mesh_feedback_tasks)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # Cancelled retirement retains cleanup debt in its device/task slot,
+        # just like a failed unsubscribe. Other joined cancellations can go.
+        for task in tasks:
+            if task.cancelled() and (
+                not task.get_name().startswith("brilliant-mqtt-mesh-retire-")
+                or self._mesh_feedback_tasks.get(task) not in self._devices
+            ):
+                self._mesh_feedback_tasks.pop(task, None)
 
     async def _async_publish_retained(self, topic: str, payload: str) -> None:
         """Publish through the panel ledger, or directly for the mesh bridge."""
@@ -1186,7 +1561,7 @@ class Bridge:
         """Handle a bus change event: update stored snapshot and re-publish state."""
         # The shared-bus fan-out delivers every device's changes to every
         # bridge — an out-of-scope device must not even be snapshotted.
-        if not self._included(device):
+        if not self._included(device) or not self._mesh_capture_current(device):
             return
         native_observation = device
         if device.device_id == _MESH_DEVICE_ID and not (
@@ -1397,6 +1772,8 @@ class Bridge:
         )
         if isinstance(result, Superseded):
             return
+        if not self._mesh_binding_current(device, generation):
+            return
         await self._echo_state(peripheral_id, sets)
 
     async def _write_command(
@@ -1507,7 +1884,7 @@ class Bridge:
         # while this write is in flight — the old pending must not keep
         # confirming, contradicting, or expiring against a target that is no
         # longer wanted.
-        generation = self._mesh_write_generation.get(peripheral_id, 0) + 1
+        generation = self._next_generation()
         self._mesh_write_generation[peripheral_id] = generation
         self._drop_pending_mesh(peripheral_id)
         self._set_mesh_feedback(
@@ -1751,6 +2128,12 @@ class Bridge:
         device = self._devices.get(peripheral_id)
         if device is None:
             # Write already happened; nothing to echo without a snapshot.
+            return
+        if device.device_id == _MESH_DEVICE_ID and (
+            not self._mesh_feedback_enabled
+            or not self._mesh_can_write(peripheral_id)
+            or not self._mesh_capture_current(device, check_sequence=False)
+        ):
             return
 
         # Build a NEW variables dict — never mutate one a pending callback may share.
