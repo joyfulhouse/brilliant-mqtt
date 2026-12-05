@@ -140,17 +140,22 @@ bidirectional control.
   without an HA entity. Capacity is checked before inspecting variables or
   materializing peripheral snapshots. Overflow disables mesh command service
   and clears its routes, subscriptions and feedback; wired service continues.
-  A load is retired only on coherent explicit peripheral/device deletion or a
-  successful, non-empty complete inventory that lacks its ID. Empty inventories
-  preserve existing loads and command eligibility because the observer's mirror can
-  silently freeze or return empty (poc-findings section 8b). Partial pushes do
-  not prove absence. Revocation blocks unissued writes at the native issue
-  boundary; already-issued RPCs keep their existing completion contract.
-  Retirement clears that member's motion hold along with its cached state and
-  feedback, while preserving healthy members' motion state. Outstanding broker
-  cleanup still counts toward capacity but does not block fitting, current
-  observations or valid issued completions for healthy members. A deletion
-  frame's copied siblings do not become fresh write-confirmation evidence.
+  Capacity uncertainty blocks new mesh admissions and native write starts until
+  a full, settled fitting read proves capacity. This includes an in-flight read
+  or delivery, missing capture sequence, overflow and pending broker cleanup.
+  The native fence applies to the aggregate mesh scope, including infrastructure
+  writers such as virtual-slider configuration; it does not require an HA entity.
+  Positive per-PID checks still govern entity, route and subscription creation.
+  Already-issued RPCs keep their existing completion, locking and deadline contract.
+  Removal evidence is limited to coherent explicit whole-device deletion.
+  Per-peripheral deletion and missing IDs in complete inventories do not retire
+  loads; inventory-inferred removal is deferred. An empty read never retires
+  loads because the observer mirror can silently freeze or return empty
+  (poc-findings section 8b). It may finish a harmless transient read fence in an
+  already healthy scope, but cannot recover overflow, deletion, missing sequence,
+  cleanup or initial uncertainty. Recovery requires a newer non-empty settled
+  fitting read. Mesh cleanup runs in existing task storage while the shared
+  session can continue panel polling and election work.
 - **Scene/mode bridge (opt-in):** when `SCENE_BRIDGE_ENABLED=1`, a
   `SceneBridge` runs on the *same* bus and MQTT sessions (no second adapter):
   it publishes the panel's scene/mode catalogs and execution events under

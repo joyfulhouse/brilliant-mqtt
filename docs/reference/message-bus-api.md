@@ -140,9 +140,11 @@ the public schema and implementation, not a new live-panel observation:
   independently of that flag.
 - The pinned `SubscriptionNotification` schema distinguishes whole-device
   deletion (`deleted=True`, an empty modified-peripheral list, and no populated
-  peripheral map) from `ModifiedPeripheral.deleted`. These are explicit
-  deletion signals. An ordinary empty complete read has neither signal and
-  must not be treated as deletion evidence.
+  peripheral map) from `ModifiedPeripheral.deleted`. These are distinct wire
+  signals. The mesh capacity bridge handles coherent whole-device deletion;
+  per-peripheral and inventory-inferred removal are deferred. An ordinary empty
+  complete read has neither signal and must not be treated as deletion evidence
+  or as recovery from unresolved mesh capacity uncertainty.
 
 No disagreement with the recorded pilot observations was found. No recorded
 notification payload is checked into the repository, so schema-shaped test

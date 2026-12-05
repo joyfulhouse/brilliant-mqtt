@@ -97,9 +97,10 @@ class BusClient(Protocol):
     ) -> None:
         """Apply membership/revocation synchronously, before fields or delivery.
 
-        A false callback result defers materialization while cleanup owns slots.
-        Complete evidence commits only after the whole aggregate read succeeds.
-        The write predicate is checked again after the native device lock.
+        Begin closes native admission before the aggregate read's first await.
+        Complete evidence commits only after the aggregate succeeds; consumers
+        reserve its entire batch and finish broker delivery before opening admission.
+        The aggregate native predicate is checked again after the device lock.
         """
         ...
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Literal
 
 
 class DeviceKind(str, Enum):
@@ -102,9 +103,10 @@ class MeshInventory:
 
     count: int
     peripheral_ids: frozenset[str] = frozenset()
-    deleted_ids: frozenset[str] = frozenset()
     complete: bool = False
     provenance: CaptureProvenance | None = None
+    phase: Literal["push", "begin", "preflight", "complete"] = "push"
+    deleted: bool = False
 
 
 @dataclass

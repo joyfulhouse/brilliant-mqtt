@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,7 +10,6 @@ import pytest
 
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import DesiredState
-from brilliant_mqtt.motion_derive import MotionDeriver
 from brilliant_mqtt.write_admission import WriteCancelled
 from tests.fakes import _RawDevice, _RawPeripheral, _RawVariable
 from tests.test_mesh_capacity_removal import (
@@ -171,7 +168,7 @@ async def test_whole_device_deletion_revokes_unseen_active_candidates(
     assert not rig.bridge._devices
 
 
-@pytest.mark.parametrize("revocation", ("deletion", "overflow"))
+@pytest.mark.parametrize("revocation", ("overflow",))
 @pytest.mark.parametrize("handed_off", (False, True))
 async def test_aux_only_late_state_cannot_restore_retired_state(
     capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, revocation: str, handed_off: bool
@@ -232,70 +229,6 @@ async def test_aux_only_late_state_cannot_restore_retired_state(
     assert "always" not in rig.bridge._devices
 
 
-@pytest.mark.parametrize("overflow", (False, True))
-@pytest.mark.parametrize("new_source", (False, True))
-async def test_stale_read_preserves_newer_queued_candidates(
-    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, overflow: bool, new_source: bool
-) -> None:
-    rig = capacity_rig
-    assert rig.raw.peripherals is not None
-    before = (
-        _RawDevice("ble_mesh", {f"old-{i}": _load() for i in range(257)})
-        if overflow
-        else copy.deepcopy(rig.raw)
-    )
-    read_entered, read_release = asyncio.Event(), asyncio.Event()
-    broker_entered, broker_release = asyncio.Event(), asyncio.Event()
-    original_get = rig.harness.observers[0].get_device
-    original_publish = rig.mqtt.publish
-
-    async def get_device(device_id: str) -> _RawDevice:
-        if device_id == "ble_mesh":
-            read_entered.set()
-            await read_release.wait()
-            return before
-        result = await original_get(device_id)
-        assert isinstance(result, _RawDevice)
-        return result
-
-    async def publish(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
-        if topic == "brilliant/mesh/load/state" and payload:
-            broker_entered.set()
-            await broker_release.wait()
-        await original_publish(topic, payload, retain, qos)
-
-    monkeypatch.setattr(rig.harness.observers[0], "get_device", get_device)
-    monkeypatch.setattr(rig.mqtt, "publish", publish)
-    old = asyncio.create_task(rig.adapter.get_all())
-    try:
-        await asyncio.wait_for(read_entered.wait(), 2)
-        if new_source:
-            rig.adapter._on_proc_reconnect()
-        rig.raw.peripherals.pop("blocker")
-        await rig.notify([_report("blocker", deleted=True)])
-        rig.raw.peripherals["new"] = _load()
-        rig.raw.peripherals["load"].variables["on"].value = "0"
-        await rig.harness.observers[0].handle_notification(
-            notification=SimpleNamespace(
-                updated_device=rig.raw,
-                deleted=False,
-                modified_peripherals=[_report(pid) for pid in rig.raw.peripherals],
-            )
-        )
-        await asyncio.wait_for(broker_entered.wait(), 2)
-        read_release.set()
-        await asyncio.wait_for(old, 2)
-    finally:
-        read_release.set()
-        broker_release.set()
-        await asyncio.gather(old, return_exceptions=True)
-    await rig.drain()
-    assert "new" in rig.bridge._devices
-    assert rig.availability()[-1] == "online"
-    await rig.mqtt.inject("brilliant/mesh/load/set", '{"state":"OFF"}')
-    assert rig.harness.write_starts == ["ble_mesh"]
-
-
 def _motion_load(score: str) -> _RawPeripheral:
     raw = _load()
     raw.variables.update(
@@ -304,191 +237,3 @@ def _motion_load(score: str) -> _RawPeripheral:
         motion_high_threshold=_RawVariable("45"),
     )
     return raw
-
-
-async def test_retirement_churn_reclaims_motion_history_only_for_retired_ids(
-    capacity_rig: _Rig,
-) -> None:
-    rig = capacity_rig
-    assert rig.raw.peripherals is not None
-    rig.bridge._deriver = MotionDeriver(60)
-    rig.raw.peripherals["load"] = _motion_load("255")
-    await rig.notify([_report("load")])
-    for index in range(257):
-        pid = f"motion-retired-{index}"
-        rig.raw.peripherals[pid] = _motion_load("255")
-        await rig.notify([_report(pid)])
-        rig.raw.peripherals.pop(pid)
-        await rig.notify([_report(pid, deleted=True)])
-    assert len(rig.bridge._devices) == 2
-    assert set(rig.bridge._deriver._last_hot) == {"load"}
-    rig.raw.peripherals["motion-retired-0"] = _motion_load("0")
-    rig.raw.peripherals["load"].variables["motion_score"].value = "0"
-    await rig.notify([_report("load"), _report("motion-retired-0")])
-    states = {
-        topic: json.loads(payload)
-        for topic, payload, _ in rig.mqtt.published
-        if topic.endswith("/state") and payload
-    }
-    assert states["brilliant/mesh/load/state"]["motion"] is True
-    assert states["brilliant/mesh/motion-retired-0/state"]["motion"] is False
-
-
-async def test_withdraw_during_retirement_reclaims_cancelled_tasks_and_reacquires(
-    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    rig = capacity_rig
-    assert rig.raw.peripherals is not None
-    fitting = dict(rig.raw.peripherals)
-    original = rig.mqtt.unsubscribe
-    topic = "brilliant/mesh/load/set"
-    for cycle in range(3):
-        entered, release = asyncio.Event(), asyncio.Event()
-
-        async def unsubscribe(
-            target: str,
-            *,
-            gate_entered: asyncio.Event = entered,
-            gate_release: asyncio.Event = release,
-        ) -> None:
-            if target == topic:
-                gate_entered.set()
-                await gate_release.wait()
-            await original(target)
-
-        monkeypatch.setattr(rig.mqtt, "unsubscribe", unsubscribe)
-        rig.raw.peripherals.pop("load")
-        await rig.harness.observers[0].handle_notification(
-            notification=SimpleNamespace(
-                updated_device=rig.raw,
-                deleted=False,
-                modified_peripherals=[_report("load", deleted=True)],
-            )
-        )
-        # Withdrawal may cancel retirement while it joins the prior confirmation,
-        # before unsubscribe starts. Either completion can release this gate.
-        withdrawing = asyncio.create_task(rig.bridge.withdraw())
-        gate = asyncio.create_task(entered.wait())
-        try:
-            done, _ = await asyncio.wait(
-                {gate, withdrawing}, timeout=2, return_when=asyncio.FIRST_COMPLETED
-            )
-            assert done
-        finally:
-            release.set()
-            await asyncio.wait_for(withdrawing, 2)
-            gate.cancel()
-            await asyncio.gather(gate, return_exceptions=True)
-            monkeypatch.setattr(rig.mqtt, "unsubscribe", original)
-        rig.raw.peripherals = dict(fitting)
-        await rig.bridge.reconcile()
-        assert topic in rig.bridge._by_cmd_topic
-        await rig.mqtt.inject(topic, '{"state":"OFF"}')
-        assert rig.harness.write_starts == ["ble_mesh"] * (cycle + 1)
-        assert not rig.bridge._mesh_feedback_tasks
-        assert rig.bridge._pending_mesh["load"].targets == {"on": "0"}
-        assert "load" in rig.bridge._mesh_confirm_tasks
-
-
-async def test_failed_retirement_debt_survives_withdraw_until_successful_retry(
-    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    rig = capacity_rig
-    assert rig.raw.peripherals is not None
-    fitting = dict(rig.raw.peripherals)
-    original = rig.mqtt.unsubscribe
-    topic = "brilliant/mesh/load/set"
-    blocked = True
-    attempts: list[str] = []
-
-    async def unsubscribe(target: str) -> None:
-        attempts.append(target)
-        if blocked and target == topic:
-            raise RuntimeError("synthetic retirement unsubscribe failure")
-        await original(target)
-
-    monkeypatch.setattr(rig.mqtt, "unsubscribe", unsubscribe)
-    rig.raw.peripherals.pop("load")
-    await rig.notify([_report("load", deleted=True)])
-    await rig.bridge.withdraw()
-    rig.raw.peripherals = fitting
-    await rig.bridge.reconcile()
-    assert topic not in rig.bridge._by_cmd_topic
-    await rig.mqtt.inject(topic, '{"state":"OFF"}')
-    assert rig.harness.write_starts == []
-    blocked = False
-    before_retry = attempts.count(topic)
-    await rig.bridge.reconcile()
-    assert attempts.count(topic) > before_retry
-    assert topic in rig.bridge._by_cmd_topic
-    await rig.mqtt.inject(topic, '{"state":"OFF"}')
-    assert rig.harness.write_starts == ["ble_mesh"]
-
-
-@pytest.mark.parametrize("reappear", (False, True))
-async def test_cancelled_retirement_debt_finishes_before_inventory_readmission(
-    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, reappear: bool
-) -> None:
-    rig = capacity_rig
-    assert rig.raw.peripherals is not None
-    fitting = dict(rig.raw.peripherals)
-    entered, release = asyncio.Event(), asyncio.Event()
-    retry_entered, retry_release = asyncio.Event(), asyncio.Event()
-    retry = False
-    original = rig.mqtt.unsubscribe
-    topic = "brilliant/mesh/load/set"
-
-    async def unsubscribe(target: str) -> None:
-        if target == topic:
-            if retry:
-                retry_entered.set()
-                await retry_release.wait()
-            else:
-                entered.set()
-                await release.wait()
-        await original(target)
-
-    monkeypatch.setattr(rig.mqtt, "unsubscribe", unsubscribe)
-    rig.raw.peripherals.pop("load")
-    await rig.harness.observers[0].handle_notification(
-        notification=SimpleNamespace(
-            updated_device=rig.raw,
-            deleted=False,
-            modified_peripherals=[_report("load", deleted=True)],
-        )
-    )
-    withdrawing = asyncio.create_task(rig.bridge.withdraw())
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-    finally:
-        release.set()
-        await asyncio.wait_for(withdrawing, 2)
-    retry = True
-    if reappear:
-        rig.raw.peripherals = fitting
-    reconciling = asyncio.create_task(rig.bridge.reconcile())
-    retry_started = asyncio.create_task(retry_entered.wait())
-    try:
-        done, _ = await asyncio.wait(
-            {reconciling, retry_started}, timeout=2, return_when=asyncio.FIRST_COMPLETED
-        )
-        assert retry_started in done, "cancelled retirement debt never retried"
-        assert topic not in rig.bridge._by_cmd_topic
-        await rig.mqtt.inject(topic, '{"state":"OFF"}')
-        assert rig.harness.write_starts == []
-    finally:
-        retry_release.set()
-        retry_started.cancel()
-        await asyncio.gather(retry_started, return_exceptions=True)
-        await asyncio.wait_for(reconciling, 2)
-    await rig.drain()
-    if reappear:
-        assert topic in rig.bridge._by_cmd_topic
-        await rig.mqtt.inject(topic, '{"state":"OFF"}')
-        assert rig.harness.write_starts == ["ble_mesh"]
-    else:
-        assert topic not in rig.mqtt.subscriptions
-        assert "load" not in rig.bridge._devices
-        assert "load" not in rig.bridge._last_state_fields
-        payloads = [p for t, p, _ in rig.mqtt.published if t == "brilliant/mesh/load/state"]
-        assert payloads[-1] == ""

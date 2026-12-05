@@ -92,9 +92,21 @@ class FakeBus:
         pass
 
     async def get_all(self) -> list[BrilliantDevice]:
+        self._capture_sequence += 1
+        boundary = CaptureProvenance(self.capture_generation, self._capture_sequence)
+        for callback in self._mesh_inventory_cbs:
+            callback(MeshInventory(0, provenance=boundary, phase="begin"))
         devices = [self._captured(device, complete=True) for device in self._devices]
+        devices = [
+            replace(d, capture_provenance=replace(d.capture_provenance, sequence=boundary.sequence))
+            if d.device_id == "ble_mesh" and d.capture_provenance is not None
+            else d
+            for d in devices
+        ]
         ids = frozenset(d.peripheral_id for d in devices if d.device_id == "ble_mesh")
-        evidence = MeshInventory(len(ids), ids, complete=True)
+        evidence = MeshInventory(
+            len(ids), ids, complete=True, provenance=boundary, phase="complete"
+        )
         accepted = all([callback(evidence) for callback in self._mesh_inventory_cbs])
         return [d for d in devices if accepted or d.device_id != "ble_mesh"]
 
@@ -140,7 +152,7 @@ class FakeBus:
     def _captured(self, device: BrilliantDevice, *, complete: bool) -> BrilliantDevice:
         if device.kind is DeviceKind.HARDWARE and device.capture_provenance is not None:
             return device
-        if device.device_id == "ble_mesh" or device.kind not in (
+        if device.device_id != "ble_mesh" and device.kind not in (
             DeviceKind.LIGHT,
             DeviceKind.SWITCH,
             DeviceKind.HARDWARE,

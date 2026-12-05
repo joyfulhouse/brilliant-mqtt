@@ -20,7 +20,7 @@ import math
 import secrets
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -602,7 +602,6 @@ class RpcBusAdapter:
         # starts a new incomparable source generation.
         self._capture_generation = 0
         self._capture_sequence = 0
-        self._mesh_fitting_inventory: CaptureProvenance | None = None
         self._privacy_revocation: CaptureProvenance | None = None
         self._field_eras: dict[tuple[str, str, str], int] = {}
         # Multiple consumers (panel bridge + mesh publisher) may each register
@@ -691,62 +690,45 @@ class RpcBusAdapter:
             for _, _, want, can_write in self._mesh_inventory_cbs
         )
 
-    def _mesh_candidate_count(
-        self, incoming: frozenset[str], deleted: frozenset[str] = frozenset()
-    ) -> int:
-        """Saturate before fields, including candidates still in a delivering frame."""
-        candidates: set[str] = set()
+    def _mesh_frames(self) -> Iterator[tuple[str, tuple[_PendingPeripheral, ...]]]:
+        for key, frames in self._pending_pushes.items():
+            scope = next((want for cb, _, want in self._change_cbs if cb == key[1]), None)
+            if key[0] not in (None, "ble_mesh") or (scope is not None and not scope("ble_mesh")):
+                continue
+            for frame in frames:
+                if frame[0] == "ble_mesh":
+                    yield frame
 
-        def include(peripheral_id: str) -> bool:
-            if peripheral_id not in candidates:
-                if len(candidates) == MESH_CAPACITY:
-                    return False
-                candidates.add(peripheral_id)
-            return True
-
-        for pid in incoming:
-            if not include(pid):
-                return MESH_CAPACITY + 1
+    def _mesh_candidate_count(self, incoming: frozenset[str]) -> int:
+        candidates = set(incoming)
+        if len(candidates) > MESH_CAPACITY:
+            return MESH_CAPACITY + 1
         for _, tracked_ids, want, _ in self._mesh_inventory_cbs:
             if want("ble_mesh"):
-                for pid in tracked_ids():
-                    if not include(pid):
+                candidates.update(tracked_ids())
+                if len(candidates) > MESH_CAPACITY:
+                    return MESH_CAPACITY + 1
+        for _, holders in self._mesh_frames():
+            for holder in holders:
+                if not holder.revoked:
+                    candidates.add(holder.peripheral_id)
+                    if len(candidates) > MESH_CAPACITY:
                         return MESH_CAPACITY + 1
-        for frames in self._pending_pushes.values():
-            for device_id, holders in frames:
-                if device_id == "ble_mesh":
-                    for holder in holders:
-                        if not holder.revoked and holder.peripheral_id not in deleted:
-                            if not include(holder.peripheral_id):
-                                return MESH_CAPACITY + 1
         return len(candidates)
 
     def _mesh_inventory(self, evidence: MeshInventory) -> bool:
-        provenance = evidence.provenance
-        fitting = self._mesh_fitting_inventory
-        if (
-            evidence.count > MESH_CAPACITY
-            and provenance is not None
-            and fitting is not None
-            and (provenance.source_generation, provenance.sequence)
-            < (fitting.source_generation, fitting.sequence)
+        if evidence.provenance is not None and (
+            evidence.provenance.source_generation != self._capture_generation
         ):
             return False
+        callbacks = [
+            callback for callback, _, want, _ in self._mesh_inventory_cbs if want("ble_mesh")
+        ]
         accepted = evidence.count <= MESH_CAPACITY
-        for callback, _, want, _ in self._mesh_inventory_cbs:
-            if want("ble_mesh"):
-                accepted = callback(evidence) and accepted
-        # Capacity freshness must not invalidate older queued positive captures.
-        if (
-            accepted
-            and evidence.peripheral_ids
-            and provenance is not None
-            and provenance.source_generation == self._capture_generation
-            and (fitting is None or provenance.sequence > fitting.sequence)
-        ):
-            self._mesh_fitting_inventory = provenance
-        # Cancellation also reaches a selected admission resident on the lock,
-        # not just items still in the scheduler's waiting list.
+        for callback in callbacks:
+            accepted = callback(evidence) and accepted
+        if not callbacks:
+            return accepted
         for admission in tuple(self._write_admissions.values()):
             if (
                 admission.device_id == "ble_mesh"
@@ -754,74 +736,19 @@ class RpcBusAdapter:
                 and not self._mesh_can_write(admission.peripheral_id)
             ):
                 self._cancel_waiting(admission.ticket)
-        revoked = evidence.deleted_ids
-        overflow = evidence.count > MESH_CAPACITY
-        for frames in self._pending_pushes.values():
-            for device_id, holders in frames:
-                if device_id == "ble_mesh":
-                    for holder in holders:
-                        # Every revocation respects capture order, including an
-                        # overflow read rejected as stale by the Bridge.
-                        older_capture = evidence.provenance is None or (
-                            evidence.provenance.source_generation == self._capture_generation
-                            and (
-                                holder.capture_provenance.source_generation,
-                                holder.capture_provenance.sequence,
-                            )
-                            <= (
-                                evidence.provenance.source_generation,
-                                evidence.provenance.sequence,
-                            )
-                        )
-                        missing_from_read = (
-                            evidence.complete
-                            and bool(evidence.peripheral_ids)
-                            and holder.peripheral_id not in evidence.peripheral_ids
-                        )
-                        if older_capture and (
-                            overflow or holder.peripheral_id in revoked or missing_from_read
-                        ):
-                            holder.revoked = True
-        for key in tuple(self._field_eras):
-            if key[0] == "ble_mesh" and not self._mesh_can_write(key[1]):
-                self._field_eras.pop(key, None)
+        if evidence.phase == "begin" or evidence.deleted or evidence.count > MESH_CAPACITY:
+            for _, holders in self._mesh_frames():
+                for holder in holders:
+                    if evidence.provenance is None or (
+                        holder.capture_provenance.source_generation,
+                        holder.capture_provenance.sequence,
+                    ) <= (evidence.provenance.source_generation, evidence.provenance.sequence):
+                        holder.revoked = True
+        if evidence.deleted or evidence.count > MESH_CAPACITY:
+            for key in tuple(self._field_eras):
+                if key[0] == "ble_mesh":
+                    self._field_eras.pop(key, None)
         return accepted
-
-    def _mesh_deletions(self, notification: Any, peripherals: Any) -> frozenset[str]:
-        """Scan PID/boolean deletion metadata only; retain bounded tracked IDs."""
-        tracked: set[str] = set()
-        for _, ids, want, _ in self._mesh_inventory_cbs:
-            if want("ble_mesh"):
-                tracked.update(ids())
-        for frames in self._pending_pushes.values():
-            for device_id, holders in frames:
-                if device_id == "ble_mesh":
-                    tracked.update(holder.peripheral_id for holder in holders if not holder.revoked)
-        if not tracked:
-            return frozenset()
-        reports = getattr(notification, "modified_peripherals", None)
-        if not isinstance(reports, (list, tuple)):
-            return frozenset()
-        if getattr(notification, "deleted", None) is True:
-            # Native device deletion has no mirror or peripheral updates.
-            return frozenset(tracked) if not peripherals and not reports else frozenset()
-        if getattr(notification, "deleted", None) is not False:
-            return frozenset()
-        seen: set[str] = set()
-        deleted: set[str] = set()
-        for report in reports:
-            pid = getattr(report, "peripheral_id", None)
-            if not isinstance(pid, str) or pid not in tracked:
-                continue
-            if pid in seen:
-                deleted.discard(pid)
-                continue
-            seen.add(pid)
-            if getattr(report, "deleted", None) is True and (
-                peripherals is None or pid not in peripherals
-            ):
-                deleted.add(pid)
-        return frozenset(deleted)
 
     def _begin_session(self) -> int:
         """Reset per-session state at the top of start() and return a fresh token.
@@ -869,7 +796,6 @@ class RpcBusAdapter:
     def _advance_capture_generation(self) -> None:
         self._capture_generation += 1
         self._capture_sequence = 0
-        self._mesh_fitting_inventory = None
         self._privacy_revocation = None
         self._field_eras.clear()
 
@@ -1118,19 +1044,21 @@ class RpcBusAdapter:
         # handler's broad catch.
         peripherals = getattr(raw_device, "peripherals", None)
         capture_provenance = self._next_capture_provenance()
-        deleted: frozenset[str] = frozenset()
         if device_id == "ble_mesh":
             count = len(peripherals) if peripherals is not None else 0
             if count > MESH_CAPACITY:
                 self._mesh_inventory(MeshInventory(count, provenance=capture_provenance))
                 return
             incoming = frozenset(peripherals or ())
-            deleted = self._mesh_deletions(notification, peripherals)
             evidence = MeshInventory(
-                self._mesh_candidate_count(incoming, deleted),
+                self._mesh_candidate_count(incoming),
                 incoming,
-                deleted,
                 provenance=capture_provenance,
+                deleted=(
+                    getattr(notification, "deleted", None) is True
+                    and not peripherals
+                    and getattr(notification, "modified_peripherals", None) == []
+                ),
             )
             if not self._mesh_inventory(evidence):
                 return
@@ -1174,8 +1102,6 @@ class RpcBusAdapter:
                 peripheral_id in reported_peripheral_ids,
             )
             for peripheral_id, frozen in frozen_peripherals.items()
-            # A deletion frame's copied siblings are not fresh value reports.
-            if not deleted or peripheral_id in reported_peripheral_ids
         )
         self._capture_privacy_revocation(
             device_id, capture_provenance, (p.snapshot for p in snapshot)
@@ -1343,6 +1269,9 @@ class RpcBusAdapter:
             return
         logger.warning("bus processor reconnected; re-subscribing and re-reconciling")
         self._advance_capture_generation()
+        self._mesh_inventory(
+            MeshInventory(0, provenance=self._next_capture_provenance(), phase="begin")
+        )
         self._note_push()
         self._note_reconnect()
         self._spawn(self._after_reconnect(session))
@@ -1399,26 +1328,27 @@ class RpcBusAdapter:
         devices: list[BrilliantDevice] = []
         mesh_inventory: MeshInventory | None = None
         device_ids = (own_id, *self._extra_device_ids) if include_extras else (own_id,)
+        mesh_boundary = self._next_capture_provenance() if "ble_mesh" in device_ids else None
+        if mesh_boundary is not None:
+            self._mesh_inventory(MeshInventory(0, provenance=mesh_boundary, phase="begin"))
         for device_id in device_ids:
-            boundary = self._next_capture_provenance()
-            raw_device = await asyncio.wait_for(
-                obs.get_device(device_id),
-                timeout=_READ_DEADLINE_S,
+            boundary = (
+                mesh_boundary
+                if device_id == "ble_mesh" and mesh_boundary is not None
+                else self._next_capture_provenance()
             )
+            raw_device = await asyncio.wait_for(obs.get_device(device_id), timeout=_READ_DEADLINE_S)
             if raw_device is None or getattr(raw_device, "peripherals", None) is None:
                 self._capture_privacy_revocation(device_id, boundary, ())
-                label = "own device" if device_id == own_id else "extra device"
-                logger.warning("%s id=%s not returned by get_device()", label, device_id)
-                continue
-            if device_id == "ble_mesh" and len(raw_device.peripherals) > MESH_CAPACITY:
-                self._mesh_inventory(
-                    MeshInventory(len(raw_device.peripherals), provenance=boundary)
-                )
+                logger.warning("device id=%s not returned by get_device()", device_id)
                 continue
             if device_id == "ble_mesh":
-                candidate_count = self._mesh_candidate_count(frozenset(raw_device.peripherals))
-                if candidate_count > MESH_CAPACITY:
-                    self._mesh_inventory(MeshInventory(candidate_count, provenance=boundary))
+                count = len(raw_device.peripherals)
+                ids = frozenset(raw_device.peripherals) if count <= MESH_CAPACITY else frozenset()
+                count = self._mesh_candidate_count(ids) if count <= MESH_CAPACITY else count
+                if not self._mesh_inventory(
+                    MeshInventory(count, ids, provenance=boundary, phase="preflight")
+                ):
                     continue
             raw_peripherals = dict(raw_device.peripherals)
             self._capture_privacy_revocation(device_id, boundary, raw_peripherals.values())
@@ -1441,11 +1371,11 @@ class RpcBusAdapter:
                     frozenset(raw_peripherals),
                     complete=True,
                     provenance=boundary,
+                    phase="complete",
                 )
-        # A failed later scoped read/normalization never authorizes removal
-        # from the abandoned aggregate result.
-        if mesh_inventory is not None and not self._mesh_inventory(mesh_inventory):
-            devices = [device for device in devices if device.device_id != "ble_mesh"]
+        if mesh_inventory is not None:
+            if not self._mesh_inventory(mesh_inventory):
+                devices = [d for d in devices if d.device_id != "ble_mesh"]
         return devices
 
     async def get_peripheral(self, device_id: str, peripheral_id: str) -> BrilliantDevice | None:
@@ -1455,6 +1385,12 @@ class RpcBusAdapter:
         raw = await obs.get_peripheral(device_id, peripheral_id)
         if raw is None:
             return None
+        if device_id == "ble_mesh":
+            incoming = frozenset((peripheral_id,))
+            if not self._mesh_inventory(
+                MeshInventory(self._mesh_candidate_count(incoming), incoming, provenance=boundary)
+            ):
+                return None
         return replace(
             normalize_peripheral(device_id, peripheral_id, raw),
             capture_provenance=self._field_capture(

@@ -458,6 +458,15 @@ async def test_standby_observer_skips_delta_fields_until_mesh_scope_is_active(
         assert touched == []
 
         active = True
+
+        # Acquisition settles capacity before admitting any positive frame.
+        async def get_device(device_id: str) -> _RawDevice:
+            result = frame.updated_device if device_id == "ble_mesh" else _RawDevice(device_id, {})
+            assert isinstance(result, _RawDevice)
+            return result
+
+        monkeypatch.setattr(harness.observers[0], "get_device", get_device, raising=False)
+        await bridge.poll_once()
         await harness.observers[0].handle_notification(notification=frame)
         while adapter._push_tasks:
             await asyncio.wait_for(asyncio.gather(*tuple(adapter._push_tasks.values())), timeout=2)

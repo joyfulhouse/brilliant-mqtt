@@ -165,9 +165,12 @@ async def test_poll_beats() -> None:
 async def test_prefetched_poll_does_not_read_or_beat() -> None:
     beats: list[int] = []
     mqtt = FakeMqtt()
-    b = Bridge(_RaisingBus([]), mqtt, "mesh", heartbeat=lambda: beats.append(1))
+    bus = _RaisingBus([_light()])
+    b = Bridge(bus, mqtt, "mesh", heartbeat=lambda: beats.append(1))
 
-    await b.poll_once([_light()])
+    # The shared-read owner supplies both complete evidence and its snapshot.
+    devices = await FakeBus.get_all(bus)
+    await b.poll_once(devices)
 
     assert beats == []
     assert mqtt.published

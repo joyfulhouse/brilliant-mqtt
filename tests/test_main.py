@@ -31,7 +31,13 @@ from brilliant_mqtt.config import Settings
 from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.ha_control_protocol import mode_command_topic, scene_command_topic
 from brilliant_mqtt.mesh_leader import MESH_LEADER_TOPIC, MeshLeader
-from brilliant_mqtt.model import BrilliantDevice, DeviceKind, MeshInventory, Variable
+from brilliant_mqtt.model import (
+    BrilliantDevice,
+    CaptureProvenance,
+    DeviceKind,
+    MeshInventory,
+    Variable,
+)
 from brilliant_mqtt.protocols import CommandSubscribeError
 from brilliant_mqtt.retained_topics import RetainedLedgerError
 from brilliant_mqtt.write_admission import AdmissionTicket, WriteClass
@@ -466,6 +472,7 @@ class _SessionBus:
         self.write_timeout_checks = 0
         self.last_push_age: float | None = None
         self.commands: list[tuple[str, str, list[VarSet]]] = []
+        self._capture_sequence = 0
         self._mesh_inventory_cbs: list[Callable[[MeshInventory], bool]] = []
 
     def on_reconnect(self, callback: Callable[[], Awaitable[None]]) -> None:
@@ -502,6 +509,11 @@ class _SessionBus:
 
     async def get_all(self, *, include_extras: bool = True) -> list[BrilliantDevice]:
         self.events.append("bus_get_all")
+        self._capture_sequence += 1
+        boundary = CaptureProvenance(self.capture_generation, self._capture_sequence)
+        if include_extras:
+            for callback in self._mesh_inventory_cbs:
+                callback(MeshInventory(0, provenance=boundary, phase="begin"))
         self.get_all_calls.append(include_extras)
         self.get_device_calls.append("own-device")
         if include_extras:
@@ -513,7 +525,13 @@ class _SessionBus:
         devices = self._get_all_snapshot()
         if include_extras:
             ids = frozenset(d.peripheral_id for d in devices if d.device_id == "ble_mesh")
-            evidence = MeshInventory(len(ids), ids, complete=True)
+            for device in devices:
+                if device.device_id == "ble_mesh":
+                    device.capture_provenance = boundary
+                    device.capture_complete = True
+            evidence = MeshInventory(
+                len(ids), ids, complete=True, provenance=boundary, phase="complete"
+            )
             accepted = all([callback(evidence) for callback in self._mesh_inventory_cbs])
             return [d for d in devices if accepted or d.device_id != "ble_mesh"]
         return devices

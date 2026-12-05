@@ -28,7 +28,7 @@ from brilliant_mqtt.bus import RpcBusAdapter, _session_client_name
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.mapping import EntityDescriptor
-from brilliant_mqtt.model import BrilliantDevice, DeviceKind, Variable
+from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance, DeviceKind, Variable
 from brilliant_mqtt.mqttio import _InboundMessage, _TopicDispatcher
 from brilliant_mqtt.write_admission import (
     AdmissionTicket,
@@ -644,14 +644,9 @@ class TestInteractiveScheduling:
         bridge = Bridge(harness.adapter, FakeMqtt(), "test", sleep=FakeSleeper())
         topic = "brilliant/test/slider/set"
         bridge._devices["slider"] = device
-        for gate_pid in ("blocker", "successor"):
-            bridge._devices[gate_pid] = BrilliantDevice(
-                "ble_mesh",
-                gate_pid,
-                "Admitted gate load",
-                DeviceKind.LIGHT,
-                variables={"on": Variable("on", "1", True)},
-            )
+        # This scheduler unit fixture starts with an already-settled mesh scope.
+        bridge._mesh_disabled = False
+        device.capture_provenance = CaptureProvenance(harness.adapter.capture_generation, 0)
         bridge._by_cmd_topic[topic] = ("slider", None)
 
         async def handle(message: _InboundMessage) -> None:
@@ -753,13 +748,8 @@ class TestInteractiveScheduling:
         )
         bridge._devices["slider"] = device
         if device_id == "ble_mesh":
-            bridge._devices["blocker"] = BrilliantDevice(
-                "ble_mesh",
-                "blocker",
-                "Admitted gate load",
-                DeviceKind.LIGHT,
-                variables={"on": Variable("on", "1", True)},
-            )
+            bridge._mesh_disabled = False
+            device.capture_provenance = CaptureProvenance(adapter.capture_generation, 0)
         descriptor = (
             EntityDescriptor(
                 "number",

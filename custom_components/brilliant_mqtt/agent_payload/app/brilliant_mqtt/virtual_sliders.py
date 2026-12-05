@@ -57,7 +57,7 @@ from brilliant_mqtt.slider_config import (
 from brilliant_mqtt.slider_config import (
     encode_slider_config as encode_slider_config,
 )
-from brilliant_mqtt.write_admission import Superseded
+from brilliant_mqtt.write_admission import Superseded, WriteCancelled
 
 logger = logging.getLogger(__name__)
 
@@ -684,6 +684,8 @@ class VirtualSliderController:
                     orphan.config_peripheral_id,
                     [VarSet(orphan.config_var_name, orphan.original_slider_config)],
                 )
+            except WriteCancelled:
+                continue
             except Exception:
                 logger.exception("Failed to restore orphaned slider binding for %s", sid)
                 continue
@@ -898,6 +900,8 @@ class VirtualSliderController:
                 spec.config_peripheral_id,
                 [VarSet(spec.config_var_name, target_b64)],
             )
+        except WriteCancelled:
+            return False
         except Exception:
             logger.exception(
                 "Failed to write %s on %s/%s for slider %s",
@@ -1438,6 +1442,9 @@ async def restore_all_persisted_slider_bindings(
                     cfg_periph,
                     [VarSet(cfg_var, orig_cfg)],
                 )
+            except WriteCancelled:
+                all_restored = False
+                continue
             except Exception:
                 logger.exception("Failed to restore slider binding for %s", sid)
                 all_restored = False

@@ -12,7 +12,7 @@ from brilliant_mqtt.bridge import Bridge, WriteThrottle
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.discovery import state_topic
-from brilliant_mqtt.model import BrilliantDevice, DeviceKind, Variable
+from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance, DeviceKind, Variable
 from brilliant_mqtt.write_admission import AdmissionTicket, WriteClass
 from tests.fakes import FakeBus, FakeClock, FakeMqtt
 
@@ -28,8 +28,19 @@ def _mesh_light(pid: str, **vars_: str) -> BrilliantDevice:
         name=pid,
         kind=DeviceKind.LIGHT,
         peripheral_type=27,
+        capture_provenance=CaptureProvenance(1, 0),
         variables={k: Variable(k, v) for k, v in vars_.items()},
     )
+
+
+async def _settle_maintenance_fixture(bridge: Bridge) -> None:
+    """Complete acquisition without consuming this unit test's desired-write tick."""
+    desired = bridge._desired
+    bridge._desired = None
+    try:
+        await bridge.poll_once()
+    finally:
+        bridge._desired = desired
 
 
 @pytest.mark.asyncio
@@ -82,6 +93,7 @@ async def test_enforce_writes_when_drifted(tmp_path: Path) -> None:
     ds.record("pidA", "enable_motion_score", "1")
     bridge = Bridge(bus, FakeMqtt(), "mesh", desired=ds, clock=FakeClock())
 
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired([dev])
 
     assert bus.commands == [("ble_mesh", "pidA", [_vs("enable_motion_score", "1")])]
@@ -95,6 +107,7 @@ async def test_enforce_no_write_when_matching(tmp_path: Path) -> None:
     ds.record("pidA", "enable_motion_score", "1")
     bridge = Bridge(bus, FakeMqtt(), "mesh", desired=ds, clock=FakeClock())
 
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired([dev])
 
     assert bus.commands == []
@@ -113,6 +126,7 @@ async def test_enforce_batches_multiple_vars_per_peripheral(tmp_path: Path) -> N
         bus, FakeMqtt(), "mesh", desired=ds, reconcile_min_write_spacing_s=0.0, clock=FakeClock()
     )
 
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired([dev])
 
     # exactly ONE set_variables call carrying BOTH drifted vars (no same-peripheral race)
@@ -134,6 +148,7 @@ async def test_enforce_rate_limited_per_var(tmp_path: Path) -> None:
     clock = FakeClock()
     bridge = Bridge(bus, FakeMqtt(), "mesh", desired=ds, reconcile_min_interval_s=60.0, clock=clock)
 
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired([dev])  # writes
     await bridge._enforce_desired([dev])  # within interval -> skipped
     assert len(bus.commands) == 1
@@ -160,6 +175,7 @@ async def test_enforce_per_tick_cap(tmp_path: Path) -> None:
         clock=FakeClock(),
     )
 
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired(devs)
 
     assert len(bus.commands) == 2  # capped; remaining catch up on later ticks
@@ -171,6 +187,7 @@ async def test_enforce_noop_when_desired_none() -> None:
     bus = FakeBus([dev])
     bridge = Bridge(bus, FakeMqtt(), "mesh", desired=None, clock=FakeClock())
 
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired([dev])
 
     assert bus.commands == []
@@ -208,6 +225,7 @@ async def test_enforce_continues_after_write_error(tmp_path: Path) -> None:
         bus, FakeMqtt(), "mesh", desired=ds, reconcile_min_write_spacing_s=0.0, clock=FakeClock()
     )
 
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired(devs)  # must not raise
 
     assert ("ble_mesh", "pidB", [_vs("enable_motion_score", "1")]) in bus.commands
@@ -252,6 +270,7 @@ async def test_enforce_restores_off_when_drifted_to_on(tmp_path: Path) -> None:
     ds.record("pidA", "enable_motion_score", "0")
     bridge = Bridge(bus, FakeMqtt(), "mesh", desired=ds, clock=FakeClock())
 
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired([dev])
 
     assert bus.commands == [("ble_mesh", "pidA", [_vs("enable_motion_score", "0")])]
@@ -279,6 +298,7 @@ async def test_enforce_min_write_spacing(tmp_path: Path) -> None:
     )
 
     # First call: pidA writes (no previous write), spacing blocks pidB.
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired(devs)
     assert len(bus.commands) == 1
     assert bus.commands[0][1] == "pidA"
@@ -333,6 +353,7 @@ async def test_enforce_spacing_backs_off_on_write_failure(tmp_path: Path) -> Non
         clock=FakeClock(),
     )
 
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired(devs)  # must not raise
 
     # The first write attempt (pidA) raises; _throttle.last_ts is still advanced
@@ -357,6 +378,7 @@ async def test_enforce_uses_persisted_desired_after_restart(tmp_path: Path) -> N
     bus = FakeBus([dev])
     bridge = Bridge(bus, FakeMqtt(), "mesh", desired=ds_loaded, clock=FakeClock())
 
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired([dev])
 
     assert bus.commands == [("ble_mesh", "pidA", [_vs("enable_motion_score", "1")])]
@@ -404,10 +426,12 @@ async def test_enforce_spacing_is_shared_across_bridges(tmp_path: Path) -> None:
     )
 
     # bridge1 writes pidA; throttle.last_ts is now set.
+    await _settle_maintenance_fixture(bridge1)
     await bridge1._enforce_desired([dev_a])
     assert len(bus_a.commands) == 1
 
     # bridge2 must NOT write within the spacing window (clock still at 0).
+    await _settle_maintenance_fixture(bridge2)
     await bridge2._enforce_desired([dev_b])
     assert len(bus_b.commands) == 0
 
@@ -431,10 +455,12 @@ async def test_enforce_skips_out_of_scope_devices(tmp_path: Path) -> None:
         bus, FakeMqtt(), "mesh", include=lambda _did: in_scope, desired=ds, clock=FakeClock()
     )
 
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired([dev])
     assert bus.commands == []  # not leader -> no bus writes
 
     in_scope = True
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired([dev])
     assert len(bus.commands) == 1  # leadership acquired -> enforcement active
 
@@ -461,6 +487,7 @@ async def test_enforce_all_drifted_converge_across_ticks(tmp_path: Path) -> None
     )
 
     for _ in range(3):
+        await _settle_maintenance_fixture(bridge)
         await bridge._enforce_desired(devs)
         clock.advance(1.0)
 
@@ -496,6 +523,7 @@ async def test_enforce_retries_failed_write_with_capped_backoff(tmp_path: Path) 
     clock = FakeClock()
     bridge = Bridge(bus, FakeMqtt(), "mesh", desired=ds, reconcile_min_interval_s=60.0, clock=clock)
 
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired([dev])
     assert bus.attempts == 1
     await bridge._enforce_desired([dev])  # same instant: window already consumed
@@ -545,6 +573,7 @@ async def test_enforce_backoff_is_per_variable_and_success_resets_it(tmp_path: P
     pir = _vs("enable_pir_motion_score", "1")
 
     bus.set_variables_error = RuntimeError("bus down")
+    await _settle_maintenance_fixture(bridge)
     await bridge._enforce_desired([dev])
     assert bus.attempts == [[motion]]
 
@@ -595,6 +624,7 @@ async def test_enforce_skips_var_absent_from_snapshot_without_consuming_window(
     bridge = Bridge(bus, FakeMqtt(), "mesh", desired=ds, clock=FakeClock())
 
     with caplog.at_level(logging.DEBUG, logger="brilliant_mqtt.bridge"):
+        await _settle_maintenance_fixture(bridge)
         await bridge._enforce_desired([absent])
         await bridge._enforce_desired([absent])
     assert bus.commands == []
