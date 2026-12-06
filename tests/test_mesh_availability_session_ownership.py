@@ -35,6 +35,7 @@ async def test_actual_loss_tick_keeps_panel_loop_running_and_joins_old_owner_at_
 
     mqtt = SessionMqtt()
     permits: asyncio.Queue[None] = asyncio.Queue()
+    loop_ready = asyncio.Event()
     sleeping: list[int] = []
     panel_polls: list[int] = []
     bridges: dict[str, Bridge] = {}
@@ -42,6 +43,7 @@ async def test_actual_loss_tick_keeps_panel_loop_running_and_joins_old_owner_at_
 
     async def on_sleep(number: int) -> None:
         sleeping.append(number)
+        loop_ready.set()
         await permits.get()
 
     clock = _SessionLoopClock(on_sleep=on_sleep)
@@ -75,7 +77,8 @@ async def test_actual_loss_tick_keeps_panel_loop_running_and_joins_old_owner_at_
         return bridge
 
     def leader_factory(*args: Any, **kwargs: Any) -> MeshLeader:
-        leader = MeshLeader(*args, **kwargs, clock=clock)
+        kwargs["clock"] = clock
+        leader = MeshLeader(*args, **kwargs)
         leaders.append(leader)
         return leader
 
@@ -97,7 +100,7 @@ async def test_actual_loss_tick_keeps_panel_loop_running_and_joins_old_owner_at_
         assert len(sleeping) == previous + 1, "real leader.tick blocked the shared panel loop"
 
     try:
-        await _turns(300)
+        await asyncio.wait_for(loop_ready.wait(), 2)
         assert sleeping == [1], "session did not reach the shared loop"
         await tick()
         await tick()

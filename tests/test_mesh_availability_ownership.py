@@ -324,6 +324,7 @@ async def test_healthy_reads_preserve_online_and_admitted_native_eligibility(
 
     monkeypatch.setattr(rig.harness.observers[0], "get_device", read)
     offset = len(rig.mqtt.published)
+    broker = _BrokerGate(rig, monkeypatch, "unused")
 
     async def pass_once() -> None:
         if source == "shared":
@@ -344,10 +345,13 @@ async def test_healthy_reads_preserve_online_and_admitted_native_eligibility(
     finally:
         release.set()
         await pending
+    for _ in range(3):
+        await pass_once()
     rig.raw.peripherals = {}
     await pass_once()
     await _turns()
     assert "offline" not in rig.availability(offset)
+    assert "offline" not in broker.attempts
     assert rig.bridge._mesh_availability == "online"
     await _native(rig)
     await _native(rig, INFRASTRUCTURE)
@@ -751,3 +755,76 @@ async def test_initial_unknown_empty_and_partial_need_complete_nonempty_proof(
     await _turns()
     assert rig.bridge._mesh_availability == "online"
     await _native(rig)
+
+
+async def test_offline_to_offline_revocation_invalidates_old_return_and_repairs_current_revision(
+    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = capacity_rig
+    original = rig.mqtt.publish
+    releases = [asyncio.Event(), asyncio.Event()]
+    entered: list[str] = []
+
+    async def publish(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
+        if topic == AVAILABILITY:
+            index = len(entered)
+            entered.append(payload)
+            assert payload == "offline"
+            assert index < 2, "owner generated an unbounded OFFLINE retry loop"
+            await releases[index].wait()
+        await original(topic, payload, retain, qos)
+
+    monkeypatch.setattr(rig.mqtt, "publish", publish)
+    try:
+        await _fault(rig)
+        await _turns()
+        assert entered == ["offline"]
+        await _fault(rig)
+        assert rig.bridge._mesh_availability is None, "new revocation retained old cache authority"
+        await _closed(rig)
+        releases[0].set()
+        await _turns()
+        assert entered == ["offline", "offline"], "OFFLINE revocation reused an obsolete acceptance"
+        assert rig.bridge._mesh_availability is None, (
+            "old OFFLINE return committed a newer revision"
+        )
+        releases[1].set()
+        await _turns()
+        assert rig.bridge._mesh_availability == "offline"
+        assert rig.availability()[-2:] == ["offline", "offline"]
+        await _closed(rig)
+        assert not rig.bridge._mesh_feedback_tasks
+    finally:
+        for release in releases:
+            release.set()
+        await _turns()
+
+
+async def test_local_acceptance_can_precede_fake_retained_delivery_without_puback(
+    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = capacity_rig
+    await _fault(rig)
+    await rig.drain()
+    original = rig.mqtt.publish
+    pending: list[tuple[str, str, bool, int]] = []
+
+    async def publish(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
+        if topic == AVAILABILITY and payload == "online":
+            pending.append((topic, payload, retain, qos))
+            return
+        await original(topic, payload, retain, qos)
+
+    monkeypatch.setattr(rig.mqtt, "publish", publish)
+    acknowledgements = rig.mqtt.acknowledged_qos1
+    await rig.bridge.reconcile()
+    await _turns()
+    assert pending == [(AVAILABILITY, "online", True, 0)]
+    assert rig.availability()[-1] == "offline"
+    assert rig.bridge._mesh_availability == "online"
+    await _native(rig)
+    assert rig.mqtt.acknowledged_qos1 == acknowledgements
+    for topic, payload, retain, qos in pending:
+        await original(topic, payload, retain, qos)
+    assert rig.availability()[-1] == "online"
+    assert not rig.bridge._mesh_feedback_tasks
