@@ -14,7 +14,11 @@ from brilliant_mqtt.bridge import Bridge
 from brilliant_mqtt.bus import RpcBusAdapter
 from brilliant_mqtt.mesh_leader import MeshLeader
 from brilliant_mqtt.retained_topics import RetainedTopicLedger
-from brilliant_mqtt.virtual_sliders import VirtualSliderController, encode_slider_config
+from brilliant_mqtt.virtual_sliders import (
+    OrphanedSliderBinding,
+    VirtualSliderController,
+    encode_slider_config,
+)
 from tests.fakes import FakeMqtt, _RawDevice, _RawPeripheral, _RawVariable, _StartHarness
 from tests.test_main import _hot_poll_settings, _install_session_loop_clock, _SessionLoopClock
 from tests.test_mesh_availability_ownership import _BrokerGate, _turns
@@ -22,8 +26,9 @@ from tests.test_mesh_capacity_removal import _load, _Rig
 from tests.test_virtual_sliders import FakeVirtualPeripheralHost
 
 
+@pytest.mark.parametrize("orphaned", [False, True])
 async def test_session_applies_deferred_controller_after_online_acceptance_without_replaying_ready(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, orphaned: bool
 ) -> None:
     harness = _StartHarness(monkeypatch, gated_writes=True)
     harness.write_release.set()
@@ -96,6 +101,14 @@ async def test_session_applies_deferred_controller_after_online_acceptance_witho
     def controller_factory(*args: Any, **kwargs: Any) -> VirtualSliderController:
         kwargs["host_factory"] = FakeVirtualPeripheralHost
         controller = VirtualSliderController(*args, **kwargs)
+        if orphaned:
+            controller._orphaned_bindings["removed"] = OrphanedSliderBinding(
+                "ble_mesh",
+                "switch_config:abc",
+                "slider_config",
+                encode_slider_config("ble_mesh", "abc"),
+                "removed",
+            )
         controllers.append(controller)
         return controller
 
@@ -140,11 +153,13 @@ async def test_session_applies_deferred_controller_after_online_acceptance_witho
             permits.put_nowait(None)
             await _turns(300)
         assert controllers[0].state_for("mesh_slider").binding_ready
-        assert harness.write_starts == ["ble_mesh"]
+        expected = ["ble_mesh"] * (2 if orphaned else 1)
+        assert harness.write_starts == expected
+        assert not controllers[0]._orphaned_bindings
         for _ in range(3):
             permits.put_nowait(None)
             await _turns(300)
-        assert harness.write_starts == ["ble_mesh"], "shared passes replayed a ready slider"
+        assert harness.write_starts == expected, "shared passes replayed a ready slider"
         if session.done():
             await session
     finally:

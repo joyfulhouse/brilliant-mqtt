@@ -877,6 +877,14 @@ class Bridge:
             self._wired_feedback_enabled and lifecycle == self._wired_lifecycle
         )
 
+    def _read_feedback_alive(self, lifecycle: int) -> bool:
+        # Fence suspended inventory consumers without changing issued native
+        # completion's existing presentation/receipt checks.
+        return self._feedback_alive(lifecycle) and (
+            self._panel != _MESH_PANEL
+            or (lifecycle == self._wired_lifecycle and self._mesh_scope_active())
+        )
+
     def _wired_event(self, peripheral_id: str, event: Event) -> _WiredSlot:
         self._wired_source_generation = getattr(self._bus, "capture_generation", 0)
         slot = self._wired_slot(peripheral_id)
@@ -936,15 +944,15 @@ class Bridge:
         if self._panel == _MESH_PANEL:
             self._mesh_feedback_enabled = True
         lifecycle = self._wired_lifecycle
-        if not self._feedback_alive(lifecycle):
+        if not self._read_feedback_alive(lifecycle):
             return
         devices = [d for d in await self._bus.get_all() if self._included(d)]
-        if not self._feedback_alive(lifecycle):
+        if not self._read_feedback_alive(lifecycle):
             return
         self._beat()
         mesh_read = self._settle_mesh_read(devices)
         devices = self._mesh_reserved_observations(devices)
-        if not self._feedback_alive(lifecycle):
+        if not self._read_feedback_alive(lifecycle):
             return
         self._mesh_feedback_enabled = True
         self._observe_privacy_snapshot(devices)
@@ -961,7 +969,7 @@ class Bridge:
         else:
             await self._async_publish_retained(availability_topic(self._panel), "online")
             self._mesh_availability = "online"
-        if not self._feedback_alive(lifecycle):
+        if not self._read_feedback_alive(lifecycle):
             return
 
         # Pre-pass: the panel firmware version (from the HARDWARE peripheral) is
@@ -982,7 +990,7 @@ class Bridge:
                 meta_topic(self._panel),
                 json.dumps(meta, sort_keys=True),
             )
-            if not self._feedback_alive(lifecycle):
+            if not self._read_feedback_alive(lifecycle):
                 return
 
         n_devices = n_entities = 0
@@ -1009,7 +1017,7 @@ class Bridge:
                             config_topic(descriptor),
                             config_payload(descriptor, sw_version=sw_version),
                         )
-                        if not self._feedback_alive(lifecycle):
+                        if not self._read_feedback_alive(lifecycle):
                             return
                     current = self._devices.get(device.peripheral_id)
                     if current is None or self._same_binding(current, device):
@@ -1037,7 +1045,7 @@ class Bridge:
                             break
                     else:
                         await self._async_publish_retained(discovery_topic, discovery_payload)
-                    if not self._feedback_alive(lifecycle):
+                    if not self._read_feedback_alive(lifecycle):
                         return
                     if not self._mesh_capture_current(device):
                         break
@@ -1055,7 +1063,7 @@ class Bridge:
             fields = self._payload_fields(device)
             if fields:
                 await self._publish_state(device, fields, force=True)
-                if not self._feedback_alive(lifecycle):
+                if not self._read_feedback_alive(lifecycle):
                     return
 
             # Subscribe command topics: the primary JSON topic for light/switch,
@@ -1088,7 +1096,7 @@ class Bridge:
                         break
                 else:
                     await self._mqtt.subscribe(topic)
-                if not self._feedback_alive(lifecycle):
+                if not self._read_feedback_alive(lifecycle):
                     return
                 if not self._mesh_capture_current(device):
                     await self._mqtt.unsubscribe(topic)
@@ -1101,10 +1109,11 @@ class Bridge:
             n_entities,
             len(self._by_cmd_topic),
         )
-        if self._feedback_alive(lifecycle):
+        if self._read_feedback_alive(lifecycle):
             self._finish_mesh_read(mesh_read)
             await asyncio.sleep(0)
-            await self._enforce_desired(devices)
+            if self._read_feedback_alive(lifecycle):
+                await self._enforce_desired(devices)
 
     async def reconcile_after_reconnect(self) -> None:
         """Retire session-local wired evidence before reading a new bus generation."""
@@ -1236,7 +1245,7 @@ class Bridge:
         bus read. The caller that owns that read also owns its heartbeat.
         """
         lifecycle = self._wired_lifecycle
-        if not self._feedback_alive(lifecycle):
+        if not self._read_feedback_alive(lifecycle):
             return
         if devices is None:
             try:
@@ -1249,7 +1258,7 @@ class Bridge:
             self._beat()
         mesh_read = self._settle_mesh_read(devices)
         devices = self._mesh_reserved_observations(devices)
-        if not self._feedback_alive(lifecycle):
+        if not self._read_feedback_alive(lifecycle):
             return
         self._observe_privacy_snapshot(devices)
         for device in devices:
@@ -1267,12 +1276,13 @@ class Bridge:
             fields = self._payload_fields(device)
             if fields:
                 await self._publish_state(device, fields, force=False)
-                if not self._feedback_alive(lifecycle):
+                if not self._read_feedback_alive(lifecycle):
                     return
-        if self._feedback_alive(lifecycle):
+        if self._read_feedback_alive(lifecycle):
             self._finish_mesh_read(mesh_read)
             await asyncio.sleep(0)
-            await self._enforce_desired(devices)
+            if self._read_feedback_alive(lifecycle):
+                await self._enforce_desired(devices)
 
     def _motion_default_wants(self, device: BrilliantDevice) -> dict[str, str]:
         """Config-driven motion defaults for *device*, overlaid under recorded intent.

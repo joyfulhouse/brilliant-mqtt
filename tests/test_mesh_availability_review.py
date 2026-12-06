@@ -194,8 +194,9 @@ async def test_withdraw_joins_cancellation_resistant_offline_before_next_term(
     publish = rig.mqtt.publish
     active = True
     rig.bridge._include = lambda device_id: active and device_id == "ble_mesh"
-    await rig.bridge.withdraw()
-    rig.raw.peripherals = {}
+    if origin == "inline":
+        await rig.bridge.withdraw()
+        rig.raw.peripherals = {}
 
     async def gated(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
         if topic == "brilliant/mesh/availability" and payload == "offline":
@@ -337,10 +338,7 @@ async def test_caller_cancellation_retains_resistant_online_only_until_completio
         assert online[0] in rig.bridge._mesh_feedback_tasks
         assert not rig.bridge._mesh_can_write("load")
         retry = asyncio.create_task(rig.bridge.reconcile())
-        for _ in range(1000):
-            if retry.done() or len(rig.bridge._mesh_feedback_tasks) > 1:
-                break
-            await asyncio.sleep(0)
+        await asyncio.wait_for(retry, 2)
         assert len(rig.bridge._mesh_feedback_tasks) == 1
         assert retry.done(), "a shared-loop pass joined an unsettled availability operation"
         await retry
