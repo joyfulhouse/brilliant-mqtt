@@ -334,6 +334,7 @@ class Bridge:
         self._mesh_disabled = True
         self._mesh_read: MeshInventory | None = None
         self._mesh_empty_ok = False
+        self._mesh_healthy_frontier: int | None = None
         self._mesh_invalid_through = -1
         self._mesh_inventory_source = bus.capture_generation
         self._mesh_availability: str | None = None
@@ -372,8 +373,12 @@ class Bridge:
         return (
             not self._mesh_disabled
             and (
-                self._mesh_read is None
-                or (self._mesh_empty_ok and peripheral_id in self._tracked_mesh_ids())
+                (self._mesh_read is None and self._mesh_healthy_frontier is None)
+                or (
+                    self._mesh_healthy_frontier is not None
+                    and (generation := self._command_generation.get(peripheral_id)) is not None
+                    and generation <= self._mesh_healthy_frontier
+                )
             )
             and self._mesh_inventory_source == self._bus.capture_generation
             and self._mesh_availability == "online"
@@ -432,6 +437,7 @@ class Bridge:
         self._mesh_disabled = True
         self._mesh_read = None
         self._mesh_empty_ok = False
+        self._mesh_healthy_frontier = None
         sequence = (
             evidence.provenance.sequence
             if evidence.provenance is not None
@@ -566,6 +572,7 @@ class Bridge:
             self._mesh_disabled = True
             self._mesh_read = None
             self._mesh_empty_ok = False
+            self._mesh_healthy_frontier = None
             self._decide_mesh_availability(revoke=True)
         for pid in self._retiring_mesh_ids():
             self._retire_mesh(pid)
@@ -587,6 +594,9 @@ class Bridge:
                 and not self._retiring_mesh_ids()
                 and (self._mesh_read is None or self._mesh_empty_ok)
             )
+            if self._mesh_empty_ok and self._mesh_healthy_frontier is None:
+                # Reservations from overlapping reads must not advance this frontier.
+                self._mesh_healthy_frontier = self._generation_serial
             self._mesh_read = evidence
             if not self._mesh_empty_ok:
                 self._mesh_disabled = True
@@ -610,10 +620,22 @@ class Bridge:
                 if not evidence.peripheral_ids and self._mesh_empty_ok:
                     self._mesh_disabled = False
                     self._mesh_read = None
+                    # EMPTY can finish a harmless read, but cannot admit bindings
+                    # reserved by an older, still-unsettled consumer delivery.
+                    if self._mesh_healthy_frontier is not None and not any(
+                        self._command_generation.get(pid, 0) > self._mesh_healthy_frontier
+                        for pid, device in self._devices.items()
+                        if device.device_id == _MESH_DEVICE_ID
+                    ):
+                        self._mesh_healthy_frontier = None
                 self._decide_mesh_availability()
                 return True
         self._decide_mesh_availability()
-        return not self._mesh_disabled and self._mesh_read is None
+        return (
+            not self._mesh_disabled
+            and self._mesh_read is None
+            and self._mesh_healthy_frontier is None
+        )
 
     def _settle_mesh_read(self, devices: list[BrilliantDevice]) -> MeshInventory | None:
         evidence = self._mesh_read
@@ -650,6 +672,7 @@ class Bridge:
         if evidence is not None and self._mesh_read is evidence:
             self._mesh_read = None
             self._mesh_empty_ok = False
+            self._mesh_healthy_frontier = None
         self._decide_mesh_availability()
 
     def _mesh_reserved_observations(self, devices: list[BrilliantDevice]) -> list[BrilliantDevice]:
@@ -740,16 +763,24 @@ class Bridge:
 
         task = asyncio.create_task(run(), name=f"brilliant-mqtt-mesh-broker-{pid}")
         self._mesh_feedback_tasks[task] = pid
+
+        def completed(child: asyncio.Task[None]) -> None:
+            self._mesh_feedback_tasks.pop(child, None)
+            if not child.cancelled():
+                # A cancelled waiter may leave a resistant child to exit later.
+                child.exception()
+
+        task.add_done_callback(completed)
         try:
-            await task
+            # Child revocation completes this wait; caller cancellation raises
+            # independently of whether the capture is still authoritative.
+            await asyncio.wait((task,))
         except asyncio.CancelledError:
-            if (
-                self._mesh_capture_current(device)
-                and self._command_generation.get(pid) == generation
-            ):
-                raise
-        finally:
-            self._mesh_feedback_tasks.pop(task, None)
+            task.cancel()
+            raise
+        if task.cancelled():
+            return False
+        task.result()
         return (
             self._mesh_capture_current(device) and self._command_generation.get(pid) == generation
         )
@@ -1200,6 +1231,7 @@ class Bridge:
         self._mesh_disabled = True
         self._mesh_read = None
         self._mesh_empty_ok = False
+        self._mesh_healthy_frontier = None
         self._mesh_invalid_through = max(self._mesh_invalid_through, self._bus.capture_sequence)
         topics = list(self._by_cmd_topic)
         for peripheral_id in self._command_generation:
@@ -1731,6 +1763,7 @@ class Bridge:
                 self._mesh_disabled = True
                 self._mesh_read = None
                 self._mesh_empty_ok = False
+                self._mesh_healthy_frontier = None
                 self._mesh_invalid_through = max(
                     self._mesh_invalid_through, self._bus.capture_sequence
                 )

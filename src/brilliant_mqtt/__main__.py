@@ -543,11 +543,6 @@ async def _run_session(
                     await panel_bridge.poll_once(devices)
                     if mesh_bridge is not None and leader is not None and leader.is_leader:
                         await mesh_bridge.poll_once(devices)
-                        if (
-                            virtual_slider_controller is not None
-                            and mesh_bridge.mesh_native_ready()
-                        ):
-                            await virtual_slider_controller.reconcile_mesh_bindings()
                     if scene_bridge is not None:
                         await scene_bridge.poll_executions(devices)
                 except HotPollReadTimeout:
@@ -596,6 +591,14 @@ async def _run_session(
                     continue
                 consecutive_resync_failures = 0
                 next_resync = time.monotonic() + settings.resync_seconds
+            if (
+                virtual_slider_controller is not None
+                and mesh_bridge is not None
+                and leader is not None
+                and leader.is_leader
+                and mesh_bridge.mesh_native_ready()
+            ):
+                await virtual_slider_controller.reconcile_mesh_bindings()
     except RetainedLedgerError:
         # The ownership ledger is deliberately fail-closed: publishing retained
         # data without a durable ownership record would make later cleanup
