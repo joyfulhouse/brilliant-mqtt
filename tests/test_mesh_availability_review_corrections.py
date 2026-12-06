@@ -41,10 +41,16 @@ async def _native_allowed(rig: _Rig, pid: str) -> bool:
 
 
 @pytest.mark.parametrize(
-    "delivery,overlap", [("discovery", False), ("subscription", False), ("discovery", True)]
+    "delivery,overlap",
+    [
+        ("discovery", "none"),
+        ("subscription", "none"),
+        ("discovery", "nonempty"),
+        ("discovery", "empty"),
+    ],
 )
 async def test_reserved_bindings_wait_for_healthy_delivery_without_revoking_existing(
-    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, delivery: str, overlap: bool
+    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, delivery: str, overlap: str
 ) -> None:
     rig = capacity_rig
     _add_infrastructure(rig)
@@ -95,7 +101,6 @@ async def test_reserved_bindings_wait_for_healthy_delivery_without_revoking_exis
     offset = len(rig.mqtt.published)
 
     async def check_fence() -> None:
-        assert rig.bridge._mesh_read is not None and rig.bridge._mesh_read.complete
         assert {"new", "switch_config:new"} <= rig.bridge._tracked_mesh_ids()
         assert rig.bridge._mesh_availability == "online"
         assert await _native_allowed(rig, "load"), "healthy delivery revoked an admitted load"
@@ -111,12 +116,18 @@ async def test_reserved_bindings_wait_for_healthy_delivery_without_revoking_exis
         assert len(children) == 1 and not callers[0].done(), (
             "did not gate post-reservation delivery"
         )
-        if overlap:
+        assert rig.bridge._mesh_read is not None and rig.bridge._mesh_read.complete
+        fitting = rig.raw.peripherals
+        if overlap == "empty":
+            rig.raw.peripherals = {}
+            await rig.bridge.poll_once()
+            await _turns(300)
+        elif overlap == "nonempty":
             callers.append(asyncio.create_task(rig.bridge.reconcile()))
             await _turns(300)
             assert len(children) == 2 and not callers[1].done()
         await check_fence()
-        if overlap:
+        if overlap == "nonempty":
             releases[0].set()
             await _turns(300)
             assert callers[0].done() and not callers[1].done()
@@ -126,6 +137,11 @@ async def test_reserved_bindings_wait_for_healthy_delivery_without_revoking_exis
             release.set()
         await asyncio.gather(*callers)
         await rig.drain()
+        if overlap == "empty":
+            await check_fence()
+            rig.raw.peripherals = fitting
+            await rig.bridge.reconcile()
+            await rig.drain()
         for pid in ("load", INFRASTRUCTURE, "new", "switch_config:new", "blocker"):
             assert await _native_allowed(rig, pid), f"settled binding stayed fenced: {pid}"
         rig.raw.peripherals = {}
