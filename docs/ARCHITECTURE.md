@@ -140,11 +140,14 @@ bidirectional control.
   without an HA entity. Capacity is checked before inspecting variables or
   materializing peripheral snapshots. Overflow disables mesh command service
   and clears its routes, subscriptions and feedback; wired service continues.
-  Capacity uncertainty blocks new mesh admissions and native write starts until
-  a full, settled fitting read proves capacity. This includes an in-flight read
-  or delivery, missing capture sequence, overflow and pending broker cleanup.
-  The native fence applies to the aggregate mesh scope, including infrastructure
-  writers such as virtual-slider configuration; it does not require an HA entity.
+  A routine complete read in a healthy, settled scope blocks new mesh admissions
+  until delivery settles, while existing loads and infrastructure retain native
+  write eligibility and the mesh stays ONLINE. Initial uncertainty, missing or
+  failed complete evidence, missing capture sequence, overflow, generation changes
+  and pending cleanup instead select OFFLINE and block all new native starts,
+  including infrastructure writers such as virtual-slider configuration. Recovery
+  requires a newer non-empty, settled fitting read and local acceptance of the
+  current ONLINE publication; an HA entity is not required for the native fence.
   Positive per-PID checks still govern entity, route and subscription creation.
   Already-issued RPCs keep their existing completion, locking and deadline contract.
   Removal evidence is limited to coherent explicit whole-device deletion.
@@ -156,6 +159,13 @@ bidirectional control.
   cleanup or initial uncertainty. Recovery requires a newer non-empty settled
   fitting read. Mesh cleanup runs in existing task storage while the shared
   session can continue panel polling and election work.
+  One Bridge-owned task serializes retained ONLINE/OFFLINE publications and
+  commits only the current decision. Reconcile and poll request publication
+  without joining it; cancelling their callers cannot cancel the publisher.
+  Leadership loss revokes mesh authority immediately and requests background
+  teardown. Reacquisition waits for that teardown to exit, and final session
+  shutdown joins it before adapters close. See
+  [mesh availability ownership](design/mesh-availability-ownership.md).
 - **Scene/mode bridge (opt-in):** when `SCENE_BRIDGE_ENABLED=1`, a
   `SceneBridge` runs on the *same* bus and MQTT sessions (no second adapter):
   it publishes the panel's scene/mode catalogs and execution events under

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Mesh availability uses one serialized publisher across polling, recovery and
+  leadership withdrawal. Healthy complete reads preserve ONLINE and existing
+  write eligibility while fencing new admissions; capacity uncertainty closes
+  new native starts until settled recovery and current ONLINE acceptance.
+  Explicit whole-device deletion retires mesh loads; empty inventories do not
+  (Refs #225).
 - Mesh binding admission now requires a reliable report for that peripheral or
   a complete read before adding a load or changing its command capabilities.
   Copied notification entries can refresh known values and names without

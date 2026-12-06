@@ -351,9 +351,13 @@ files, changed no services, contacted no MQTT broker, and actuated no circuit.
   Coherent explicit whole-device deletion retires the mesh inventory. Missing
   IDs in complete inventories, per-peripheral deletion and ordinary empty reads
   do not retire loads. Inventory-inferred removal is deferred to a later change.
-  Mesh inventories above 256 raw members (including infrastructure), unsettled
-  reads and pending cleanup temporarily disable new mesh admissions and writes.
-  Recovery requires a newer non-empty, settled fitting full read after cleanup;
+  A routine complete read in a healthy scope temporarily blocks new mesh
+  admissions while existing loads and infrastructure remain eligible for writes;
+  ordinary and hot polling keep the mesh ONLINE. Inventories above 256 raw
+  members (including infrastructure), missing or failed complete evidence,
+  generation changes and pending cleanup select OFFLINE and disable all new mesh
+  native starts. Recovery requires a newer non-empty, settled fitting full read
+  after cleanup and local acceptance of the current ONLINE publication;
   an empty mirror cannot recover a disabled or initially unknown scope. An empty
   read in an already healthy scope preserves loads and may finish its harmless
   transient read fence. Panel service continues while mesh is unavailable.
