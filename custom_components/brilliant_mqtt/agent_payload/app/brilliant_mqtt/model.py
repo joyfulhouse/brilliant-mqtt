@@ -105,7 +105,7 @@ class MeshInventory:
     peripheral_ids: frozenset[str] = frozenset()
     complete: bool = False
     provenance: CaptureProvenance | None = None
-    phase: Literal["push", "begin", "preflight", "complete"] = "push"
+    phase: Literal["push", "begin", "preflight", "complete", "failed"] = "push"
     deleted: bool = False
 
 

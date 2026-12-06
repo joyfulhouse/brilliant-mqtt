@@ -787,6 +787,19 @@ class VirtualSliderController:
             await self._publish_state(sid)
         self._save_state_if_changed()
 
+    async def reconcile_mesh_bindings(self) -> None:
+        """Finish deferred mesh bindings on an existing ready shared pass."""
+        if not self._is_mesh_leader():
+            return
+        await self._restore_orphaned_bindings()
+        for sid, spec in self._specs.items():
+            st = self._states[sid]
+            if spec.config_device_id != "ble_mesh" or st.binding_ready:
+                continue
+            st.binding_ready = await self._apply_slider_binding(spec, st.mode)
+            await self._publish_state(sid)
+        self._save_state_if_changed()
+
     async def shutdown(self) -> None:
         """Cancel timers and shut down hosted virtual peripherals."""
         for clf in self._classifiers.values():

@@ -736,7 +736,11 @@ class RpcBusAdapter:
                 and not self._mesh_can_write(admission.peripheral_id)
             ):
                 self._cancel_waiting(admission.ticket)
-        if evidence.phase == "begin" or evidence.deleted or evidence.count > MESH_CAPACITY:
+        if (
+            evidence.phase in ("begin", "failed")
+            or evidence.deleted
+            or evidence.count > MESH_CAPACITY
+        ):
             for _, holders in self._mesh_frames():
                 for holder in holders:
                     if evidence.provenance is None or (
@@ -1331,52 +1335,63 @@ class RpcBusAdapter:
         mesh_boundary = self._next_capture_provenance() if "ble_mesh" in device_ids else None
         if mesh_boundary is not None:
             self._mesh_inventory(MeshInventory(0, provenance=mesh_boundary, phase="begin"))
-        for device_id in device_ids:
-            boundary = (
-                mesh_boundary
-                if device_id == "ble_mesh" and mesh_boundary is not None
-                else self._next_capture_provenance()
-            )
-            raw_device = await asyncio.wait_for(obs.get_device(device_id), timeout=_READ_DEADLINE_S)
-            if raw_device is None or getattr(raw_device, "peripherals", None) is None:
-                self._capture_privacy_revocation(device_id, boundary, ())
-                logger.warning("device id=%s not returned by get_device()", device_id)
-                continue
-            if device_id == "ble_mesh":
-                count = len(raw_device.peripherals)
-                ids = frozenset(raw_device.peripherals) if count <= MESH_CAPACITY else frozenset()
-                count = self._mesh_candidate_count(ids) if count <= MESH_CAPACITY else count
-                if not self._mesh_inventory(
-                    MeshInventory(count, ids, provenance=boundary, phase="preflight")
-                ):
+        try:
+            for device_id in device_ids:
+                boundary = (
+                    mesh_boundary
+                    if device_id == "ble_mesh" and mesh_boundary is not None
+                    else self._next_capture_provenance()
+                )
+                raw_device = await asyncio.wait_for(
+                    obs.get_device(device_id), timeout=_READ_DEADLINE_S
+                )
+                if raw_device is None or getattr(raw_device, "peripherals", None) is None:
+                    if device_id == "ble_mesh":
+                        self._mesh_inventory(MeshInventory(0, provenance=boundary, phase="failed"))
+                    self._capture_privacy_revocation(device_id, boundary, ())
+                    logger.warning("device id=%s not returned by get_device()", device_id)
                     continue
-            raw_peripherals = dict(raw_device.peripherals)
-            self._capture_privacy_revocation(device_id, boundary, raw_peripherals.values())
-            devices.extend(
-                replace(
-                    normalize_peripheral(device_id, peripheral_id, raw_peripheral),
-                    capture_provenance=self._field_capture(
-                        boundary,
-                        device_id,
-                        peripheral_id,
-                        dict(raw_peripheral.variables),
+                if device_id == "ble_mesh":
+                    count = len(raw_device.peripherals)
+                    ids = (
+                        frozenset(raw_device.peripherals) if count <= MESH_CAPACITY else frozenset()
+                    )
+                    count = self._mesh_candidate_count(ids) if count <= MESH_CAPACITY else count
+                    if not self._mesh_inventory(
+                        MeshInventory(count, ids, provenance=boundary, phase="preflight")
+                    ):
+                        continue
+                raw_peripherals = dict(raw_device.peripherals)
+                self._capture_privacy_revocation(device_id, boundary, raw_peripherals.values())
+                devices.extend(
+                    replace(
+                        normalize_peripheral(device_id, peripheral_id, raw_peripheral),
+                        capture_provenance=self._field_capture(
+                            boundary,
+                            device_id,
+                            peripheral_id,
+                            dict(raw_peripheral.variables),
+                            complete=True,
+                        ),
+                    )
+                    for peripheral_id, raw_peripheral in raw_peripherals.items()
+                )
+                if device_id == "ble_mesh":
+                    mesh_inventory = MeshInventory(
+                        len(raw_peripherals),
+                        frozenset(raw_peripherals),
                         complete=True,
-                    ),
-                )
-                for peripheral_id, raw_peripheral in raw_peripherals.items()
-            )
-            if device_id == "ble_mesh":
-                mesh_inventory = MeshInventory(
-                    len(raw_peripherals),
-                    frozenset(raw_peripherals),
-                    complete=True,
-                    provenance=boundary,
-                    phase="complete",
-                )
-        if mesh_inventory is not None:
-            if not self._mesh_inventory(mesh_inventory):
-                devices = [d for d in devices if d.device_id != "ble_mesh"]
-        return devices
+                        provenance=boundary,
+                        phase="complete",
+                    )
+            if mesh_inventory is not None:
+                if not self._mesh_inventory(mesh_inventory):
+                    devices = [d for d in devices if d.device_id != "ble_mesh"]
+            return devices
+        except (Exception, asyncio.CancelledError):
+            if mesh_boundary is not None:
+                self._mesh_inventory(MeshInventory(0, provenance=mesh_boundary, phase="failed"))
+            raise
 
     async def get_peripheral(self, device_id: str, peripheral_id: str) -> BrilliantDevice | None:
         """Return one normalized peripheral via an on-demand scoped read."""
