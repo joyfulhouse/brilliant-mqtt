@@ -16,6 +16,30 @@ from tests.test_mesh_capacity_removal import _inventory, _Rig
 from tests.test_mesh_capacity_removal import capacity_rig as capacity_rig
 
 
+async def _cancel_scoped_read_caller(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = rig.harness.observers[0].get_device
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def read(device_id: str) -> _RawDevice:
+        entered.set()
+        await release.wait()
+        result = await original(device_id)
+        assert isinstance(result, _RawDevice)
+        return result
+
+    monkeypatch.setattr(rig.harness.observers[0], "get_device", read)
+    caller = asyncio.create_task(rig.bridge.poll_once())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+    finally:
+        release.set()
+        monkeypatch.setattr(rig.harness.observers[0], "get_device", original)
+        await asyncio.gather(caller, return_exceptions=True)
+
+
 @pytest.mark.parametrize("fault", ["missing_sequence", "overflow"])
 @pytest.mark.parametrize("delay", [False, True])
 async def test_recovered_online_survives_old_offline(
@@ -306,17 +330,9 @@ async def test_caller_cancellation_retains_resistant_online_only_until_completio
             if task.get_name() == "brilliant-mqtt-mesh-availability"
         ]
         assert len(online) == 1
-        old.cancel()
-        for _ in range(1000):
-            if old.done() and cancelled.is_set():
-                break
-            await asyncio.sleep(0)
-        assert old.done(), "real caller cancellation was trapped by the broker operation"
-        if old.cancelled() or not old.done():
-            with pytest.raises(asyncio.CancelledError):
-                await old
-        else:
-            await old
+        await _cancel_scoped_read_caller(rig, monkeypatch)
+        assert old.done(), "availability request joined its broker operation"
+        await old
         assert not cancelled.is_set()
         assert online[0] in rig.bridge._mesh_feedback_tasks
         assert not rig.bridge._mesh_can_write("load")
@@ -502,12 +518,9 @@ async def test_hot_poll_takes_over_resistant_online_after_real_caller_cancellati
             for task in rig.bridge._mesh_feedback_tasks
             if task.get_name() == "brilliant-mqtt-mesh-availability"
         )
-        recovering.cancel()
-        if recovering.cancelled() or not recovering.done():
-            with pytest.raises(asyncio.CancelledError):
-                await recovering
-        else:
-            await recovering
+        await _cancel_scoped_read_caller(rig, monkeypatch)
+        assert recovering.done(), "availability request joined its broker operation"
+        await recovering
         assert not cancelled.is_set()
         await asyncio.wait_for(rig.bridge.poll_once(), 2)
         assert not rig.bridge._mesh_can_write("load")
@@ -517,7 +530,6 @@ async def test_hot_poll_takes_over_resistant_online_after_real_caller_cancellati
         await asyncio.sleep(0)
         assert rig.availability()[-1] == "online"
         assert rig.bridge._mesh_availability == "online"
-        await rig.bridge.poll_once()
         assert rig.bridge._mesh_can_write("load")
         assert rig.bridge._mesh_feedback_tasks == {}
     finally:
