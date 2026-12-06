@@ -324,6 +324,7 @@ class Bridge:
         # Only the new feedback publications, NOT the existing confirm timers.
         self._mesh_feedback_tasks: dict[asyncio.Task[None], str] = {}
         self._mesh_feedback_enabled = True
+        self._mesh_acquire_pending = False
         self._mesh_confirm_count = 0
         self._wired: dict[str, _WiredSlot] = {}
         self._wired_source_generation = getattr(bus, "capture_generation", 0)
@@ -539,10 +540,25 @@ class Bridge:
         }
 
     def _on_mesh_inventory(self, evidence: MeshInventory) -> bool:
-        if not self._mesh_scope_active():
-            return False
         provenance = evidence.provenance
         if provenance is not None and provenance.source_generation != self._bus.capture_generation:
+            return False
+        if (
+            self._mesh_acquire_pending
+            and evidence.phase == "begin"
+            and provenance is not None
+            and (
+                provenance.source_generation != self._mesh_inventory_source
+                or provenance.sequence > self._mesh_invalid_through
+            )
+            and self._mesh_task("brilliant-mqtt-mesh-withdraw") is None
+            and (self._include is None or self._include(_MESH_DEVICE_ID))
+        ):
+            # A queued acquisition resumes only on a fresh shared read after
+            # the old lifecycle has actually exited. Its proof is still pending.
+            self._mesh_acquire_pending = False
+            self._mesh_feedback_enabled = True
+        if not self._mesh_scope_active():
             return False
         if provenance is not None and provenance.source_generation != self._mesh_inventory_source:
             self._mesh_inventory_source = provenance.source_generation
@@ -940,8 +956,12 @@ class Bridge:
         # panel's HARDWARE firmware tag through the shared get_all (ble_mesh has no
         # HARDWARE peripheral, so its sw_version is naturally None).
         if self._mesh_task("brilliant-mqtt-mesh-withdraw") is not None:
+            self._mesh_acquire_pending = self._panel == _MESH_PANEL and (
+                self._include is None or self._include(_MESH_DEVICE_ID)
+            )
             return
         if self._panel == _MESH_PANEL:
+            self._mesh_acquire_pending = False
             self._mesh_feedback_enabled = True
         lifecycle = self._wired_lifecycle
         if not self._read_feedback_alive(lifecycle):
@@ -1154,6 +1174,7 @@ class Bridge:
 
     async def request_mesh_withdraw(self) -> None:
         """Revoke synchronously and let the shared election loop keep running."""
+        self._mesh_acquire_pending = False
         if self._mesh_task("brilliant-mqtt-mesh-withdraw") is not None:
             return
         topics = self._begin_mesh_withdraw()
@@ -1179,6 +1200,7 @@ class Bridge:
         self._mesh_disabled = True
         self._mesh_read = None
         self._mesh_empty_ok = False
+        self._mesh_invalid_through = max(self._mesh_invalid_through, self._bus.capture_sequence)
         topics = list(self._by_cmd_topic)
         for peripheral_id in self._command_generation:
             self._command_generation[peripheral_id] = self._next_generation()
@@ -1700,6 +1722,7 @@ class Bridge:
 
     async def shutdown_mesh_feedback(self) -> None:
         """Final mesh shutdown joins withdrawal before the shared adapters close."""
+        self._mesh_acquire_pending = False
         if self._panel == _MESH_PANEL:
             task = self._mesh_task("brilliant-mqtt-mesh-withdraw")
             if task is None:
@@ -1708,6 +1731,9 @@ class Bridge:
                 self._mesh_disabled = True
                 self._mesh_read = None
                 self._mesh_empty_ok = False
+                self._mesh_invalid_through = max(
+                    self._mesh_invalid_through, self._bus.capture_sequence
+                )
                 self._decide_mesh_availability(revoke=True)
                 task = self._start_mesh_teardown(None)
             await asyncio.shield(task)

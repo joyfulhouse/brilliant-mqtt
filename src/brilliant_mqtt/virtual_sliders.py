@@ -791,6 +791,7 @@ class VirtualSliderController:
         """Finish deferred mesh bindings on an existing ready shared pass."""
         if not self._is_mesh_leader():
             return
+        await self._restore_orphaned_bindings()
         for sid, spec in self._specs.items():
             st = self._states[sid]
             if spec.config_device_id != "ble_mesh" or st.binding_ready:
