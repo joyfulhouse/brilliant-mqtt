@@ -339,8 +339,15 @@ async def test_healthy_reads_preserve_online_and_admitted_native_eligibility(
         await _turns()
         assert entered.is_set()
         assert rig.bridge._mesh_availability == "online"
-        await _native(rig)
-        await _native(rig, INFRASTRUCTURE)
+        refused: list[str] = []
+        for pid in ("load", INFRASTRUCTURE):
+            try:
+                await _native(rig, pid)
+            except WriteCancelled:
+                # Preserve the adapter discriminator before Python normalizes
+                # this CancelledError subclass across pytest's task boundary.
+                refused.append(pid)
+        assert refused == [], f"healthy read refused admitted native starts: {refused}"
         assert rig.bridge._tracked_mesh_ids() == frozenset({"load", "blocker", INFRASTRUCTURE})
     finally:
         release.set()
