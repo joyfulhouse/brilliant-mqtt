@@ -1694,6 +1694,7 @@ class Bridge:
             task = self._mesh_task("brilliant-mqtt-mesh-withdraw")
             if task is None:
                 self._mesh_feedback_enabled = False
+                self._wired_lifecycle += 1
                 self._mesh_disabled = True
                 self._mesh_read = None
                 self._mesh_empty_ok = False
