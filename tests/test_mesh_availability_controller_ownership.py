@@ -13,6 +13,7 @@ import brilliant_mqtt.__main__ as main_module
 from brilliant_mqtt.bridge import Bridge
 from brilliant_mqtt.bus import RpcBusAdapter
 from brilliant_mqtt.mesh_leader import MeshLeader
+from brilliant_mqtt.retained_topics import RetainedTopicLedger
 from brilliant_mqtt.virtual_sliders import VirtualSliderController, encode_slider_config
 from tests.fakes import FakeMqtt, _RawDevice, _RawPeripheral, _RawVariable, _StartHarness
 from tests.test_main import _hot_poll_settings, _install_session_loop_clock, _SessionLoopClock
@@ -37,6 +38,17 @@ async def test_session_applies_deferred_controller_after_online_acceptance_witho
             return False
 
     mqtt = SessionMqtt()
+
+    class MemoryLedger(RetainedTopicLedger):
+        async def async_load(self) -> None:
+            self._loaded = True
+            self._state.loaded = True
+
+        async def _async_persist(self, payload: str, topics: frozenset[str]) -> None:
+            self._state.topics = topics
+            self._state.disk_stale = False
+
+    monkeypatch.setattr(main_module, "RetainedTopicLedger", MemoryLedger)
     permits: asyncio.Queue[None] = asyncio.Queue()
     ready = asyncio.Event()
     sleeping: list[int] = []

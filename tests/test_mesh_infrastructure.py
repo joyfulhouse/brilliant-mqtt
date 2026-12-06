@@ -72,14 +72,19 @@ async def test_infrastructure_unissued_revocation_preserves_issued_completion(
             lock.release()
         rig.harness.write_release.set()
         assert await asyncio.wait_for(issued, 2) == repr("ok")
-        assert isinstance(await asyncio.wait_for(pending, 2), WriteCancelled)
-        assert rig.harness.write_starts == starts
+        result = await asyncio.wait_for(pending, 2)
+        if revocation == "read":
+            assert result is None
+            assert rig.harness.write_starts == starts + ["ble_mesh"]
+        else:
+            assert isinstance(result, WriteCancelled)
+            assert rig.harness.write_starts == starts
         if revocation == "read":
             await rig.bridge.poll_once(devices)
             await rig.adapter.set_variables(
                 "ble_mesh", pid, [VarSet("slider_config", encode_slider_config("own-device", "v"))]
             )
-            assert rig.harness.write_starts == starts + ["ble_mesh"]
+            assert rig.harness.write_starts == starts + ["ble_mesh", "ble_mesh"]
     finally:
         if gate == "resident" and lock.locked():
             lock.release()

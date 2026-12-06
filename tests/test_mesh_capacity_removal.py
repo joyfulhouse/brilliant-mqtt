@@ -88,7 +88,11 @@ class _Rig:
             task
             for task in self.bridge._mesh_feedback_tasks
             if task.get_name().startswith(
-                ("brilliant-mqtt-mesh-retire-", "brilliant-mqtt-mesh-offline")
+                (
+                    "brilliant-mqtt-mesh-retire-",
+                    "brilliant-mqtt-mesh-offline",
+                    "brilliant-mqtt-mesh-availability",
+                )
             )
         ]
         if cleanup:

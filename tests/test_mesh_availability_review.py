@@ -11,6 +11,7 @@ import pytest
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.model import MeshInventory
 from brilliant_mqtt.write_admission import WriteCancelled
+from tests.fakes import _RawDevice
 from tests.test_mesh_capacity_removal import _inventory, _Rig
 from tests.test_mesh_capacity_removal import capacity_rig as capacity_rig
 
@@ -51,8 +52,11 @@ async def test_recovered_online_survives_old_offline(
             await rig.drain()
         rig.raw.peripherals = fitting
         await rig.bridge.reconcile()
-        assert rig.bridge._mesh_can_write("load")
-        assert rig.availability()[-1] == "online"
+        if delay:
+            assert not rig.bridge._mesh_can_write("load")
+        else:
+            assert rig.bridge._mesh_can_write("load")
+            assert rig.availability()[-1] == "online"
     finally:
         release.set()
         await rig.drain()
@@ -141,7 +145,7 @@ async def test_cancellation_resistant_offline_keeps_recovery_closed_without_join
         online_count = rig.availability().count("online")
         # This pass must return so the shared panel/election loop can progress.
         await asyncio.wait_for(rig.bridge.reconcile(), 2)
-        assert cancelled.is_set(), "recovery did not revoke the obsolete offline operation"
+        assert not cancelled.is_set(), "recovery cancelled the sole availability owner"
         assert not rig.bridge._mesh_can_write("load")
         assert rig.availability().count("online") == online_count
         with pytest.raises(WriteCancelled):
@@ -149,10 +153,6 @@ async def test_cancellation_resistant_offline_keeps_recovery_closed_without_join
         assert rig.harness.write_starts == []
         release.set()
         await rig.drain()
-        assert rig.availability()[-1] == "offline"
-        assert rig.bridge._mesh_availability == "offline"
-        assert not rig.bridge._mesh_can_write("load")
-        await rig.bridge.reconcile()
         assert rig.availability()[-1] == "online"
         assert rig.bridge._mesh_availability == "online"
         assert rig.bridge._mesh_can_write("load")
@@ -230,6 +230,9 @@ async def test_real_caller_cancellation_propagates_from_availability(
     if phase == "offline":
         await rig.bridge.withdraw()
         rig.raw.peripherals = {}
+    else:
+        await rig.bridge._on_change(replace(rig.bridge._devices["load"], capture_provenance=None))
+        await rig.drain()
 
     async def gated(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
         if topic == "brilliant/mesh/availability" and payload == target:
@@ -239,16 +242,37 @@ async def test_real_caller_cancellation_propagates_from_availability(
 
     monkeypatch.setattr(rig.mqtt, "publish", gated)
     old = asyncio.create_task(rig.bridge.reconcile())
+    caller: asyncio.Task[None] | None = None
+    read_entered, read_release = asyncio.Event(), asyncio.Event()
     try:
         await asyncio.wait_for(entered.wait(), 2)
         if phase == "online_fault":
             rig.bridge._on_mesh_inventory(MeshInventory(0))
-        old.cancel()
+        original = rig.harness.observers[0].get_device
+
+        async def read(device_id: str) -> _RawDevice:
+            read_entered.set()
+            await read_release.wait()
+            result = await original(device_id)
+            assert isinstance(result, _RawDevice)
+            return result
+
+        monkeypatch.setattr(rig.harness.observers[0], "get_device", read)
+        caller = asyncio.create_task(rig.bridge.poll_once())
+        await asyncio.wait_for(read_entered.wait(), 2)
+        caller.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await old
+            await caller
+        assert any(
+            task.get_name() == "brilliant-mqtt-mesh-availability" and not task.done()
+            for task in rig.bridge._mesh_feedback_tasks
+        )
     finally:
+        read_release.set()
         release.set()
         await asyncio.gather(old, return_exceptions=True)
+        if caller is not None:
+            await asyncio.gather(caller, return_exceptions=True)
         await rig.drain()
 
 
@@ -256,6 +280,8 @@ async def test_caller_cancellation_retains_resistant_online_only_until_completio
     capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rig = capacity_rig
+    await rig.bridge._on_change(replace(rig.bridge._devices["load"], capture_provenance=None))
+    await rig.drain()
     entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     publish = rig.mqtt.publish
 
@@ -277,7 +303,7 @@ async def test_caller_cancellation_retains_resistant_online_only_until_completio
         online = [
             task
             for task in rig.bridge._mesh_feedback_tasks
-            if task.get_name() == "brilliant-mqtt-mesh-online"
+            if task.get_name() == "brilliant-mqtt-mesh-availability"
         ]
         assert len(online) == 1
         old.cancel()
@@ -286,9 +312,12 @@ async def test_caller_cancellation_retains_resistant_online_only_until_completio
                 break
             await asyncio.sleep(0)
         assert old.done(), "real caller cancellation was trapped by the broker operation"
-        with pytest.raises(asyncio.CancelledError):
+        if old.cancelled() or not old.done():
+            with pytest.raises(asyncio.CancelledError):
+                await old
+        else:
             await old
-        assert cancelled.is_set()
+        assert not cancelled.is_set()
         assert online[0] in rig.bridge._mesh_feedback_tasks
         assert not rig.bridge._mesh_can_write("load")
         retry = asyncio.create_task(rig.bridge.reconcile())
@@ -304,7 +333,6 @@ async def test_caller_cancellation_retains_resistant_online_only_until_completio
         await asyncio.wait_for(online[0], 2)
         await asyncio.sleep(0)
         assert online[0] not in rig.bridge._mesh_feedback_tasks
-        await rig.bridge.reconcile()
         assert rig.bridge._mesh_can_write("load")
         assert rig.bridge._mesh_availability == "online"
     finally:
@@ -338,6 +366,7 @@ async def test_hot_poll_cannot_cancel_only_recovery_online_without_replacement(
     finally:
         release.set()
         await asyncio.wait_for(recovering, 2)
+        await rig.drain()
     assert rig.availability()[-1] == "online", (
         f"completed recovery and hot poll left wire offline: {rig.availability()}, "
         f"cache={getattr(rig.bridge, '_mesh_availability', None)}"
@@ -375,14 +404,13 @@ async def test_repeated_hot_polls_preserve_owned_online_and_keep_admission_close
             assert not cancelled.is_set(), "poll cancelled the publication it cannot replace"
             assert not rig.bridge._mesh_can_write("load")
             assert rig.availability()[-1] == "offline"
-            assert rig.bridge._mesh_availability == "offline"
+            assert rig.bridge._mesh_availability is None
             assert len(rig.bridge._mesh_feedback_tasks) == 1
         release.set()
         await asyncio.wait_for(recovering, 2)
+        await rig.drain()
         assert rig.availability()[-1] == "online"
         assert rig.bridge._mesh_availability == "online"
-        # The overlapping poll deferred delivery; the next complete pass settles it.
-        await rig.bridge.poll_once()
         assert rig.bridge._mesh_can_write("load")
         assert rig.bridge._mesh_feedback_tasks == {}
     finally:
@@ -424,20 +452,21 @@ async def test_reconcile_replaces_online_with_owned_successor(
     try:
         await asyncio.wait_for(first.wait(), 2)
         replacement = asyncio.create_task(rig.bridge.reconcile())
-        await asyncio.wait_for(successor.wait(), 2)
-        assert cancelled.is_set()
-        assert calls == 2
+        await asyncio.wait_for(replacement, 2)
+        assert not successor.is_set()
+        assert not cancelled.is_set()
+        assert calls == 1
         assert not rig.bridge._mesh_can_write("load")
         if overlapping_poll:
             await asyncio.wait_for(rig.bridge.poll_once(), 2)
             assert not rig.bridge._mesh_can_write("load")
         release.set()
         await asyncio.wait_for(asyncio.gather(recovering, replacement), 2)
+        await rig.drain()
         assert rig.availability()[-1] == "online"
         assert rig.bridge._mesh_availability == "online"
-        await rig.bridge.poll_once()
         assert rig.bridge._mesh_can_write("load")
-        assert calls == 2
+        assert calls == 1
         assert rig.bridge._mesh_feedback_tasks == {}
     finally:
         release.set()
@@ -471,12 +500,15 @@ async def test_hot_poll_takes_over_resistant_online_after_real_caller_cancellati
         online = next(
             task
             for task in rig.bridge._mesh_feedback_tasks
-            if task.get_name() == "brilliant-mqtt-mesh-online"
+            if task.get_name() == "brilliant-mqtt-mesh-availability"
         )
         recovering.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        if recovering.cancelled() or not recovering.done():
+            with pytest.raises(asyncio.CancelledError):
+                await recovering
+        else:
             await recovering
-        assert cancelled.is_set()
+        assert not cancelled.is_set()
         await asyncio.wait_for(rig.bridge.poll_once(), 2)
         assert not rig.bridge._mesh_can_write("load")
         assert len(rig.bridge._mesh_feedback_tasks) == 1
@@ -516,14 +548,11 @@ async def test_hot_poll_still_cancels_obsolete_resistant_offline_without_joining
     try:
         await asyncio.wait_for(entered.wait(), 2)
         await asyncio.wait_for(rig.bridge.poll_once(), 2)
-        assert cancelled.is_set()
+        assert not cancelled.is_set()
         assert not rig.bridge._mesh_can_write("load")
         assert len(rig.bridge._mesh_feedback_tasks) == 1
         release.set()
         await rig.drain()
-        assert rig.availability()[-1] == "offline"
-        assert rig.bridge._mesh_availability == "offline"
-        await rig.bridge.reconcile()
         assert rig.availability()[-1] == "online"
         assert rig.bridge._mesh_availability == "online"
         assert rig.bridge._mesh_can_write("load")

@@ -1148,9 +1148,13 @@ class Bridge:
         if self._mesh_task("brilliant-mqtt-mesh-withdraw") is not None:
             return
         topics = self._begin_mesh_withdraw()
+        self._start_mesh_teardown(topics)
+
+    def _start_mesh_teardown(self, topics: list[str] | None) -> asyncio.Task[None]:
         task = asyncio.create_task(self._withdraw_mesh(topics), name="brilliant-mqtt-mesh-withdraw")
         self._mesh_feedback_tasks[task] = "@withdrawal"
         task.add_done_callback(lambda completed: self._mesh_feedback_tasks.pop(completed, None))
+        return task
 
     async def withdraw(self) -> None:
         """Join the full lifecycle barrier without transferring caller cancellation."""
@@ -1182,8 +1186,10 @@ class Bridge:
         self._decide_mesh_availability(revoke=True)
         return topics
 
-    async def _withdraw_mesh(self, topics: list[str]) -> None:
+    async def _withdraw_mesh(self, topics: list[str] | None) -> None:
         await self._shutdown_mesh_feedback()
+        if topics is None:
+            return
         await self.shutdown_wired_feedback()
         unsubscribed = 0
         for topic in topics:
@@ -1685,7 +1691,15 @@ class Bridge:
     async def shutdown_mesh_feedback(self) -> None:
         """Final mesh shutdown joins withdrawal before the shared adapters close."""
         if self._panel == _MESH_PANEL:
-            await self.withdraw()
+            task = self._mesh_task("brilliant-mqtt-mesh-withdraw")
+            if task is None:
+                self._mesh_feedback_enabled = False
+                self._mesh_disabled = True
+                self._mesh_read = None
+                self._mesh_empty_ok = False
+                self._decide_mesh_availability(revoke=True)
+                task = self._start_mesh_teardown(None)
+            await asyncio.shield(task)
         else:
             await self._shutdown_mesh_feedback()
 
