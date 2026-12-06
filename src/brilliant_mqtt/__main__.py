@@ -326,13 +326,16 @@ async def _run_session(
                 if virtual_slider_controller is not None:
                     await virtual_slider_controller.on_mesh_leadership_acquired()
 
+            async def _on_mesh_lose() -> None:
+                await mesh_bridge_instance.request_mesh_withdraw()
+
             leader = MeshLeader(
                 mqtt,
                 settings.panel,
                 settings.mesh_priority,
                 settings.mesh_heartbeat_seconds,
                 on_acquire=_on_mesh_acquire,
-                on_lose=mesh_bridge_instance.withdraw,
+                on_lose=_on_mesh_lose,
             )
 
         scene_bridge = (
@@ -540,6 +543,11 @@ async def _run_session(
                     await panel_bridge.poll_once(devices)
                     if mesh_bridge is not None and leader is not None and leader.is_leader:
                         await mesh_bridge.poll_once(devices)
+                        if (
+                            virtual_slider_controller is not None
+                            and mesh_bridge.mesh_native_ready()
+                        ):
+                            await virtual_slider_controller.reconcile_mesh_bindings()
                     if scene_bridge is not None:
                         await scene_bridge.poll_executions(devices)
                 except HotPollReadTimeout:
