@@ -16,6 +16,7 @@ from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.model import BrilliantDevice
 from brilliant_mqtt.protocols import CommandSubscribeError
+from brilliant_mqtt.virtual_sliders import encode_slider_config
 from brilliant_mqtt.write_admission import WriteCancelled
 from tests.fakes import _RawDevice, _RawPeripheral, _RawVariable
 from tests.test_mesh_capacity_removal import _inventory, _load, _report, _Rig
@@ -32,8 +33,10 @@ async def _push(rig: _Rig, reports: list[SimpleNamespace]) -> None:
 
 
 async def _write(rig: _Rig, pid: str = "load") -> bool:
+    variable = "slider_config" if pid.startswith("switch_config:") else "on"
+    value = encode_slider_config("own-device", "v") if variable == "slider_config" else "0"
     try:
-        await rig.adapter.set_variables("ble_mesh", pid, [VarSet("on", "0")])
+        await rig.adapter.set_variables("ble_mesh", pid, [VarSet(variable, value)])
     except WriteCancelled:
         return False
     return True
@@ -89,10 +92,23 @@ async def test_cumulative_raw_members_include_entityless_infrastructure(
 
 
 @pytest.mark.parametrize("gate", ("own-device", "ble_mesh"))
+@pytest.mark.parametrize("tier", ("healthy", "recovery"))
 async def test_full_read_closes_native_admission_before_first_await_through_delivery(
-    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, gate: str
+    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, gate: str, tier: str
 ) -> None:
     rig = capacity_rig
+    assert rig.raw.peripherals is not None
+    rig.raw.peripherals["new"] = _load()
+    infrastructure = _load()
+    infrastructure.peripheral_type = 20
+    infrastructure.variables = {
+        "slider_config": _RawVariable(encode_slider_config("ble_mesh", "test"))
+    }
+    rig.raw.peripherals["switch_config:test"] = infrastructure
+    if tier == "recovery":
+        await _revoke(rig, "missing_sequence")
+        await rig.drain()
+    offset = len(rig.mqtt.published)
     entered, release = asyncio.Event(), asyncio.Event()
     original = rig.harness.observers[0].get_device
 
@@ -109,15 +125,34 @@ async def test_full_read_closes_native_admission_before_first_await_through_deli
     try:
         await asyncio.wait_for(entered.wait(), 2)
         during = await _write(rig)
+        starts = list(rig.harness.write_starts)
+        assert not await _write(rig, "new")
+        assert not await _write(rig, "switch_config:test")
+        assert rig.harness.write_starts == starts
+        if tier == "healthy":
+            assert rig.bridge._mesh_availability == rig.availability()[-1] == "online"
     finally:
         release.set()
     devices = await asyncio.wait_for(pending, 2)
     before_delivery = await _write(rig)
+    starts = list(rig.harness.write_starts)
+    assert not await _write(rig, "new")
+    assert not await _write(rig, "switch_config:test")
+    assert rig.harness.write_starts == starts
     await rig.bridge.poll_once(devices)
-    assert not during
-    assert not before_delivery
-    assert rig.harness.write_starts == []
+    await rig.drain()
+    if tier == "recovery":
+        assert not during
+        assert not before_delivery
+        assert rig.harness.write_starts == []
+    else:
+        assert during
+        assert before_delivery
+        assert rig.harness.write_starts == ["ble_mesh", "ble_mesh"]
+        assert "offline" not in rig.availability(offset)
+        assert rig.bridge._mesh_availability == rig.availability()[-1] == "online"
     assert await _write(rig)
+    assert rig.harness.write_starts == ["ble_mesh"] * (3 if tier == "healthy" else 1)
 
 
 async def test_suspended_complete_delivery_reserves_capacity_before_broker_await(
@@ -129,9 +164,10 @@ async def test_suspended_complete_delivery_reserves_capacity_before_broker_await
     entered, release = asyncio.Event(), asyncio.Event()
     original = rig.mqtt.publish
     touches: list[str] = []
+    offset = len(rig.mqtt.published)
 
     async def publish(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
-        if topic.endswith("/availability") and payload == "online":
+        if topic.endswith("/brilliant_mesh_load/config") and payload:
             entered.set()
             await release.wait()
         await original(topic, payload, retain, qos)
@@ -146,9 +182,17 @@ async def test_suspended_complete_delivery_reserves_capacity_before_broker_await
     active = asyncio.create_task(rig.bridge.reconcile())
     try:
         await asyncio.wait_for(entered.wait(), 2)
+        assert len(rig.bridge._tracked_mesh_ids()) == 256
+        assert rig.bridge._mesh_availability == rig.availability()[-1] == "online"
+        assert "offline" not in rig.availability(offset)
+        assert await _write(rig)
+        assert not await _write(rig, "load-0")
+        assert rig.harness.write_starts == ["ble_mesh"]
         late = _load()
         late.variables = {"on": Counted("1")}
         rig.raw.peripherals = {"late": late}
+        assert not await _write(rig, "late")
+        assert rig.harness.write_starts == ["ble_mesh"]
         await _push(rig, [_report("late")])
     finally:
         release.set()
@@ -158,20 +202,39 @@ async def test_suspended_complete_delivery_reserves_capacity_before_broker_await
     assert not rig.bridge._by_cmd_topic
     assert rig.availability()[-1] == "offline"
     assert not await _write(rig)
+    assert rig.harness.write_starts == ["ble_mesh"]
+    assert not rig.bridge._mesh_feedback_tasks
 
 
-@pytest.mark.parametrize("stage", ("online", "config", "subscribe"))
+@pytest.mark.parametrize(
+    "tier,stage",
+    [
+        ("recovery", "online"),
+        ("recovery", "config"),
+        ("recovery", "subscribe"),
+        ("healthy", "config"),
+        ("healthy", "subscribe"),
+    ],
+)
 @pytest.mark.parametrize("pid", ("load", "switch_config:test"))
 async def test_full_delivery_keeps_all_native_writers_closed_until_settled(
-    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, stage: str, pid: str
+    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, tier: str, stage: str, pid: str
 ) -> None:
     rig = capacity_rig
     assert rig.raw.peripherals is not None
     infrastructure = _load()
     infrastructure.peripheral_type = 20
+    infrastructure.variables = {
+        "slider_config": _RawVariable(encode_slider_config("ble_mesh", "test"))
+    }
     rig.raw.peripherals["switch_config:test"] = infrastructure
+    rig.raw.peripherals["new"] = _load()
     # Force a real subscription await on this delivery too.
     rig.bridge._subscribed.discard("brilliant/mesh/load/set")
+    if tier == "recovery":
+        await _revoke(rig, "missing_sequence")
+        await rig.drain()
+    offset = len(rig.mqtt.published)
     entered, release = asyncio.Event(), asyncio.Event()
     original_publish, original_subscribe = rig.mqtt.publish, rig.mqtt.subscribe
 
@@ -196,13 +259,28 @@ async def test_full_delivery_keeps_all_native_writers_closed_until_settled(
         await asyncio.wait_for(entered.wait(), 2)
         during = await _write(rig, pid)
         starts = list(rig.harness.write_starts)
+        assert not await _write(rig, "new")
+        assert rig.harness.write_starts == starts
+        if tier == "healthy":
+            assert rig.bridge._mesh_availability == rig.availability()[-1] == "online"
     finally:
         release.set()
         await asyncio.wait_for(delivery, 2)
-    assert not during
-    assert starts == []
+    await rig.drain()
+    if tier == "healthy" and pid == "load":
+        assert during
+        assert starts == ["ble_mesh"]
+    else:
+        assert not during
+        assert starts == []
+    if tier == "healthy":
+        assert "offline" not in rig.availability(offset)
+        assert rig.bridge._mesh_availability == rig.availability()[-1] == "online"
     assert await _write(rig, pid)
-    assert rig.harness.write_starts == ["ble_mesh"]
+    if tier == "healthy" and pid == "load":
+        assert rig.harness.write_starts == ["ble_mesh", "ble_mesh"]
+    else:
+        assert rig.harness.write_starts == ["ble_mesh"]
 
 
 async def test_complete_delivery_refuses_fitting_partial_push_before_fields(
@@ -212,6 +290,7 @@ async def test_complete_delivery_refuses_fitting_partial_push_before_fields(
     entered, release = asyncio.Event(), asyncio.Event()
     original = rig.mqtt.publish
     touches: list[str] = []
+    offset = len(rig.mqtt.published)
 
     class CountedPeripheral(_RawPeripheral):
         def __getattribute__(self, name: str) -> Any:
@@ -226,7 +305,7 @@ async def test_complete_delivery_refuses_fitting_partial_push_before_fields(
             return super().__getattribute__(name)
 
     async def publish(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
-        if topic.endswith("/availability") and payload == "online":
+        if topic.endswith("/brilliant_mesh_load/config") and payload:
             entered.set()
             await release.wait()
         await original(topic, payload, retain, qos)
@@ -235,11 +314,16 @@ async def test_complete_delivery_refuses_fitting_partial_push_before_fields(
     delivery = asyncio.create_task(rig.bridge.reconcile())
     try:
         await asyncio.wait_for(entered.wait(), 2)
+        assert rig.bridge._mesh_availability == rig.availability()[-1] == "online"
+        assert await _write(rig)
+        assert rig.harness.write_starts == ["ble_mesh"]
         candidate = CountedPeripheral()
         candidate.peripheral_type = 27
         report = CountedReport(**vars(_report("new")))
         rig.raw.peripherals = {"new": candidate}
         touches.clear()
+        assert not await _write(rig, "new")
+        assert rig.harness.write_starts == ["ble_mesh"]
         await _push(rig, [report])
         await asyncio.sleep(0)
         before_finish = list(touches)
@@ -251,6 +335,10 @@ async def test_complete_delivery_refuses_fitting_partial_push_before_fields(
     assert touches == []
     assert "new" not in rig.bridge._devices
     assert "brilliant/mesh/new/set" not in rig.bridge._by_cmd_topic
+    assert "offline" not in rig.availability(offset)
+    assert rig.bridge._mesh_availability == rig.availability()[-1] == "online"
+    assert rig.harness.write_starts == ["ble_mesh"]
+    assert not rig.bridge._mesh_feedback_tasks
 
 
 async def test_zero_tracked_overflow_fences_an_older_inflight_read(
