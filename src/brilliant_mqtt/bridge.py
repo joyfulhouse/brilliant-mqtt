@@ -672,7 +672,13 @@ class Bridge:
         if evidence is not None and self._mesh_read is evidence:
             self._mesh_read = None
             self._mesh_empty_ok = False
-            self._mesh_healthy_frontier = None
+            # A delivered batch cannot settle bindings it omitted. Absence
+            # retains those reservations and their existing admission fence.
+            if self._mesh_healthy_frontier is None or not any(
+                self._command_generation.get(pid, 0) > self._mesh_healthy_frontier
+                for pid in self._tracked_mesh_ids() - evidence.peripheral_ids
+            ):
+                self._mesh_healthy_frontier = None
         self._decide_mesh_availability()
 
     def _mesh_reserved_observations(self, devices: list[BrilliantDevice]) -> list[BrilliantDevice]:
@@ -757,11 +763,21 @@ class Bridge:
             return False
         pid = device.peripheral_id
         generation = self._command_generation.get(pid)
+        name = f"brilliant-mqtt-mesh-broker-{pid}"
+        # A cancelled caller may leave a resistant child owning this binding.
+        # Wait for its actual exit before issuing this caller's operation.
+        while (previous := self._mesh_task(name)) is not None:
+            await asyncio.wait((previous,))
+            if (
+                not self._mesh_capture_current(device)
+                or self._command_generation.get(pid) != generation
+            ):
+                return False
 
         async def run() -> None:
             await operation()
 
-        task = asyncio.create_task(run(), name=f"brilliant-mqtt-mesh-broker-{pid}")
+        task = asyncio.create_task(run(), name=name)
         self._mesh_feedback_tasks[task] = pid
 
         def completed(child: asyncio.Task[None]) -> None:
@@ -1135,7 +1151,7 @@ class Bridge:
                         generation = self._command_generation.get(target_pid)
                         try:
                             await self._mqtt.subscribe(target_topic)
-                        except Exception:
+                        except (Exception, asyncio.CancelledError):
                             # A surviving route retains retry/cleanup authority.
                             if target_topic in self._by_cmd_topic and (
                                 self._command_generation.get(target_pid) == generation
