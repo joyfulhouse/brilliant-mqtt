@@ -763,10 +763,10 @@ class Bridge:
             return False
         pid = device.peripheral_id
         generation = self._command_generation.get(pid)
-        name = f"brilliant-mqtt-mesh-broker-{pid}"
+        cancelled_name = f"brilliant-mqtt-mesh-broker-cancelled-{pid}"
         # A cancelled caller may leave a resistant child owning this binding.
         # Wait for its actual exit before issuing this caller's operation.
-        while (previous := self._mesh_task(name)) is not None:
+        while (previous := self._mesh_task(cancelled_name)) is not None:
             await asyncio.wait((previous,))
             if (
                 not self._mesh_capture_current(device)
@@ -777,7 +777,7 @@ class Bridge:
         async def run() -> None:
             await operation()
 
-        task = asyncio.create_task(run(), name=name)
+        task = asyncio.create_task(run(), name=f"brilliant-mqtt-mesh-broker-active-{pid}")
         self._mesh_feedback_tasks[task] = pid
 
         def completed(child: asyncio.Task[None]) -> None:
@@ -792,6 +792,7 @@ class Bridge:
             # independently of whether the capture is still authoritative.
             await asyncio.wait((task,))
         except asyncio.CancelledError:
+            task.set_name(cancelled_name)
             task.cancel()
             raise
         if task.cancelled():
