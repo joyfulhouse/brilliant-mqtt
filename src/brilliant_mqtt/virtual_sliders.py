@@ -504,6 +504,7 @@ class VirtualSliderController:
         owned_topics: RetainedTopicLedger | None = None,
         want_device: Callable[[str], bool] | None = None,
         is_mesh_leader: Callable[[], bool] = lambda: True,
+        mesh_native_ready: Callable[[], bool] = lambda: True,
     ) -> None:
         self._bus = bus
         self._mqtt = mqtt
@@ -518,6 +519,7 @@ class VirtualSliderController:
         self._owned_topics = owned_topics
         self._want_device = want_device
         self._is_mesh_leader = is_mesh_leader
+        self._mesh_native_ready = mesh_native_ready
 
         self._states: dict[str, VirtualSliderState] = {}
         self._orphaned_bindings: dict[str, OrphanedSliderBinding] = {}
@@ -848,7 +850,9 @@ class VirtualSliderController:
     # Bus & MQTT Routing
     # ------------------------------------------------------------------
 
-    async def _apply_slider_binding(self, spec: VirtualSliderSpec, mode: SliderMode) -> bool:
+    async def _apply_slider_binding(
+        self, spec: VirtualSliderSpec, mode: SliderMode, *, interactive: bool = False
+    ) -> bool:
         """Write ``CapTouchSliderConfig`` to the target peripheral after backing up original."""
         st = self._states[spec.slider_id]
         # A rejected request for a different mode must leave the current
@@ -885,6 +889,19 @@ class VirtualSliderController:
             )
         except Exception:
             current_dev = None
+        else:
+            # During recovery the adapter can withhold the original before
+            # we even reach write admission. Retry the configured backup only.
+            if (
+                current_dev is None
+                and st.original_slider_config is None
+                and not interactive
+                and mode is st.mode
+                and spec.config_device_id == "ble_mesh"
+                and not self._mesh_native_ready()
+            ):
+                st.mesh_deferred = True
+                return False
 
         if current_dev is not None and spec.config_var_name in current_dev.variables:
             current_b64 = current_dev.variables[spec.config_var_name].value
@@ -1056,7 +1073,7 @@ class VirtualSliderController:
         new_mode = SliderMode(mode_str)
         st = self._states[slider_id]
         spec = self._specs[slider_id]
-        if not await self._apply_slider_binding(spec, new_mode):
+        if not await self._apply_slider_binding(spec, new_mode, interactive=True):
             st.binding_ready = False
             await self._publish_state(slider_id)
             return
