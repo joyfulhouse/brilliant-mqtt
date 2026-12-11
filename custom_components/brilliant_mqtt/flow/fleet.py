@@ -259,9 +259,12 @@ class BrilliantMqttConfigFlow(
                 self._broker_values = values
                 self._broker_profile = profile
                 self._broker_failure = None
+                # Return SHOW_PROGRESS before an immediate failure can send HA
+                # back to this form with the same submission in a tight loop.
                 self._broker_task = self.hass.async_create_task(
                     gateway._broker_validator(self.hass).async_validate(profile),
                     "brilliant-mqtt-broker-validation",
+                    eager_start=False,
                 )
                 return await self.async_step_broker_validation()
             if errors:

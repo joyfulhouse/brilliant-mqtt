@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new native starts until settled recovery and current ONLINE acceptance.
   Explicit whole-device deletion retires mesh loads; empty inventories do not
   (Refs #225).
+- Broker validation now returns to the form with an error when Home Assistant
+  MQTT is unavailable, avoiding a loop that could freeze Core during setup or
+  broker changes (#303).
 - Mesh binding admission now requires a reliable report for that peripheral or
   a complete read before adding a load or changing its command capabilities.
   Copied notification entries can refresh known values and names without
