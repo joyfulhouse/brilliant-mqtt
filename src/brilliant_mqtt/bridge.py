@@ -1719,6 +1719,13 @@ class Bridge:
         if mesh_feedback:
             generation = self._mesh_write_generation.get(peripheral_id, 0)
             mesh_record = self._mesh_feedback.get(peripheral_id)
+            cancelled_name = f"brilliant-mqtt-cancelled-mesh-state-{peripheral_id}"
+            while (previous := self._mesh_task(cancelled_name)) is not None:
+                await asyncio.wait((previous,))
+                if not self._mesh_delivery_current(device) or not self._owns_mesh_feedback(
+                    peripheral_id, generation, mesh_record
+                ):
+                    return
             task = asyncio.create_task(
                 self._publish_mesh_feedback(device, fields, payload, generation, mesh_record),
                 name=f"brilliant-mqtt-mesh-feedback-{peripheral_id}",
@@ -1745,6 +1752,7 @@ class Bridge:
                 # as the caller. Only the latter cancels this independent wait.
                 await asyncio.wait((task,))
             except asyncio.CancelledError:
+                task.set_name(cancelled_name)
                 task.cancel()
                 raise
             if task.cancelled():
