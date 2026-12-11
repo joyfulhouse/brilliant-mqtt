@@ -47,6 +47,7 @@ async def test_healthy_read_withholds_unqualified_slider_snapshots(
     devices = await rig.adapter.get_all()
     tracked = rig.bridge._tracked_mesh_ids()
     assert await rig.adapter.get_peripheral("ble_mesh", pid) is None
+    assert await rig.adapter.get_slider_readback(pid) is None
     assert not touched
     assert rig.bridge._tracked_mesh_ids() == tracked
     await rig.bridge.poll_once(devices)
@@ -67,7 +68,8 @@ async def test_healthy_scoped_slider_read_does_not_mutate_the_binding_or_settle_
         return config
 
     monkeypatch.setattr(rig.harness.observers[0], "get_peripheral", read, raising=False)
-    verification = await rig.adapter.get_peripheral("ble_mesh", pid)
+    assert await rig.adapter.get_peripheral("ble_mesh", pid) is None
+    verification = await rig.adapter.get_slider_readback(pid)
     assert verification is not None
     assert verification.variables["slider_config"].value == config.variables["slider_config"].value
     assert rig.bridge._devices[pid] is before
