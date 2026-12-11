@@ -147,6 +147,14 @@ class _PendingMeshWrite:
 
 
 @dataclass
+class _MeshReservation:
+    """A new binding can have delivery and route work in different callers."""
+
+    needs_commands: bool = False
+    delivered_generation: int | None = None
+
+
+@dataclass
 class _WiredSlot:
     """One reducer record, deadline and serialized publisher for a wired load."""
 
@@ -337,7 +345,7 @@ class Bridge:
         self._mesh_read: MeshInventory | None = None
         self._mesh_empty_ok = False
         # Current bindings reserved by a read still awaiting consumer delivery.
-        self._mesh_pending_bindings: set[str] = set()
+        self._mesh_pending_bindings: dict[str, _MeshReservation] = {}
         self._mesh_invalid_through = -1
         self._mesh_inventory_source = bus.capture_generation
         self._mesh_availability: str | None = None
@@ -512,7 +520,7 @@ class Bridge:
                 )
             )
         self._subscribed.update(topics)
-        self._mesh_pending_bindings.discard(peripheral_id)
+        self._mesh_pending_bindings.pop(peripheral_id, None)
         self._command_generation.pop(peripheral_id, None)
         self._mesh_write_generation.pop(peripheral_id, None)
         for topic in topics:
@@ -596,6 +604,8 @@ class Bridge:
             self._mesh_empty_ok = not self._mesh_disabled and (
                 self._mesh_read is None or self._mesh_empty_ok
             )
+            for pending_binding in self._mesh_pending_bindings.values():
+                pending_binding.delivered_generation = None
             self._mesh_read = evidence
             if not self._mesh_empty_ok:
                 self._mesh_disabled = True
@@ -672,32 +682,43 @@ class Bridge:
             d.peripheral_id: self._command_generation[d.peripheral_id] for d in members
         }
 
+    def _mesh_commands_ready(self, pid: str) -> bool:
+        # Only the current descriptors require subscriptions. Obsolete routes
+        # still belong to cleanup, but must not block a surviving primary.
+        if any(
+            owner == pid
+            and not task.done()
+            and task.get_name().startswith("brilliant-mqtt-mesh-broker-subscribe-")
+            for task, owner in self._mesh_feedback_tasks.items()
+        ):
+            return False
+        return all(
+            topic in self._subscribed
+            for descriptor in entities_for(self._devices[pid], self._panel)
+            if (topic := self._command_topic_for(pid, descriptor)) is not None
+        )
+
     def _finish_mesh_read(self, delivery: tuple[MeshInventory, dict[str, int]] | None) -> None:
         # Keep native admission closed through all broker delivery awaits.
         if delivery is not None:
             evidence, bindings = delivery
-            if self._mesh_read is evidence:
-                # _subscribed also holds reservations. A replacement delivery
-                # cannot settle a new binding on an unfinished or failed SUBSCRIBE.
-                waiting = {
-                    pid
-                    for task, pid in self._mesh_feedback_tasks.items()
-                    if not task.done()
-                    and task.get_name().startswith("brilliant-mqtt-mesh-broker-subscribe-")
-                }
-                if self._mesh_pending_bindings:
-                    waiting.update(
-                        pid
-                        for topic, (pid, _) in self._by_cmd_topic.items()
-                        if topic not in self._subscribed
-                    )
-                self._mesh_pending_bindings.difference_update(
-                    pid
-                    for pid, generation in bindings.items()
-                    if pid not in waiting and self._command_generation.get(pid) == generation
-                )
+            current = self._mesh_read is evidence
+            if current:
                 self._mesh_read = None
                 self._mesh_empty_ok = False
+            if self._mesh_read is None and not self._mesh_disabled:
+                for pid, generation in bindings.items():
+                    pending = self._mesh_pending_bindings.get(pid)
+                    if pending is None or self._command_generation.get(pid) != generation:
+                        continue
+                    if current:
+                        pending.delivered_generation = generation
+                    # A superseded caller can finish route work only for a
+                    # binding actually delivered by the latest complete read.
+                    if pending.delivered_generation == generation and (
+                        not pending.needs_commands or self._mesh_commands_ready(pid)
+                    ):
+                        del self._mesh_pending_bindings[pid]
         self._decide_mesh_availability()
 
     def _mesh_delivery_current(self, device: BrilliantDevice) -> bool:
@@ -714,6 +735,22 @@ class Bridge:
             or latest.source_generation != captured.source_generation
             or latest.sequence <= captured.sequence
         )
+
+    def _mesh_route_member(self, device: BrilliantDevice) -> BrilliantDevice | None:
+        """Continue route delivery across a poll using the latest matching binding."""
+        if device.device_id != _MESH_DEVICE_ID:
+            return device
+        if not self._mesh_capture_current(device):
+            return None
+        pid = device.peripheral_id
+        pending = self._mesh_pending_bindings.get(pid)
+        if pending is not None and pending.delivered_generation is None:
+            if self._mesh_read is None or pid not in self._mesh_read.peripheral_ids:
+                return None
+        current = self._devices.get(pid)
+        if current is None or not self._same_binding(current, device):
+            return None
+        return current
 
     def _mesh_reserved_observations(self, devices: list[BrilliantDevice]) -> list[BrilliantDevice]:
         """Filter mesh membership before privacy, state and maintenance consumers."""
@@ -887,7 +924,7 @@ class Bridge:
             if device.device_id == _MESH_DEVICE_ID and (
                 self._mesh_read is not None or device.peripheral_id in self._mesh_pending_bindings
             ):
-                self._mesh_pending_bindings.add(device.peripheral_id)
+                self._mesh_pending_bindings[device.peripheral_id] = _MeshReservation()
         if (
             device.device_id == _MESH_DEVICE_ID
             and device.peripheral_id not in self._mesh_write_generation
@@ -1081,6 +1118,10 @@ class Bridge:
         lifecycle: int,
         mesh_read: tuple[MeshInventory, dict[str, int]] | None,
     ) -> None:
+        if mesh_read is not None:
+            for pid in mesh_read[1]:
+                if (pending := self._mesh_pending_bindings.get(pid)) is not None:
+                    pending.needs_commands = True
         devices = self._mesh_reserved_observations(devices)
         if not self._read_feedback_alive(lifecycle):
             return
@@ -1126,7 +1167,10 @@ class Bridge:
         n_devices = n_entities = 0
         for device in devices:
             if not self._mesh_delivery_current(device):
-                continue
+                updated = self._mesh_route_member(device)
+                if updated is None:
+                    continue
+                device = updated
             descriptors = entities_for(device, self._panel)
             if not descriptors:
                 self._remember_device(device)
@@ -1179,11 +1223,15 @@ class Bridge:
                         await self._async_publish_retained(discovery_topic, discovery_payload)
                     if not self._read_feedback_alive(lifecycle):
                         return
-                    if not self._mesh_delivery_current(device):
+                    if self._mesh_route_member(device) is None:
                         break
 
-            if not self._mesh_delivery_current(device):
+            updated = self._mesh_route_member(device)
+            if updated is None:
                 continue
+            if updated is not device:
+                device = updated
+                descriptors = entities_for(device, self._panel)
 
             n_devices += 1
             n_entities += len(descriptors)
@@ -1201,8 +1249,11 @@ class Bridge:
             # Subscribe command topics: the primary JSON topic for light/switch,
             # plus a per-variable topic for every aux switch/number/button.
             for descriptor in descriptors:
-                if not self._mesh_delivery_current(device):
+                updated = self._mesh_route_member(device)
+                if updated is None:
                     break
+                if updated is not device and descriptor not in entities_for(updated, self._panel):
+                    continue
                 generation = self._command_generation.get(device.peripheral_id)
                 self._register_command_topic(device.peripheral_id, descriptor)
                 if mesh_read is not None and mesh_read[1].get(device.peripheral_id) == generation:
@@ -1301,7 +1352,7 @@ class Bridge:
             if device.device_id == _MESH_DEVICE_ID and (
                 self._mesh_read is not None or peripheral_id in self._mesh_pending_bindings
             ):
-                self._mesh_pending_bindings.add(peripheral_id)
+                self._mesh_pending_bindings[peripheral_id] = _MeshReservation(needs_commands=True)
         self._by_cmd_topic[topic] = route
 
     async def request_mesh_withdraw(self) -> None:
