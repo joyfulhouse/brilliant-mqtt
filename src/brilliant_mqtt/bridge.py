@@ -45,7 +45,7 @@ from brilliant_mqtt.model import (
     Variable,
 )
 from brilliant_mqtt.motion_derive import MotionDeriver
-from brilliant_mqtt.protocols import BusClient, MqttClient
+from brilliant_mqtt.protocols import BusClient, CommandSubscribeError, MqttClient
 from brilliant_mqtt.retained_topics import RetainedTopicLedger
 from brilliant_mqtt.wired_feedback import (
     Begin,
@@ -563,7 +563,6 @@ class Bridge:
         ):
             # A queued acquisition resumes only on a fresh shared read after
             # the old lifecycle has actually exited. Its proof is still pending.
-            self._mesh_acquire_pending = False
             self._mesh_feedback_enabled = True
         if not self._mesh_scope_active():
             return False
@@ -1074,6 +1073,14 @@ class Bridge:
             return
         self._beat()
         mesh_read = self._settle_mesh_read(devices)
+        await self._reconcile_devices(devices, lifecycle, mesh_read)
+
+    async def _reconcile_devices(
+        self,
+        devices: list[BrilliantDevice],
+        lifecycle: int,
+        mesh_read: tuple[MeshInventory, dict[str, int]] | None,
+    ) -> None:
         devices = self._mesh_reserved_observations(devices)
         if not self._read_feedback_alive(lifecycle):
             return
@@ -1248,6 +1255,8 @@ class Bridge:
             len(self._by_cmd_topic),
         )
         if self._read_feedback_alive(lifecycle):
+            if mesh_read is not None and self._mesh_read is mesh_read[0]:
+                self._mesh_acquire_pending = False
             self._finish_mesh_read(mesh_read)
             await asyncio.sleep(0)
             if self._read_feedback_alive(lifecycle):
@@ -1403,6 +1412,16 @@ class Bridge:
                 raise HotPollReadTimeout("hot poll bus read timed out") from error
             self._beat()
         mesh_read = self._settle_mesh_read(devices)
+        if self._mesh_acquire_pending and mesh_read is not None:
+            # Acquisition ran during withdrawal. Complete its discovery and
+            # subscriptions with this shared read, without another bus request.
+            try:
+                await self._reconcile_devices(
+                    [d for d in devices if self._included(d)], lifecycle, mesh_read
+                )
+            except CommandSubscribeError:
+                logger.warning("mesh acquisition subscription failed, retrying next pass")
+            return
         devices = self._mesh_reserved_observations(devices)
         if not self._read_feedback_alive(lifecycle):
             return
