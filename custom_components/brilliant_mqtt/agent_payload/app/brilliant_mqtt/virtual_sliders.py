@@ -38,7 +38,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import atomic_write_json
@@ -486,6 +486,11 @@ def _validate_spec_ownership(specs: list[VirtualSliderSpec]) -> None:
         raise ValueError("Virtual sliders must have unique IDs and physical targets")
 
 
+@runtime_checkable
+class _MeshSliderReadback(Protocol):
+    async def get_slider_readback(self, peripheral_id: str) -> BrilliantDevice | None: ...
+
+
 class VirtualSliderController:
     """Manages virtual peripherals, slider bindings, gesture classification, and MQTT entities."""
 
@@ -677,6 +682,13 @@ class VirtualSliderController:
                 self._last_exec_scene_ts = exec_dev.variables["last_executed_scene_id"].timestamp_ms
                 return
 
+    async def _read_back_binding(
+        self, device_id: str, peripheral_id: str
+    ) -> BrilliantDevice | None:
+        if device_id == "ble_mesh" and isinstance(self._bus, _MeshSliderReadback):
+            return await self._bus.get_slider_readback(peripheral_id)
+        return await self._bus.get_peripheral(device_id, peripheral_id)
+
     async def _write_binding(
         self, device_id: str, peripheral_id: str, setting: VarSet
     ) -> WriteResult | None:
@@ -726,7 +738,7 @@ class VirtualSliderController:
             if isinstance(result, Superseded):
                 continue
             try:
-                verify_dev = await self._bus.get_peripheral(
+                verify_dev = await self._read_back_binding(
                     orphan.config_device_id, orphan.config_peripheral_id
                 )
             except Exception:
@@ -999,7 +1011,7 @@ class VirtualSliderController:
             return False
 
         try:
-            verify_dev = await self._bus.get_peripheral(
+            verify_dev = await self._read_back_binding(
                 spec.config_device_id, spec.config_peripheral_id
             )
         except Exception:

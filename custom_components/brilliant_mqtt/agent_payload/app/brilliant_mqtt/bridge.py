@@ -678,10 +678,24 @@ class Bridge:
         if delivery is not None:
             evidence, bindings = delivery
             if self._mesh_read is evidence:
+                # _subscribed also holds reservations. A replacement delivery
+                # cannot settle a new binding on an unfinished or failed SUBSCRIBE.
+                waiting = {
+                    pid
+                    for task, pid in self._mesh_feedback_tasks.items()
+                    if not task.done()
+                    and task.get_name().startswith("brilliant-mqtt-mesh-subscribe-")
+                }
+                if self._mesh_pending_bindings:
+                    waiting.update(
+                        pid
+                        for topic, (pid, _) in self._by_cmd_topic.items()
+                        if topic not in self._subscribed
+                    )
                 self._mesh_pending_bindings.difference_update(
                     pid
                     for pid, generation in bindings.items()
-                    if self._command_generation.get(pid) == generation
+                    if pid not in waiting and self._command_generation.get(pid) == generation
                 )
                 self._mesh_read = None
                 self._mesh_empty_ok = False
@@ -784,16 +798,23 @@ class Bridge:
             # immediately after the old local operation exits, without a caller.
 
     async def _mesh_broker_operation(
-        self, device: BrilliantDevice, operation: Callable[[], Awaitable[None]]
+        self,
+        device: BrilliantDevice,
+        operation: Callable[[], Awaitable[None]],
+        *,
+        subscription: bool = False,
     ) -> bool:
         if not self._mesh_capture_current(device):
             return False
         pid = device.peripheral_id
         generation = self._command_generation.get(pid)
         cancelled_name = f"brilliant-mqtt-mesh-broker-cancelled-{pid}"
+        cancelled_subscription = f"brilliant-mqtt-mesh-subscribe-cancelled-{pid}"
         # A cancelled caller may leave a resistant child owning this binding.
         # Wait for its actual exit before issuing this caller's operation.
-        while (previous := self._mesh_task(cancelled_name)) is not None:
+        while (
+            previous := self._mesh_task(cancelled_name) or self._mesh_task(cancelled_subscription)
+        ) is not None:
             await asyncio.wait((previous,))
             if (
                 not self._mesh_capture_current(device)
@@ -804,7 +825,8 @@ class Bridge:
         async def run() -> None:
             await operation()
 
-        task = asyncio.create_task(run(), name=f"brilliant-mqtt-mesh-broker-active-{pid}")
+        kind = "subscribe" if subscription else "broker"
+        task = asyncio.create_task(run(), name=f"brilliant-mqtt-mesh-{kind}-active-{pid}")
         self._mesh_feedback_tasks[task] = pid
 
         def completed(child: asyncio.Task[None]) -> None:
@@ -819,7 +841,7 @@ class Bridge:
             # independently of whether the capture is still authoritative.
             await asyncio.wait((task,))
         except asyncio.CancelledError:
-            task.set_name(cancelled_name)
+            task.set_name(cancelled_subscription if subscription else cancelled_name)
             task.cancel()
             raise
         if task.cancelled():
@@ -1203,7 +1225,9 @@ class Bridge:
                                 self._subscribed.discard(target_topic)
                             raise
 
-                    if not await self._mesh_broker_operation(device, subscribe_command):
+                    if not await self._mesh_broker_operation(
+                        device, subscribe_command, subscription=True
+                    ):
                         if mesh_read is not None:
                             mesh_read[1].pop(device.peripheral_id, None)
                         break
@@ -1446,7 +1470,7 @@ class Bridge:
                 return
             if not self._included(device):
                 continue
-            if not self._mesh_delivery_current(device):
+            if not self._mesh_capture_current(device):
                 continue
             wanted = {
                 **self._motion_default_wants(device),

@@ -1401,6 +1401,15 @@ class RpcBusAdapter:
 
     async def get_peripheral(self, device_id: str, peripheral_id: str) -> BrilliantDevice | None:
         """Return one normalized peripheral via an on-demand scoped read."""
+        return await self._read_peripheral(device_id, peripheral_id, verify_slider=False)
+
+    async def get_slider_readback(self, peripheral_id: str) -> BrilliantDevice | None:
+        """Verify an issued mesh slider write without admitting a new binding."""
+        return await self._read_peripheral("ble_mesh", peripheral_id, verify_slider=True)
+
+    async def _read_peripheral(
+        self, device_id: str, peripheral_id: str, *, verify_slider: bool
+    ) -> BrilliantDevice | None:
         obs, _ = self._require_started()
         boundary = self._next_capture_provenance()
         raw = await obs.get_peripheral(device_id, peripheral_id)
@@ -1408,7 +1417,11 @@ class RpcBusAdapter:
             return None
         if device_id == "ble_mesh":
             incoming = frozenset((peripheral_id,))
-            slider = peripheral_id.startswith("switch_config:") and raw.peripheral_type == 20
+            slider = (
+                verify_slider
+                and peripheral_id.startswith("switch_config:")
+                and raw.peripheral_type == 20
+            )
             if not self._mesh_inventory(
                 MeshInventory(
                     self._mesh_candidate_count(incoming),
