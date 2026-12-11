@@ -1141,9 +1141,16 @@ class Bridge:
                 if topic is None or topic in self._subscribed:
                     continue
                 if device.device_id == _MESH_DEVICE_ID:
-                    self._subscribed.add(topic)
 
                     async def subscribe_command(target_topic: str = topic) -> None:
+                        # Waiting behind a cancelled child can end without an
+                        # attempt, or another caller can reserve this topic first.
+                        if (
+                            target_topic not in self._by_cmd_topic
+                            or target_topic in self._subscribed
+                        ):
+                            return
+                        self._subscribed.add(target_topic)
                         try:
                             await self._mqtt.subscribe(target_topic)
                         except (Exception, asyncio.CancelledError):
@@ -1164,7 +1171,8 @@ class Bridge:
                 if not self._mesh_capture_current(device):
                     await self._mqtt.unsubscribe(topic)
                     break
-                self._subscribed.add(topic)
+                if device.device_id != _MESH_DEVICE_ID:
+                    self._subscribed.add(topic)
 
         logger.info(
             "reconcile: %d devices -> %d entities, %d command topics registered",
