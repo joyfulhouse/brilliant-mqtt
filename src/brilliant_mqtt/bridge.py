@@ -1143,18 +1143,13 @@ class Bridge:
                 if device.device_id == _MESH_DEVICE_ID:
                     self._subscribed.add(topic)
 
-                    async def subscribe_command(
-                        target_topic: str = topic, target_pid: str = device.peripheral_id
-                    ) -> None:
-                        generation = self._command_generation.get(target_pid)
+                    async def subscribe_command(target_topic: str = topic) -> None:
                         try:
                             await self._mqtt.subscribe(target_topic)
-                        except (Exception, asyncio.CancelledError) as error:
-                            # A surviving route retains retry/cleanup authority.
-                            if target_topic in self._by_cmd_topic and (
-                                isinstance(error, asyncio.CancelledError)
-                                or self._command_generation.get(target_pid) == generation
-                            ):
+                        except (Exception, asyncio.CancelledError):
+                            # A surviving topic needs a retry even after rebinding.
+                            # Retirement owns cleanup once it removes the route.
+                            if target_topic in self._by_cmd_topic:
                                 self._subscribed.discard(target_topic)
                             raise
 
