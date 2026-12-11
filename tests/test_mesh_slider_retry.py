@@ -26,6 +26,7 @@ async def _run_slider_session(
     *,
     mesh_config: str | None = None,
     sliders: str = "",
+    cancel_after_issue: bool = False,
 ) -> tuple[list[tuple[bool, int]], list[str], VirtualSliderController]:
     harness = _StartHarness(monkeypatch, gated_writes=True)
     harness.write_release.set()
@@ -87,6 +88,16 @@ async def _run_slider_session(
 
         monkeypatch.setattr(observer, "get_device", get_device, raising=False)
         monkeypatch.setattr(observer, "get_peripheral", get_peripheral, raising=False)
+        if cancel_after_issue:
+            native_write = observer.request_set_variables_in_peripheral
+
+            async def cancel_write(
+                peripheral_id: str, values: dict[str, str], *, device_id: str
+            ) -> None:
+                await native_write(peripheral_id, values, device_id=device_id)
+                raise asyncio.CancelledError
+
+            monkeypatch.setattr(observer, "request_set_variables_in_peripheral", cancel_write)
 
     def leader_factory(*args: Any, **kwargs: Any) -> MeshLeader:
         kwargs["clock"] = clock
@@ -181,5 +192,24 @@ async def test_unverified_configured_mesh_slider_is_not_replayed_after_acquisiti
     assert state.original_slider_config == original
     backup = json.loads((tmp_path / "virtual-sliders.json").read_text())
     assert backup["mesh_slider"]["original_slider_config"] == original
+    assert writes == ["ble_mesh"]
+    assert observed[3:] == [(True, 1)] * 7
+
+
+async def test_cancelled_native_slider_write_is_not_replayed_after_issue(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    original = encode_slider_config("ble_mesh", "abc")
+    sliders = [{"slider_id": "mesh_slider", "name": "Mesh slider", "switch_id": "abc"}]
+    observed, writes, controller = await _run_slider_session(
+        monkeypatch,
+        tmp_path,
+        mesh_config=original,
+        sliders=json.dumps(sliders),
+        cancel_after_issue=True,
+    )
+    state = controller.state_for("mesh_slider")
+    assert not state.binding_ready
+    assert state.original_slider_config == original
     assert writes == ["ble_mesh"]
     assert observed[3:] == [(True, 1)] * 7
