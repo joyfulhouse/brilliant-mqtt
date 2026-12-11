@@ -322,8 +322,10 @@ class Bridge:
         self._mesh_write_generation: dict[str, int] = {}
         self._mesh_feedback: dict[str, _PendingMeshWrite] = {}
         # Only the new feedback publications, NOT the existing confirm timers.
-        self._mesh_feedback_tasks: dict[asyncio.Task[None], str] = {}
+        # None denotes mesh-wide work and cannot collide with a peripheral ID.
+        self._mesh_feedback_tasks: dict[asyncio.Task[None], str | None] = {}
         self._mesh_feedback_enabled = True
+        self._mesh_shutdown = False
         self._mesh_acquire_pending = False
         self._mesh_confirm_count = 0
         self._wired: dict[str, _WiredSlot] = {}
@@ -366,7 +368,7 @@ class Bridge:
         return frozenset(
             pid
             for task, pid in self._mesh_feedback_tasks.items()
-            if task.get_name().startswith("brilliant-mqtt-mesh-retire-")
+            if pid is not None and task.get_name().startswith("brilliant-mqtt-mesh-retire-")
         )
 
     def _mesh_can_write(self, peripheral_id: str) -> bool:
@@ -400,7 +402,8 @@ class Bridge:
 
     def _mesh_scope_active(self) -> bool:
         return (
-            self._mesh_feedback_enabled
+            not self._mesh_shutdown
+            and self._mesh_feedback_enabled
             and self._mesh_task("brilliant-mqtt-mesh-withdraw") is None
             and (self._include is None or self._include(_MESH_DEVICE_ID))
         )
@@ -428,7 +431,7 @@ class Bridge:
             task = asyncio.create_task(
                 self._publish_mesh_availability(), name="brilliant-mqtt-mesh-availability"
             )
-            self._mesh_feedback_tasks[task] = "@availability"
+            self._mesh_feedback_tasks[task] = None
             task.add_done_callback(lambda completed: self._mesh_feedback_tasks.pop(completed, None))
 
     def _revoke_mesh_read(self, evidence: MeshInventory) -> None:
@@ -529,7 +532,7 @@ class Bridge:
             self._deriver.forget(peripheral_id)
         self._forget_maintenance(peripheral_id)
         task = asyncio.create_task(
-            self._clean_mesh_device(device, configs, topics),
+            self._clean_mesh_device(device, configs, topics, self._wired_lifecycle),
             name=f"brilliant-mqtt-mesh-retire-{peripheral_id}",
         )
         self._mesh_feedback_tasks[task] = peripheral_id
@@ -695,7 +698,11 @@ class Bridge:
         ]
 
     async def _clean_mesh_device(
-        self, device: BrilliantDevice, configs: tuple[str, ...], topics: tuple[str, ...]
+        self,
+        device: BrilliantDevice,
+        configs: tuple[str, ...],
+        topics: tuple[str, ...],
+        lifecycle: int,
     ) -> None:
         current = asyncio.current_task()
         pid = device.peripheral_id
@@ -710,13 +717,15 @@ class Bridge:
                 for task in tasks:
                     self._mesh_feedback_tasks.pop(task, None)
             for topic in topics:
+                if not self._read_feedback_alive(lifecycle) or not self._included(device):
+                    return
                 await self._mqtt.unsubscribe(topic)
                 self._subscribed.discard(topic)
             for topic in configs:
-                if not self._included(device):
+                if not self._read_feedback_alive(lifecycle) or not self._included(device):
                     return
                 await self._async_publish_retained(topic, "")
-            if not self._included(device):
+            if not self._read_feedback_alive(lifecycle) or not self._included(device):
                 return
             if self._devices.get(pid) is device:
                 self._devices.pop(pid, None)
@@ -1007,6 +1016,8 @@ class Bridge:
         # pre-pass and entity computation) so the mesh bridge does not pick up the
         # panel's HARDWARE firmware tag through the shared get_all (ble_mesh has no
         # HARDWARE peripheral, so its sw_version is naturally None).
+        if self._mesh_shutdown:
+            return
         if self._mesh_task("brilliant-mqtt-mesh-withdraw") is not None:
             self._mesh_acquire_pending = self._panel == _MESH_PANEL and (
                 self._include is None or self._include(_MESH_DEVICE_ID)
@@ -1252,7 +1263,7 @@ class Bridge:
 
     def _start_mesh_teardown(self, topics: list[str] | None) -> asyncio.Task[None]:
         task = asyncio.create_task(self._withdraw_mesh(topics), name="brilliant-mqtt-mesh-withdraw")
-        self._mesh_feedback_tasks[task] = "@withdrawal"
+        self._mesh_feedback_tasks[task] = None
         task.add_done_callback(lambda completed: self._mesh_feedback_tasks.pop(completed, None))
         return task
 
@@ -1795,6 +1806,7 @@ class Bridge:
         """Final mesh shutdown joins withdrawal before the shared adapters close."""
         self._mesh_acquire_pending = False
         if self._panel == _MESH_PANEL:
+            self._mesh_shutdown = True
             task = self._mesh_task("brilliant-mqtt-mesh-withdraw")
             if task is None:
                 self._mesh_feedback_enabled = False

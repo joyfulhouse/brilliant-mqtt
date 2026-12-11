@@ -231,6 +231,7 @@ async def _run_session(
     virtual_slider_controller: VirtualSliderController | None = None
     ambilight_controller: AmbilightController | None = None
     mqtt_connected = False
+    closing = False
     phase_marker_failure_logged = False
     try:
         owned_topics = RetainedTopicLedger(
@@ -363,8 +364,10 @@ async def _run_session(
         async def _reconcile_after_bus_reconnect() -> None:
             # After a bus reconnect, pushes (and the observer's get_all mirror)
             # may have missed changes — re-reconcile to republish the truth.
+            if closing:
+                return
             await panel_bridge.reconcile_after_reconnect()
-            if mesh_bridge is not None and leader is not None and leader.is_leader:
+            if not closing and mesh_bridge is not None and leader is not None and leader.is_leader:
                 await mesh_bridge.reconcile()
 
         bus.on_reconnect(_CoalescingCallback(_reconcile_after_bus_reconnect))
@@ -637,6 +640,7 @@ async def _run_session(
             log.exception("could not publish retained-ledger degraded diagnostic")
         raise
     finally:
+        closing = True
         # Keep "bus" through teardown: both supervisor backoffs are far shorter
         # than stale_after, and the next attempt writes "pre_bus" at entry.
         # Best-effort teardown; consumers stop before the shared adapters, and
