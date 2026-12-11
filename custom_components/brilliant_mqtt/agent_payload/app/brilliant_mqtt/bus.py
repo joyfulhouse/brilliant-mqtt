@@ -602,6 +602,7 @@ class RpcBusAdapter:
         # starts a new incomparable source generation.
         self._capture_generation = 0
         self._capture_sequence = 0
+        self._latest_mesh_read: CaptureProvenance | None = None
         self._privacy_revocation: CaptureProvenance | None = None
         self._field_eras: dict[tuple[str, str, str], int] = {}
         # Multiple consumers (panel bridge + mesh publisher) may each register
@@ -1334,6 +1335,7 @@ class RpcBusAdapter:
         device_ids = (own_id, *self._extra_device_ids) if include_extras else (own_id,)
         mesh_boundary = self._next_capture_provenance() if "ble_mesh" in device_ids else None
         if mesh_boundary is not None:
+            self._latest_mesh_read = mesh_boundary
             self._mesh_inventory(MeshInventory(0, provenance=mesh_boundary, phase="begin"))
         try:
             for device_id in device_ids:
@@ -1345,6 +1347,10 @@ class RpcBusAdapter:
                 raw_device = await asyncio.wait_for(
                     obs.get_device(device_id), timeout=_READ_DEADLINE_S
                 )
+                # Superseded reads cannot revoke a newer inventory, even if
+                # their delayed answer exceeds capacity. Skip before preflight.
+                if device_id == "ble_mesh" and boundary != self._latest_mesh_read:
+                    continue
                 if raw_device is None or getattr(raw_device, "peripherals", None) is None:
                     if device_id == "ble_mesh":
                         self._mesh_inventory(MeshInventory(0, provenance=boundary, phase="failed"))
@@ -1402,8 +1408,14 @@ class RpcBusAdapter:
             return None
         if device_id == "ble_mesh":
             incoming = frozenset((peripheral_id,))
+            slider = peripheral_id.startswith("switch_config:") and raw.peripheral_type == 20
             if not self._mesh_inventory(
-                MeshInventory(self._mesh_candidate_count(incoming), incoming, provenance=boundary)
+                MeshInventory(
+                    self._mesh_candidate_count(incoming),
+                    incoming,
+                    provenance=boundary,
+                    phase="slider_read" if slider else "push",
+                )
             ):
                 return None
         return replace(
