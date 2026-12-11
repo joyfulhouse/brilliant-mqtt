@@ -429,6 +429,9 @@ async def _run_session(
                         owned_topics=owned_topics,
                         want_device=_is_panel_device,
                         is_mesh_leader=lambda: leader is not None and leader.is_leader,
+                        mesh_native_ready=lambda: (
+                            mesh_bridge is not None and mesh_bridge.mesh_native_ready()
+                        ),
                     )
                     await virtual_slider_controller.start()
             except Exception:
