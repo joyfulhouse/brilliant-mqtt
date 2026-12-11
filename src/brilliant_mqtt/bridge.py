@@ -589,10 +589,13 @@ class Bridge:
                 and provenance.sequence < self._mesh_read.provenance.sequence
             ):
                 return False
-            self._mesh_empty_ok = (
-                not self._mesh_disabled
-                and not self._retiring_mesh_ids()
-                and (self._mesh_read is None or self._mesh_empty_ok)
+            if self._retiring_mesh_ids():
+                # The answer could already have been captured before cleanup
+                # finishes. Only a read begun after that exit can recover.
+                self._revoke_mesh_read(evidence)
+                return False
+            self._mesh_empty_ok = not self._mesh_disabled and (
+                self._mesh_read is None or self._mesh_empty_ok
             )
             self._mesh_read = evidence
             if not self._mesh_empty_ok:
@@ -683,6 +686,21 @@ class Bridge:
                 self._mesh_read = None
                 self._mesh_empty_ok = False
         self._decide_mesh_availability()
+
+    def _mesh_delivery_current(self, device: BrilliantDevice) -> bool:
+        """A later member in a suspended batch may have been replaced by another read."""
+        if device.device_id != _MESH_DEVICE_ID:
+            return True
+        if not self._mesh_capture_current(device):
+            return False
+        current = self._devices.get(device.peripheral_id)
+        latest = current.capture_provenance if current is not None else None
+        captured = device.capture_provenance
+        return captured is not None and (
+            latest is None
+            or latest.source_generation != captured.source_generation
+            or latest.sequence <= captured.sequence
+        )
 
     def _mesh_reserved_observations(self, devices: list[BrilliantDevice]) -> list[BrilliantDevice]:
         """Filter mesh membership before privacy, state and maintenance consumers."""
@@ -1078,7 +1096,7 @@ class Bridge:
 
         n_devices = n_entities = 0
         for device in devices:
-            if not self._mesh_capture_current(device):
+            if not self._mesh_delivery_current(device):
                 continue
             descriptors = entities_for(device, self._panel)
             if not descriptors:
@@ -1132,10 +1150,10 @@ class Bridge:
                         await self._async_publish_retained(discovery_topic, discovery_payload)
                     if not self._read_feedback_alive(lifecycle):
                         return
-                    if not self._mesh_capture_current(device):
+                    if not self._mesh_delivery_current(device):
                         break
 
-            if not self._mesh_capture_current(device):
+            if not self._mesh_delivery_current(device):
                 continue
 
             n_devices += 1
@@ -1154,7 +1172,7 @@ class Bridge:
             # Subscribe command topics: the primary JSON topic for light/switch,
             # plus a per-variable topic for every aux switch/number/button.
             for descriptor in descriptors:
-                if not self._mesh_capture_current(device):
+                if not self._mesh_delivery_current(device):
                     break
                 generation = self._command_generation.get(device.peripheral_id)
                 self._register_command_topic(device.peripheral_id, descriptor)
@@ -1370,7 +1388,7 @@ class Bridge:
             # bus device, including the other bridge's.
             if not self._included(device):
                 continue
-            if not self._mesh_capture_current(device):
+            if not self._mesh_delivery_current(device):
                 continue
             if not entities_for(device, self._panel):
                 continue
@@ -1428,7 +1446,7 @@ class Bridge:
                 return
             if not self._included(device):
                 continue
-            if not self._mesh_capture_current(device):
+            if not self._mesh_delivery_current(device):
                 continue
             wanted = {
                 **self._motion_default_wants(device),

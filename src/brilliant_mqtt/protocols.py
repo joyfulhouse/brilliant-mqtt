@@ -97,9 +97,9 @@ class BusClient(Protocol):
     ) -> None:
         """Apply membership/revocation synchronously, before fields or delivery.
 
-        Begin closes native admission before the aggregate read's first await.
-        Complete evidence commits only after the aggregate succeeds; consumers
-        reserve its entire batch and finish broker delivery before opening admission.
+        Begin fences new members before the first await. Healthy reads keep
+        existing bindings eligible. Uncertainty closes all new native starts
+        until a fitting nonempty read settles and ONLINE is accepted.
         The aggregate native predicate is checked again after the device lock.
         """
         ...
