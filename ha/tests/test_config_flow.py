@@ -1001,6 +1001,37 @@ async def test_broker_field_error_clears_stale_validation_failure_help(
     }
 
 
+@pytest.mark.parametrize("kind", list(BrokerKind))
+@pytest.mark.parametrize("options", [False, True], ids=["setup", "options"])
+async def test_immediate_mqtt_failure_does_not_replay_broker_submission(
+    hass: HomeAssistant,
+    kind: BrokerKind,
+    options: bool,
+) -> None:
+    """Missing HA MQTT fails before the validator's first suspension."""
+    if options:
+        form = await _start_fleet_broker_options(hass, _fleet_entry(hass), kind)
+    else:
+        form = await _start_broker_form(hass, kind)
+    manager = hass.config_entries.options if options else hass.config_entries.flow
+
+    # Stop a synchronous retry before it can starve even an asyncio timeout.
+    with patch.object(
+        flow_gateway,
+        "_broker_validator",
+        side_effect=[flow_gateway._broker_validator(hass), AssertionError("broker form replayed")],
+    ) as factory:
+        progress = await manager.async_configure(form["flow_id"], _BROKER_INPUT)
+        assert progress["type"] is FlowResultType.SHOW_PROGRESS
+        result = await _drain_progress(manager, form["flow_id"])
+
+    factory.assert_called_once_with(hass)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == form["step_id"]
+    assert result["errors"] == {"base": "ha_mqtt_unavailable"}
+    assert _BROKER_PASSWORD not in repr(result)
+
+
 async def test_broker_progress_task_cannot_be_double_submitted(
     hass: HomeAssistant,
 ) -> None:
@@ -1019,9 +1050,9 @@ async def test_broker_progress_task_cannot_be_double_submitted(
 
     assert first["type"] is FlowResultType.SHOW_PROGRESS
     assert second["type"] is FlowResultType.SHOW_PROGRESS
-    assert len(validator.calls) == 1
     gate.set()
     result = await _drain_progress(hass.config_entries.flow, broker["flow_id"])
+    assert len(validator.calls) == 1
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "fleet_features"
     result = cast(

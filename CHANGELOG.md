@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.3] - 2026-12-11
+
+This update only changes the Home Assistant integration. The bundled agent
+stays at 0.11.4 with release ordinal 6. No panel update is needed.
+
+### Fixed
+
+- Fixed a Home Assistant Core freeze when MQTT validation failed immediately
+  during setup or broker changes (#303). Both the Mosquitto add-on and
+  external broker flows now show the error and let you retry. If Home
+  Assistant reports that MQTT is unavailable, check that the MQTT integration
+  is configured and connected under Settings > Devices & services.
+
 ## [0.12.2] - 2026-11-17
 
 This is a Home Assistant integration release only. The bundled on-panel agent
@@ -1347,7 +1360,8 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.12.2...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.12.3...HEAD
+[0.12.3]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.12.2...v0.12.3
 [0.12.2]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.11.6...v0.12.0
