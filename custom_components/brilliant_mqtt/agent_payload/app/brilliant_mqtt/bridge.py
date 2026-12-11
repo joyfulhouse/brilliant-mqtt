@@ -684,7 +684,7 @@ class Bridge:
                     pid
                     for task, pid in self._mesh_feedback_tasks.items()
                     if not task.done()
-                    and task.get_name().startswith("brilliant-mqtt-mesh-subscribe-")
+                    and task.get_name().startswith("brilliant-mqtt-mesh-broker-subscribe-")
                 }
                 if self._mesh_pending_bindings:
                     waiting.update(
@@ -809,7 +809,7 @@ class Bridge:
         pid = device.peripheral_id
         generation = self._command_generation.get(pid)
         cancelled_name = f"brilliant-mqtt-mesh-broker-cancelled-{pid}"
-        cancelled_subscription = f"brilliant-mqtt-mesh-subscribe-cancelled-{pid}"
+        cancelled_subscription = f"brilliant-mqtt-mesh-broker-subscribe-cancelled-{pid}"
         # A cancelled caller may leave a resistant child owning this binding.
         # Wait for its actual exit before issuing this caller's operation.
         while (
@@ -825,8 +825,8 @@ class Bridge:
         async def run() -> None:
             await operation()
 
-        kind = "subscribe" if subscription else "broker"
-        task = asyncio.create_task(run(), name=f"brilliant-mqtt-mesh-{kind}-active-{pid}")
+        kind = "subscribe-active" if subscription else "active"
+        task = asyncio.create_task(run(), name=f"brilliant-mqtt-mesh-broker-{kind}-{pid}")
         self._mesh_feedback_tasks[task] = pid
 
         def completed(child: asyncio.Task[None]) -> None:
@@ -1661,6 +1661,15 @@ class Bridge:
                     child.exception()
 
             task.add_done_callback(completed)
+            if self._mesh_confirm_tasks.get(peripheral_id) is asyncio.current_task():
+                # The confirmation timer owns this publication. Join it directly
+                # so its completion and registry cleanup stay together.
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    if self._owns_mesh_feedback(peripheral_id, generation, mesh_record):
+                        raise
+                return
             try:
                 # A revocation may cancel the child in the same loop turn
                 # as the caller. Only the latter cancels this independent wait.
