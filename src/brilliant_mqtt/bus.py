@@ -1402,8 +1402,14 @@ class RpcBusAdapter:
             return None
         if device_id == "ble_mesh":
             incoming = frozenset((peripheral_id,))
+            slider = peripheral_id.startswith("switch_config:") and raw.peripheral_type == 20
             if not self._mesh_inventory(
-                MeshInventory(self._mesh_candidate_count(incoming), incoming, provenance=boundary)
+                MeshInventory(
+                    self._mesh_candidate_count(incoming),
+                    incoming,
+                    provenance=boundary,
+                    phase="slider_read" if slider else "push",
+                )
             ):
                 return None
         return replace(

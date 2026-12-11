@@ -616,6 +616,20 @@ class Bridge:
                     self._mesh_read = None
                 self._decide_mesh_availability()
                 return True
+        elif evidence.phase == "slider_read" and self._mesh_read is not None:
+            # A healthy read preserves existing slider writes and their read-back.
+            # Scoped verification grants no membership and cannot finish delivery.
+            if len(evidence.peripheral_ids) != 1:
+                return False
+            (pid,) = evidence.peripheral_ids
+            current = self._devices.get(pid)
+            return (
+                current is not None
+                and current.device_id == _MESH_DEVICE_ID
+                and current.peripheral_type == 20
+                and self._mesh_capture_current(current)
+                and self._mesh_can_write(pid)
+            )
         self._decide_mesh_availability()
         return not self._mesh_disabled and self._mesh_read is None
 
