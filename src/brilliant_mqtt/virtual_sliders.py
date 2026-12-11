@@ -800,7 +800,7 @@ class VirtualSliderController:
                 await host.start()
                 self._hosts[sid] = host
 
-                st.binding_ready = await self._apply_slider_binding(spec, st.mode)
+                st.binding_ready = bool(await self._apply_slider_binding(spec, st.mode))
                 self._save_state_if_changed()
 
                 await self._publish_discovery(spec)
@@ -817,7 +817,7 @@ class VirtualSliderController:
             st = self._states[sid]
             if spec.config_device_id != "ble_mesh" and st.binding_ready:
                 continue
-            st.binding_ready = await self._apply_slider_binding(spec, st.mode)
+            st.binding_ready = bool(await self._apply_slider_binding(spec, st.mode))
             await self._publish_state(sid)
         self._save_state_if_changed()
 
@@ -830,7 +830,7 @@ class VirtualSliderController:
             st = self._states[sid]
             if spec.config_device_id != "ble_mesh" or st.binding_ready or not st.mesh_deferred:
                 continue
-            st.binding_ready = await self._apply_slider_binding(spec, st.mode)
+            st.binding_ready = bool(await self._apply_slider_binding(spec, st.mode))
             await self._publish_state(sid)
         self._save_state_if_changed()
 
@@ -852,12 +852,11 @@ class VirtualSliderController:
 
     async def _apply_slider_binding(
         self, spec: VirtualSliderSpec, mode: SliderMode, *, interactive: bool = False
-    ) -> bool:
-        """Write ``CapTouchSliderConfig`` to the target peripheral after backing up original."""
+    ) -> bool | None:
+        """Back up and verify the binding. None means an interactive write was refused."""
         st = self._states[spec.slider_id]
-        # A rejected request for a different mode must leave the current
-        # binding's retry pending. Only a committed mode can be retried.
-        if mode is st.mode:
+        # Only a standing binding owns a retry, even for a same-mode request.
+        if not interactive:
             st.mesh_deferred = False
         blockers = [
             orphan
@@ -871,7 +870,7 @@ class VirtualSliderController:
         ]
         if blockers:
             # Finish the binding on the same pass that restores its original.
-            if mode is st.mode and spec.config_device_id == "ble_mesh":
+            if not interactive and spec.config_device_id == "ble_mesh":
                 st.mesh_deferred = all(orphan.mesh_deferred for orphan in blockers)
             logger.warning("Deferring slider binding until pending originals are restored")
             return False
@@ -880,7 +879,7 @@ class VirtualSliderController:
                 "Deferring ble_mesh slider_config binding for %s until mesh leader",
                 spec.slider_id,
             )
-            return False
+            return None if interactive else False
 
         current_b64: str | None = None
         try:
@@ -986,8 +985,9 @@ class VirtualSliderController:
             return False
 
         if result is None:
-            if mode is st.mode:
-                st.mesh_deferred = True
+            if interactive:
+                return None
+            st.mesh_deferred = True
             return False
         if isinstance(result, Superseded):
             logger.warning(
@@ -1073,8 +1073,10 @@ class VirtualSliderController:
         new_mode = SliderMode(mode_str)
         st = self._states[slider_id]
         spec = self._specs[slider_id]
-        if not await self._apply_slider_binding(spec, new_mode, interactive=True):
-            st.binding_ready = False
+        applied = await self._apply_slider_binding(spec, new_mode, interactive=True)
+        if not applied:
+            if applied is False:
+                st.binding_ready = False
             await self._publish_state(slider_id)
             return
         st.binding_ready = True
