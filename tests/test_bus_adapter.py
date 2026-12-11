@@ -646,6 +646,8 @@ class TestInteractiveScheduling:
         bridge._devices["slider"] = device
         # This scheduler unit fixture starts with an already-settled mesh scope.
         bridge._mesh_disabled = False
+        bridge._mesh_decision = "online"
+        bridge._mesh_availability = "online"
         device.capture_provenance = CaptureProvenance(harness.adapter.capture_generation, 0)
         bridge._by_cmd_topic[topic] = ("slider", None)
 
@@ -749,6 +751,8 @@ class TestInteractiveScheduling:
         bridge._devices["slider"] = device
         if device_id == "ble_mesh":
             bridge._mesh_disabled = False
+            bridge._mesh_decision = "online"
+            bridge._mesh_availability = "online"
             device.capture_provenance = CaptureProvenance(adapter.capture_generation, 0)
         descriptor = (
             EntityDescriptor(
