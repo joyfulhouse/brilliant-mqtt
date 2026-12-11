@@ -1446,7 +1446,7 @@ class Bridge:
                 return
             if not self._included(device):
                 continue
-            if not self._mesh_delivery_current(device):
+            if not self._mesh_capture_current(device):
                 continue
             wanted = {
                 **self._motion_default_wants(device),
