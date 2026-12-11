@@ -1630,14 +1630,25 @@ class Bridge:
                 name=f"brilliant-mqtt-mesh-feedback-{peripheral_id}",
             )
             self._mesh_feedback_tasks[task] = peripheral_id
+
+            def completed(child: asyncio.Task[None]) -> None:
+                self._mesh_feedback_tasks.pop(child, None)
+                if not child.cancelled():
+                    child.exception()
+
+            task.add_done_callback(completed)
             try:
-                await task
+                # A revocation may cancel the child in the same loop turn
+                # as the caller. Only the latter cancels this independent wait.
+                await asyncio.wait((task,))
             except asyncio.CancelledError:
+                task.cancel()
+                raise
+            if task.cancelled():
                 if self._owns_mesh_feedback(peripheral_id, generation, mesh_record):
-                    raise
-                # Revocation cancelled this publication, not its command/poll owner.
-            finally:
-                self._mesh_feedback_tasks.pop(task, None)
+                    raise asyncio.CancelledError
+                return
+            task.result()
             return
         await self._async_publish_retained(
             state_topic(self._panel, peripheral_id),
