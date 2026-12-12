@@ -246,7 +246,12 @@ class AuthorizedShell:
             and self._intent.data["stage"] == "baseline"
             and self._active is None
         ):
-            return await retry()
+            try:
+                return await retry()
+            except panel_ops.PanelOpError as error:
+                # Checkpoint, candidate and journal refusals keep their own code.
+                error.authoritative = True
+                raise
         return result
 
     async def start(self, command: str) -> PanelProcess:

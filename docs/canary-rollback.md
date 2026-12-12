@@ -431,7 +431,11 @@ retry consumes the existing attempt and time budget and checks the update
 checkpoint, owner, pin, candidate, installed identities and absence of a
 conflicting journal or retained baseline. It never repeats a file probe,
 capture, rehearsal or activation. A generic `snapshot_probe_failed` alone
-does not establish a timing failure or imply the update was retried.
+does not establish a timing failure or imply the update was retried. A
+failed check before or after the retry keeps its own code, such as
+`release_candidate_changed`, `provisioning_recovery_required`,
+`baseline_retained_finalize_first` or `update_state_failed`. A fresh window
+that observes instability keeps its own non-timing result.
 
 For a pilot update the reconnect compares the original probe against the
 admission and the exact captured deployment ID, including the pilot's authorized

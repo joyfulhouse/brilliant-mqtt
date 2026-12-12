@@ -2625,6 +2625,10 @@ async def test_rollback_verification_refuses_crash_looping_restored_bridge(
         "file",
         "capture",
         "late",
+        "unstable",
+        "journal",
+        "retained",
+        "checkpoint",
     ],
 )
 async def test_only_initial_snapshot_timing_failure_can_retry(
@@ -2670,9 +2674,16 @@ async def test_only_initial_snapshot_timing_failure_can_retry(
                 return await original(command)
             if probes == 1 or fault == "twice":
                 return RunResult(45 if fault == "invalid" else 46, "", "", fault == "interrupted")
+            if fault == "unstable":
+                # The fresh window saw restart evidence: it must keep exit 45.
+                return RunResult(45, "", "")
             if fault == "late":
                 now += 301
         return await original(command)
+
+    def corrupt_checkpoint() -> None:
+        (path,) = Path(hass.config.path(".storage")).glob("brilliant_mqtt.update.*")
+        path.write_text("{}")
 
     async def backoff(delay: float) -> None:
         nonlocal waits, now
@@ -2686,9 +2697,33 @@ async def test_only_initial_snapshot_timing_failure_can_retry(
             (payload_dir / "app/changed.py").write_text("changed")
         if fault == "pin":
             shell._pinned = "changed"
+        if fault == "journal":
+            await journal.async_create(_record())
+        if fault == "retained":
+            retained = Mock(record=_record())
+            real = ProvisioningJournal.async_retained_records
+
+            async def retained_once(self: ProvisioningJournal) -> tuple[Any, ...]:
+                monkeypatch.setattr(ProvisioningJournal, "async_retained_records", real)
+                return (retained,)
+
+            monkeypatch.setattr(ProvisioningJournal, "async_retained_records", retained_once)
+        if fault == "checkpoint":
+            await hass.async_add_executor_job(corrupt_checkpoint)
         now += 301 if fault == "expired" else delay
 
+    statuses: list[int | None] = []
+    snapshot_panel = panel_ops.snapshot_panel
+
+    async def observed_snapshot(target: Any) -> panel_ops.PanelSnapshot:
+        try:
+            return await snapshot_panel(target)
+        except panel_ops.PanelOpError as error:
+            statuses.append(error.exit_status)
+            raise
+
     monkeypatch.setattr(shell, "run", probe)
+    monkeypatch.setattr(panel_ops, "snapshot_panel", observed_snapshot)
     monkeypatch.setattr(manager_module, "_connect_retry_clock", lambda: now)
     monkeypatch.setattr(manager_module, "_connect_retry_sleep", backoff)
     if fault == "capture":
@@ -2707,11 +2742,21 @@ async def test_only_initial_snapshot_timing_failure_can_retry(
                 await manager.async_update_agent()
             assert not await journal.async_retained_records()
             assert panel_ops._swap_command() not in shell.commands
-            assert probes == (2 if fault in {"twice", "late"} else 1)
+            assert probes == (2 if fault in {"twice", "late", "unstable"} else 1)
+            # Retry verification keeps its own typed failure, not a generic probe code.
+            assert manager.update_status["error"] == {
+                "cancel": "cancelled",
+                "changed": "release_candidate_changed",
+                "journal": "provisioning_recovery_required",
+                "retained": "baseline_retained_finalize_first",
+                "checkpoint": "update_state_failed",
+            }.get(fault, "snapshot_probe_failed")
+        if fault in {"twice", "unstable", "invalid"}:
+            assert statuses == [45 if fault in {"unstable", "invalid"} else 46]
         if fault == "capture":
             capture.assert_awaited_once()
         assert waits == (0 if fault in {"invalid", "interrupted", "file", "capture"} else 1)
-        assert await journal.async_load() is None
+        assert (await journal.async_load() is None) is (fault != "journal")
         assert shell.connect_count == 1 and not manager._ssh_lock.locked()
     finally:
         await manager.async_shutdown()
