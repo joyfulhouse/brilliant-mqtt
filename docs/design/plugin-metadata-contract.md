@@ -14,15 +14,19 @@ The manager compares the reviewed selection to the live fleet and journal
 inside the shared lifecycle and SSH locks. Only one installed plugin is
 permitted per panel. All starts require fresh confirmation, an eligible
 adapter probe and verified inventory. The transport uses the existing host
-key, never automatic repinning. A change of boot or firmware requires stock
-recovery before a new explicit activation. No boot or repair path starts code.
+key, never automatic repinning. Installed or pending plugin state stays bound
+to the identity that started it; only after verified removal may an explicit
+rebind manage the panel under its new pin. A change of boot or firmware requires
+stock recovery before a new explicit activation. No boot or repair path starts code.
 
 `plugin_bundled.py` holds reviewed bytes and policy. `plugin_registry.py`
 maps exact manifest digests to reviewed inventories and statically maps
 plugin/adapter names to trusted integration code. HTTPS downloads cannot
 redirect or exceed the catalog byte count. The HA private trust store retains
 revision, catalog digest, publisher/key bindings, minimum safe versions and
-revocations independently of release rollback and purge. A previous release
+revocations independently of release rollback and purge. Every fleet setup
+records the bundled catalog, opted in or not, so an integration rollback cannot
+revive a revocation that an interim release recorded. A previous release
 must still be in the accepted catalog. A missing or invalid catalog cannot
 authorize a start; stock recovery remains available.
 
@@ -31,8 +35,10 @@ The adapter owns on-panel persistence, service isolation, resource and
 privacy enforcement, independent rescue and verified stock restoration.
 HA checks transaction, generation, ownership, boot and release in the reply
 and probes again before committing. A lost or ambiguous response preserves
-the pending journal. On setup, pending operations and withdrawn active
-releases request stock handback, never a replay of activation. A repair issue
+the pending journal. A refusal before intent is recorded raises no repair
+issue; pending, recovered or unreadable journals do. On setup, pending
+operations and withdrawn active releases request stock handback, never a
+replay of activation. A repair issue
 survives entry removal for re-adoption with the same identity. Core update,
 uninstall and rebind require completed plugin removal. Disable keeps the
 verified release, remove requires cleanup proof, and purge additionally

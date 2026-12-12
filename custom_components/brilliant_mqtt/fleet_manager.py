@@ -95,7 +95,13 @@ from .plugin_lifecycle import (
     choices,
     release_for,
 )
-from .plugin_registry import accept_catalog, apply_plugin, preserve_recovery_issue, recovery_issue
+from .plugin_registry import (
+    apply_plugin,
+    flag_unsettled_recovery,
+    preserve_recovery_issue,
+    record_bundled_trust,
+    recovery_issue,
+)
 from .provisioning_journal import (
     ProvisioningJournal,
     ProvisioningJournalError,
@@ -2235,12 +2241,8 @@ class FleetManager:
     async def _async_review_plugins(self) -> None:
         """Never start on boot. Reconcile interrupted or withdrawn releases to stock."""
         catalog = self.plugin_catalog
-        if catalog is not None and (catalog.manifests or catalog.revision > 1):
-            try:
-                async with self._ssh_lock:
-                    await accept_catalog(self.hass, catalog)
-            except Exception:
-                catalog = self.plugin_catalog = None
+        if not await record_bundled_trust(self.hass, self._ssh_lock):
+            catalog = self.plugin_catalog = None
         for panel_id, panel in self._panel_configs.items():
             try:
                 state = await PluginJournal(self.hass, panel.panel).load()
@@ -2297,7 +2299,7 @@ class FleetManager:
                 not authorized()
                 or operation.before != state
                 or operation not in choices(catalog, state)
-                or (state.fingerprint and state.fingerprint != panel.identity_fingerprint)
+                or not state.bound_to(panel.identity_fingerprint)
             ):
                 raise PluginError("plugin_selection_changed")
             identity = HostIdentity(panel.ssh_host_key, panel.identity_fingerprint)
@@ -2324,7 +2326,7 @@ class FleetManager:
                 recovery_issue(self.hass, panel.panel, result.recovered)
                 return result
             except Exception:
-                recovery_issue(self.hass, panel.panel, True)
+                await flag_unsettled_recovery(self.hass, panel.panel)
                 raise PluginError("plugin_operation_unverified") from None
 
     async def async_rebind_panel(
