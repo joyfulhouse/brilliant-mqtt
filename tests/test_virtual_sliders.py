@@ -1622,6 +1622,63 @@ async def test_new_input_does_not_cancel_classified_event_in_flight(
     await ctrl.shutdown()
 
 
+async def test_new_input_during_spring_back_write_keeps_classified_swipe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("gesture_50")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    set_variable = rig.host.set_variable
+
+    async def block_spring_back(name: str, value: Any) -> None:
+        if name == "intensity" and not release.is_set():
+            entered.set()
+            await release.wait()
+        await set_variable(name, value)
+
+    monkeypatch.setattr(rig.host, "set_variable", block_spring_back)
+    await rig.host.simulate_bus_write("intensity", 110)
+    settled = asyncio.ensure_future(rig.sleep.release_all())
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    rig.clock.advance(1)
+    await rig.host.simulate_bus_write("intensity", 910)
+    release.set()
+    await settled
+    await rig.sleep.release_all()
+    assert [event["event_type"] for event in rig.events()] == ["swipe_down", "swipe_up"]
+    assert rig.host.variables["intensity"] == 500
+    await ctrl.shutdown()
+
+
+async def test_mode_change_during_spring_back_write_keeps_settled_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("gesture_50")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    set_variable = rig.host.set_variable
+
+    async def block_spring_back(name: str, value: Any) -> None:
+        if name == "intensity" and not entered.is_set():
+            entered.set()
+            await release.wait()
+        await set_variable(name, value)
+
+    monkeypatch.setattr(rig.host, "set_variable", block_spring_back)
+    await rig.host.simulate_bus_write("intensity", 110)
+    settled = asyncio.ensure_future(rig.sleep.release_all())
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_mode", "stepped")
+    release.set()
+    await settled
+    await rig.sleep.release_all()
+    assert [event["event_type"] for event in rig.events()] == ["swipe_down"]
+    assert ctrl.state_for("fan").mode is SliderMode.STEPPED
+    await ctrl.shutdown()
+
+
 async def test_shutdown_joins_in_flight_spring_back_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
