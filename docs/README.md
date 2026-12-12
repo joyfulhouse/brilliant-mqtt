@@ -2,6 +2,11 @@
 
 Documentation for brilliant-mqtt.
 
+## Room dashboards
+
+[Preview a portrait Home Assistant dashboard](examples/room-dashboard.md)
+with built-in tiles, brightness controls and scenes.
+
 ## Install
 
 Start at the **[install overview](../INSTALL.md)**, which walks the
