@@ -413,17 +413,17 @@ async def test_pre_ordinal_admission_applies_to_each_changed_component(payload_d
 
 @pytest.mark.parametrize(
     ("incumbent", "order"),
-    [("0.11.4", 6), ("0.12.0", 7), ("0.12.1", 8), ("0.14.0", 9), ("0.15.0", 10)],
+    [("0.11.4", 6), ("0.12.0", 7), ("0.12.1", 8), ("0.14.0", 9), ("0.15.0", 10), ("0.16.0", 11)],
 )
-async def test_known_incumbent_uses_normal_ordering_for_release_0_16_0(
+async def test_known_incumbent_uses_normal_ordering_for_release_0_17_0(
     payload_dir: Path,
     incumbent: str,
     order: int,
 ) -> None:
     version = (PACKAGED_PAYLOAD_DIR / "VERSION").read_text()
     ordinal = (PACKAGED_PAYLOAD_DIR / "RELEASE_ORDINAL").read_text()
-    assert version.strip() == "0.16.0"
-    assert ordinal.strip() == "11"
+    assert version.strip() == "0.17.0"
+    assert ordinal.strip() == "12"
     (payload_dir / "VERSION").write_text(version)
     (payload_dir / "RELEASE_ORDINAL").write_text(ordinal)
     shell = IdentityShell({**_identity(digest="5" * 64, ordinal=order), "version": incumbent})

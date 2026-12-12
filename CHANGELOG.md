@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-12
+
+Integration and panel agent 0.17.0 use release ordinal 12. Voice stays at
+0.1.1. Retain the previous verified payload and rollback record.
+
+### Added
+
+- Assign a room dashboard to one physical panel in Advanced options. This
+  saves a plan only. The [portrait example](docs/examples/room-dashboard.md)
+  and [offscreen preview](docs/design/room-renderer.md) do not take over the
+  display. No real replacement profile is approved.
+- Administrators can explicitly select a single update for incumbent health
+  rehearsal. This is a real update, not a dry run. See the [operator
+  procedure](docs/canary-rollback.md) before using it.
+
+### Fixed
+
+- A managed update may repeat one read-only layout window after a classified
+  timing failure, before rehearsal or capture. A generic snapshot error does
+  not grant permission to retry.
+- The standalone kiosk recovery worker bounds activation and stock recovery
+  separately and refuses to replay retired files after firmware changes.
+
 ## [0.16.0] - 2026-12-12
 
 The integration and panel agent use ordinal 11 for agent release 0.16.0.
