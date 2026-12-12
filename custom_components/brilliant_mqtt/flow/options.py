@@ -823,7 +823,7 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
                             and (not previous or path != previous.path or pin == "none")
                         )
                     ):
-                        return self.async_abort(reason="plugin_disable_first")
+                        return self.async_abort(reason="dashboard_disable_first")
                     stored = entry.options.get(ASSIGNMENTS, {})
                     if not isinstance(stored, Mapping):
                         return self.async_abort(reason="invalid_flow_state")

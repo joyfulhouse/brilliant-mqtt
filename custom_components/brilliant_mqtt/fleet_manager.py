@@ -2248,7 +2248,16 @@ class FleetManager:
         for panel_id, panel in self._panel_configs.items():
             try:
                 state = await PluginJournal(self.hass, panel.panel).load()
-                if state.pending or (state.active and not release_for(catalog, state.current)):
+                # A kiosk client loses its grant when the integration withdraws its
+                # panel review or build receipt, even while the catalog still lists it.
+                withdrawn = state.active and (
+                    not release_for(catalog, state.current)
+                    or (
+                        state.plugin_id == "ha_kiosk"
+                        and state.current not in kiosk_clients(catalog, panel)
+                    )
+                )
+                if state.pending or withdrawn:
                     recovery_issue(self.hass, panel.panel, True)
                     operation = PluginOperation(state, "recover")
                     self.entry.async_create_background_task(

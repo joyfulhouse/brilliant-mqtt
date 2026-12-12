@@ -374,7 +374,7 @@ async def test_dashboard_distribution_requires_confirmed_pin_and_independent_res
                 assert result["reason"] == "plugin_complete"
                 edit = await dashboard_form(hass, entry, panel_id)
                 denied = await configure(edit, {"path": "/lovelace/0", "client": pin})
-                assert denied["reason"] == "plugin_disable_first"
+                assert denied["reason"] == "dashboard_disable_first"
                 assert assignment_for(entry, panel_id) == plan
             else:
                 assert result["reason"] == "plugin_failed"
