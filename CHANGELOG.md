@@ -10,8 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.13.1] - 2026-12-11
 
 Prerelease candidate with bundled agent 0.12.1, release ordinal 8 and
-unchanged voice payload 0.1.1. Installing the integration alone leaves
-the panel software unchanged.
+unchanged voice payload 0.1.1.
 
 ### Fixed
 
@@ -37,12 +36,19 @@ the panel software unchanged.
 
 ### Upgrade
 
+**Before restarting Home Assistant**, check automatic repair. It defaults
+to on. Repair preserves installed agent code but can install missing code
+if no retained baseline or other admission check blocks it. Until the pilot
+check passes, turn off automatic repair on affected armv7 panels and defer
+operations that could install missing agent or watchdog code.
+
 Before installing this agent on any armv7 panel, including the pilot and
 first-time Add panel, complete the designated pilot's read-only
 [controller-binding check](docs/brilliant-panel/i350-support.md#pre-release-check-on-the-existing-fleet).
 Keep existing rollback baselines through the agreed soak and finalize each
 named baseline only after sign-off, before the next agent update on that
-panel. See the [canary procedure](docs/canary-rollback.md).
+panel. Watchdogs with unchanged code can retain their prior version and
+ordinal. See the [canary procedure](docs/canary-rollback.md).
 
 ## [0.13.0] - 2026-11-26
 
