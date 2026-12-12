@@ -19,7 +19,7 @@ _COMMON = ("__init__.py", "helper.py", "launcher.py", "launcher_supervision.py")
 def build(role: str) -> bytes:
     """Role and complete source inventory are fixed, not supplied by a package."""
     require(role in {"helper", "rescue"})
-    members = _COMMON + (("service.py",) if role == "helper" else ())
+    members = _COMMON + (("service.py", "office_display.py") if role == "helper" else ())
     buffer = io.BytesIO()
     buffer.write(f"#!{_BASE}/{role}-runtime/bin/python3 -IS\n".encode())
     entry = (
@@ -33,6 +33,13 @@ def build(role: str) -> bytes:
             archive.writestr(
                 zipfile.ZipInfo(f"brilliant_kiosk_recovery/{member}"), source.read_bytes()
             )
+        if role == "helper":
+            for member in ("__init__.py", "touch.py"):
+                source = Path(__file__).parent.parent / "brilliant_kiosk_client" / member
+                require(stat.S_ISREG(source.lstat().st_mode))
+                archive.writestr(
+                    zipfile.ZipInfo(f"brilliant_kiosk_client/{member}"), source.read_bytes()
+                )
     return buffer.getvalue()
 
 

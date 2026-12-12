@@ -18,6 +18,7 @@ for image in kiosk kiosk-rescue; do
   .venv/bin/python -IS "$scratch/images/$image" qualify < deploy/kiosk/office-abi.example.json
 done
 uv run --offline --frozen pytest tests/test_kiosk_launcher.py tests/test_kiosk_helper.py tests/test_payload_parity.py
+uv run --offline --frozen pytest tests/test_kiosk_office_display.py
 ```
 
 The builder takes only a new output directory. Fixed source inventories and
@@ -47,6 +48,61 @@ observed restarts. The example normalizes 3 seconds to 3000000 microseconds
 and each one-minute start, stop and watchdog timeout to 60000000 microseconds.
 An exact match still returns `eligible=false`. It proves neither stable UI
 readiness nor safe suppression, respawn behavior or a working rescue path.
+
+## Office display rehearsal
+
+`launcher.worker_service(guard, root, runtime, office)` attaches the local
+display to the existing supervised mailbox. Only the helper image contains
+the Office loop and bounded frame and touch decoders. Rescue does not import
+the renderer. The preview CLI is unchanged and is not bundled. No argument,
+environment variable, file path, plugin request or ABI fixture can supply
+an Office binding to either executable. Tests inject a simulated guard and
+test-only reviewed release inventory; production admission remains empty.
+
+The trusted provider checks readiness without acquiring the screen. Only
+after durable baseline, independent rescue acknowledgement, stock quiescence
+and generation start does `acquire` transfer the consumer's descriptor
+references. Each room must exactly match `panel`, `fingerprint`, `path`,
+`manifest_sha256`, `generation`, `transaction_id` and `boot_id`. The provider
+attests the pinned fingerprint and dashboard path independently of the stream.
+Its `exclusive(binding)` must serialize use with revocation and return only
+literal true while authorized. `RoomStream.valid()` must do the same validity
+check; the optional `start()` unblocks a prepared peer, never reconnects it.
+
+The runnable test profile accepts only a fixed-size anonymous memory file
+sealed against growth, shrinkage and seal changes, a read-only synthetic
+touch pipe and an already connected private Unix stream. One full BFR1 frame
+is written at offset zero before its BIN1 acknowledgement. The other two
+pages remain untouched. First draw must complete within three seconds; five
+seconds without a complete new frame ends the session. Remote touch input
+is withheld through probation. The physical upper-left 48 by 48 corner is
+reserved: holding it for two seconds requests a local handback even without
+host cooperation. Partial writes, revoked leases, renderer loss and malformed
+frames fail closed. The worker closes consumer descriptors and releases the
+lease before verified stock restoration; it never paints over restored stock.
+On worker death, the independent owner must first deny access and verify
+complete writer quiescence. Rendering again requires a fresh authorization.
+
+### Operator prerequisites for physical delivery
+
+This is **not** a device adapter. The synthetic profile rejects character
+devices. A separately reviewed, operator-approved broker must bind the exact
+panel, boot, firmware and authorized display and touchscreen identities. It
+must supply only preapproved inherited descriptors through the trusted
+service boundary, never paths or arbitrary descriptor numbers from HA.
+Validate little-endian BGRA8888, 720 by 1280 visible, 720 by 3840 virtual,
+2880-byte stride, zero rotation and offsets, and the visible page for the
+whole lease. Require a dedicated, fresh 16-byte ARM32 multitouch feed with
+axes 0..719 and 0..1279. Exclude sliders, keys, other input sources and
+events from prior owners. Do not allow unrelated descriptor inheritance.
+
+Before any pilot, prove exclusive acquisition, bounded lease revocation,
+offline wired controls, writer teardown and stock readiness after a forced
+worker loss, local exit, renderer failure and firmware change. Record only
+sanitized dimensions, policy facts and timing outcomes, not dashboard pixels,
+touches or session data. Keep the independent rescue and operator repair
+requirements below. No physical delivery or system service is authorized by
+the rehearsal.
 
 ## Independent ownership
 

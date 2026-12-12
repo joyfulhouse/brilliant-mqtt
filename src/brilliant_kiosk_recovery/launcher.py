@@ -5,9 +5,14 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .helper import UNIT, KioskError, require
+from .helper import UNIT, Identity, KioskError, require
 from .launcher_supervision import Guard, Rescue, SupervisedHelper
+
+if TYPE_CHECKING:
+    from .office_display import Office
+    from .service import KioskService
 
 ROOT = Path("/var/lib/brilliant-plugin-recovery")
 RUNTIME = Path("/run/brilliant-kiosk-recovery")
@@ -73,18 +78,39 @@ def _binding(role: str) -> Guard:
     raise KioskError("kiosk_unqualified")
 
 
-def dispatch(role: str, args: list[str], guard: Guard, root: Path, runtime: Path) -> None:
+def worker_service(guard: Guard, root: Path, runtime: Path, office: Office | None) -> KioskService:
+    """Build the single trusted service. Both release and transition tables stay empty."""
+    from .service import KioskService
+
+    worker = SupervisedHelper(root, runtime, guard.firmware)
+    worker.check_admission()
+    if office is not None:
+        from .office_display import OfficeDisplay
+
+        def check(identity: Identity) -> None:
+            worker.check_admission()
+            require(worker.fw.identity() == identity and worker.fw.exclusive_manager())
+
+        worker.display = OfficeDisplay(office, check)
+    return KioskService(root, worker)
+
+
+def dispatch(
+    role: str,
+    args: list[str],
+    guard: Guard,
+    root: Path,
+    runtime: Path,
+    *,
+    office: Office | None = None,
+) -> None:
     """Internal test seam. No path, adapter or runtime selection from the command line."""
     if role == "rescue":
         require(args == ["watch"])
         Rescue(root, runtime, guard).watch()
         return
     require(role == "helper")
-    from .service import KioskService
-
-    worker = SupervisedHelper(root, runtime, guard.firmware)
-    worker.check_admission()
-    KioskService(root, worker).dispatch(args)
+    worker_service(guard, root, runtime, office).dispatch(args)
 
 
 def main(role: str) -> int:
