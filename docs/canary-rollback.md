@@ -506,6 +506,13 @@ backoff. A new update cannot stand in for recovery, even if the installed
 bytes now match the requested release. HA checks the request again after
 fresh health and writer verification, before committing the deployment.
 
+While a verified rollback is in `soak`, a repeated update, redeploy or
+rehearsal is refused **before connecting**, even if the installed bytes might
+already be current. Expect `baseline_retained_finalize_first`, not an unchanged
+result. A single normal soak matching the panel, pinned key and fingerprint is
+not a health fault and does not raise a new Repair. Preserve that rollback
+until sign-off. Unmatched or ambiguous records still need investigation.
+
 A selected watchdog's explicit command refusal and a lost command reply are
 different. During a managed update, an uncertain watchdog upload, swap or
 restart stops the update and enters guarded recovery. HA does not retry the

@@ -286,6 +286,10 @@ _SAFE_PANEL_OP_DETAILS["provisioning_recovery_required"] = (
 )
 
 
+class _SoakRetained(PanelOpError):
+    """A normal rollback hold blocks an update but is not a panel health fault."""
+
+
 class _HostKeyChanged(Exception):
     """Pinned SSH host key no longer matches and auto-re-pin is disabled."""
 
@@ -1917,10 +1921,23 @@ class PanelManager:
         try:
             if await journal.async_load() is not None:
                 raise PanelOpError("provisioning_recovery_required")
-            for row in await journal.async_retained_records():
-                request = row.record.panel_request
-                if request.public_key == pin or request.slug == self.panel:
-                    raise PanelOpError("baseline_retained_finalize_first")
+            matches = [
+                row
+                for row in await journal.async_retained_records()
+                if row.record.panel_request.public_key == pin
+                or row.record.panel_request.slug == self.panel
+            ]
+            if len(matches) == 1 and matches[0].state == "soak":
+                request = matches[0].record.panel_request
+                if (
+                    pin
+                    and request.public_key == pin
+                    and request.slug == self.panel
+                    and request.fingerprint == self.store.data.get(CONF_IDENTITY_FINGERPRINT)
+                ):
+                    raise _SoakRetained("baseline_retained_finalize_first")
+            if matches:
+                raise PanelOpError("baseline_retained_finalize_first")
         except ProvisioningJournalError:
             raise PanelOpError("baseline_read_failed") from None
 
@@ -2288,8 +2305,13 @@ class PanelManager:
             self.update_status["error"] = (
                 code if code in _SAFE_PANEL_OP_DETAILS else "update_failed"
             )
-            summary = _safe_failure_summary("agent update failed during deployment", err)
-            if not self._shutting_down:
+            summary = _safe_failure_summary(
+                "agent update blocked by retained rollback"
+                if isinstance(err, _SoakRetained)
+                else "agent update failed during deployment",
+                err,
+            )
+            if not self._shutting_down and not isinstance(err, _SoakRetained):
                 self._escalate(summary)
             raise self._translated_failure("update_failed", summary) from None
         finally:

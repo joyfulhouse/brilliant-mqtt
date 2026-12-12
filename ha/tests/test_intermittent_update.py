@@ -235,6 +235,21 @@ async def run(
         assert not any(process.running for process in state.panel.started_processes)
 
 
+async def test_repeat_update_during_healthy_soak_is_not_a_repair(run: _Run) -> None:
+    await run.update()
+    retained = await run.journal.async_retained_records()
+    assert len(retained) == 1 and retained[0].state == "soak"
+    checkpoint = await asyncio.to_thread(run.checkpoint)
+    connects = run.panel.connect_count
+    with pytest.raises(HomeAssistantError):
+        await run.update()
+    assert run.manager.update_status["error"] == "baseline_retained_finalize_first"
+    assert run.manager.problem_reason is None
+    assert run.panel.connect_count == connects
+    assert await asyncio.to_thread(run.checkpoint) == checkpoint
+    assert await run.journal.async_retained_records() == retained
+
+
 @pytest.mark.parametrize("stop", ["none", "attempts", "deadline"])
 async def test_one_budget_across_connect_layout_and_archive(run: _Run, stop: str) -> None:
     run.initial_failures = 3 if stop == "attempts" else 2
