@@ -423,11 +423,20 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             raise HomeAssistantError("The agent update entity has no matching panel owner")
 
         def is_current() -> bool:
+            # Registry entries are replaced on cosmetic edits (name, area, icon), so
+            # bind the stable owner fields rather than the entry object's identity.
+            current = registry.async_get(entity.id)
             return (
                 entry.state is ConfigEntryState.LOADED
                 and entry.runtime_data is fleet
                 and fleet.panels.get(key) is manager
-                and registry.async_get(entity.entity_id) is entity
+                and current is not None
+                and not current.disabled
+                and current.domain == entity.domain
+                and current.platform == entity.platform
+                and current.unique_id == entity.unique_id
+                and current.config_entry_id == entity.config_entry_id
+                and current.config_subentry_id == entity.config_subentry_id
             )
 
         pilot = UpdatePilot(call.data["fingerprint"], is_current)
