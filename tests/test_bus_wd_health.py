@@ -996,7 +996,15 @@ def test_fresh_live_lease_rearms_storage_disqualified_generation(
 @pytest.mark.parametrize("storage", ["writable", "read-only", "unknown"])
 @pytest.mark.parametrize(
     "fresh_evidence",
-    ["none", "unchanged-live-rw", "changed-live-unsafe", "changed-live-rw", "changed-dead-rw"],
+    [
+        "none",
+        "unchanged-live-rw",
+        "changed-live-unsafe",
+        "changed-live-rw",
+        "changed-dead-rw",
+        "older-copy-then-unchanged-live-rw",
+        "changed-live-rw-then-rollback",
+    ],
 )
 def test_live_storage_sample_controls_later_dead_attribution(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, storage: str, fresh_evidence: str
@@ -1004,12 +1012,15 @@ def test_live_storage_sample_controls_later_dead_attribution(
     phase = tmp_path / "bus-phase"
     observer = health_mod.BusFailureObserver()
     writer = """
+import shutil
 import sys
 from brilliant_mqtt import heartbeat
 
 path = sys.argv[1]
 for now in (100., 400., 700., 1000., 1300., 1600., 1898.):
     assert heartbeat.write_phase(path, "bus", monotonic_clock=lambda: now)
+    if now == 1600.:
+        shutil.copyfile(path, path + ".older")
 print("ready", flush=True)
 if input() == "refresh":
     assert heartbeat.write_phase(path, "bus", monotonic_clock=lambda: 1899.25)
@@ -1045,16 +1056,27 @@ assert not heartbeat.write_phase(
                     assert bus_failure_age(
                         str(phase), now=now, service_started_at=90.0, observer=observer
                     ) == pytest.approx(now - 100.0)
+                if fresh_evidence == "older-copy-then-unchanged-live-rw":
+                    leased = phase.rename(tmp_path / "leased")
+                    phase.with_suffix(".older").replace(phase)
+                    assert bus_failure_age(str(phase), now=1899.2, observer=observer) is None
+                    leased.replace(phase)
                 if fresh_evidence == "changed-live-unsafe":
                     process.stdin.write("refresh\n")
                     process.stdin.flush()
                     assert process.stdout.readline().strip() == "refreshed"
                     assert bus_failure_age(str(phase), now=1899.25, observer=observer) == 1799.25
-            if fresh_evidence == "changed-live-rw":
+            unsafe_record = phase.read_bytes()
+            if fresh_evidence in ("changed-live-rw", "changed-live-rw-then-rollback"):
                 process.stdin.write("refresh\n")
                 process.stdin.flush()
                 assert process.stdout.readline().strip() == "refreshed"
-            if fresh_evidence in ("changed-live-rw", "unchanged-live-rw"):
+            if fresh_evidence in (
+                "changed-live-rw",
+                "changed-live-rw-then-rollback",
+                "unchanged-live-rw",
+                "older-copy-then-unchanged-live-rw",
+            ):
                 assert bus_failure_age(str(phase), now=1899.25, observer=observer) == 1799.25
             original = phase.read_bytes()
             process.communicate("recover\n", timeout=10)
@@ -1062,6 +1084,9 @@ assert not heartbeat.write_phase(
             assert phase.read_bytes() == original
             if fresh_evidence == "changed-dead-rw":
                 phase.write_bytes(original.replace(b"1898.0", b"1899.25"))
+            if fresh_evidence == "changed-live-rw-then-rollback":
+                assert unsafe_record != original
+                phase.write_bytes(unsafe_record)
             age = bus_failure_age(
                 str(phase), now=1901.0, service_started_at=90.0, observer=observer
             )

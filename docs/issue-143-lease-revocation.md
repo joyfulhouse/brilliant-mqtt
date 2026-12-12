@@ -69,7 +69,7 @@ failure (writability unknown), rejects dead-writer evidence. Unknown is
 deliberately treated as read-only, which fails safe toward no reboot.
 
 On every valid bus sample with read-only or unknown storage, the observer
-remembers its writer generation and record in a separate storage-disqualification
+remembers its writer generation and monotonic sample time in a separate storage
 slot, including while that writer is live and leased. This blocks later
 dead-writer attribution if recovery cannot rewrite, unlink, or truncate the
 marker and the writer dies between polls. Live leased evidence remains eligible
@@ -77,13 +77,17 @@ both during the unsafe sample and on later live samples.
 
 A writable remount alone does not rearm dead-writer attribution. Missing or
 malformed samples, copies on replacement inodes, and changed records first
-seen after that generation's death do not erase this disqualification. Only a
-changed record leased by the same generation confirmed live on writable
-storage rearms it. An unchanged live writable sample or a fresh live record on
-unsafe storage does not. A fresh writer generation's genuine writable-storage
-crash evidence still qualifies under the existing gates. State remains bounded
-to one storage-disqualified record, one revoked generation, and one leased
-sample per observer, and lasts only for that watchdog lifetime.
+seen after that generation's death do not erase this disqualification. To
+rearm, the same generation must be confirmed live and leased on writable
+storage with `bus_updated_at` strictly after the last unsafe sample. Both
+clocks use the same boot's monotonic seconds. The observer retains the newest
+such update time as a lower bound for later dead evidence. A different
+record is not necessarily newer: an older marker copy can temporarily hide
+the original leased inode, or reappear after genuine rearming. A fresh writer
+generation's writable-storage crash evidence still qualifies under the
+existing gates. State remains bounded to one storage fence, one revoked
+generation, and one leased sample per observer, and lasts only for that
+watchdog lifetime.
 
 The storage gate only adds rejections to dead-writer evidence. A live writer
 that still holds its lease is still accepted on read-only or unknown storage:
@@ -200,6 +204,15 @@ record on writable storage. Controls distinguish unchanged live writable
 samples, fresh unsafe live records, changed records first seen dead, and fresh
 changed live-leased writable evidence that rearms dead attribution. A killed
 writer sampled only on writable storage retains genuine crash evidence.
+
+The rollback cases use the same child process and real lease. After sampling
+the leased attempt at 1898 on unsafe storage, observing a copy from 1600
+and then returning to the unchanged 1898 lease on writable storage must not
+rearm. After a genuine 1899.25 live writable update, restoring the 1898 bytes
+after death must not qualify either. Before the time gate, both sequences
+returned a failure age of 1801 seconds at 1901, enough to pass the 1800-second
+reboot threshold with the other inputs eligible. Neither requires a real
+remount or reboot.
 
 `tests/test_heartbeat.py` covers unrecordable recovery and `pre_bus`
 transitions (not dead-writer evidence), retained failed-attempt evidence, a

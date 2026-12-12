@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- After observing read-only or unknown marker storage, the bus watchdog no
+  longer treats a restored older marker as fresh crash evidence (#143).
+
 ## [0.15.0] - 2026-12-12
 
 Integration and panel agent 0.15.0 use release ordinal 10. Voice remains at
