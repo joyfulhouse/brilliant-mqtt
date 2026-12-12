@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from homeassistant.components import mqtt
 from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
@@ -23,8 +24,9 @@ from custom_components.brilliant_mqtt.canary_actions import (
     async_defer_address_action,
     bind_recovery_owner,
 )
-from custom_components.brilliant_mqtt.const import CONF_HOST, DOMAIN
+from custom_components.brilliant_mqtt.const import CONF_HOST, CONF_ROOT_PASSWORD, DOMAIN
 from custom_components.brilliant_mqtt.entry_data import FleetPanelStore
+from custom_components.brilliant_mqtt.flow import gateway
 from custom_components.brilliant_mqtt.manager import PanelManager
 from custom_components.brilliant_mqtt.mutation_fence import MutationFence
 from custom_components.brilliant_mqtt.panel_provisioner import (
@@ -37,11 +39,14 @@ from custom_components.brilliant_mqtt.provisioning_journal import (
     ProvisioningJournalError,
     ProvisioningOperation,
     ProvisioningPhase,
+    ProvisioningRecord,
+    RetainedRollback,
     StoredJournalError,
 )
 from custom_components.brilliant_mqtt.repairs import async_create_fix_flow
 from custom_components.brilliant_mqtt.shell import HostIdentity, RunResult
 from tests.test_canary_address_action import _setup
+from tests.test_config_flow import _facts, _start_panel_reconfigure_step
 from tests.test_fleet_manager import (
     _OTHER_FINGERPRINT,
     _OTHER_PUBLIC_KEY,
@@ -732,6 +737,112 @@ async def test_wrong_service_target_preserves_actual_panels_repair(
     assert await journal.async_retained(row.record.transaction_id) == row
 
 
+async def _commit_office_install(
+    journal: ProvisioningJournal, record: ProvisioningRecord
+) -> RetainedRollback:
+    await journal.async_create(record)
+    for phase in (
+        ProvisioningPhase.ACTIVATION_PENDING,
+        ProvisioningPhase.ACTIVATED,
+        ProvisioningPhase.VERIFYING,
+        ProvisioningPhase.PENDING_CONFIG_COMMIT,
+    ):
+        await journal.async_transition(record.transaction_id, phase)
+    await journal.async_complete_commit(record.transaction_id, subentry_id="panel-office")
+    row = await journal.async_retained(record.transaction_id)
+    assert row is not None and row.state == "soak" and row.recovery_deployment_id is None
+    return row
+
+
+@pytest.mark.parametrize("operation", ["finalize", "rollback"])
+@pytest.mark.allow_lingering_timers
+async def test_targeted_canary_after_verified_address_change(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    mqtt_mock: Any,
+    fake_shell: Any,
+    payload_dir: Path,
+    operation: str,
+) -> None:
+    """Reproduce #259 through the subentry form, reload and targeted HA service."""
+    entry = await _setup_fleet_entry(hass)
+    try:
+        panel = entry.subentries["panel-office"]
+        journal = ProvisioningJournal(hass)
+        record = _record(ProvisioningPhase.STAGED)
+        request = replace(record.panel_request, host=panel.data[CONF_HOST])
+        row = await _commit_office_install(journal, replace(record, panel_request=request))
+        identity = HostIdentity(request.public_key, request.fingerprint)
+        fetch = AsyncMock(return_value=identity)
+        monkeypatch.setattr(shell, "_async_fetch_host_identity", fetch)
+        monkeypatch.setattr(
+            gateway, "_async_inspect_candidate", AsyncMock(return_value=_facts(identity))
+        )
+        harness = _Harness()
+        factory = Mock(return_value=harness.shell)
+        monkeypatch.setattr(fm, "AsyncsshShell", factory)
+        for method in (
+            "verify_baseline",
+            "finalize_baseline",
+            "rollback_snapshot",
+            "cleanup_staged",
+        ):
+            monkeypatch.setattr(panel_ops, method, getattr(harness.operations, method))
+
+        host = "new-office.iot.example"
+        form = await _start_panel_reconfigure_step(hass, entry, panel, "address")
+        result = await hass.config_entries.subentries.async_configure(
+            form["flow_id"], {CONF_HOST: host}
+        )
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == "reconfigure_successful"
+        await hass.async_block_till_done()
+        current = entry.subentries["panel-office"].data
+        assert current[CONF_HOST] == host != request.host
+        assert await journal.async_retained(record.transaction_id) == row
+        factory.assert_not_called()
+        provisioner = harness.provisioner()
+        provisioner._journal = journal
+
+        async def update() -> None:
+            async with provisioner._lock:
+                async with provisioner.async_managed_update(
+                    harness.shell,
+                    replace(request, host=host, root_password=current[CONF_ROOT_PASSWORD]),
+                    record.fleet_profile,
+                    record.staged_version,
+                    subentry_id=panel.subentry_id,
+                ):
+                    pass
+
+        with pytest.raises(PanelProvisioningError, match="baseline_retained_finalize_first"):
+            await update()
+        entity = er.async_get(hass).async_get_entity_id(
+            "binary_sensor", DOMAIN, "SHA256:office_bridge_health"
+        )
+        assert entity is not None
+        await hass.services.async_call(
+            DOMAIN,
+            f"canary_{operation}",
+            {"entity_id": entity, "name": str(record.transaction_id)},
+            blocking=True,
+        )
+        assert [call.args[0] for call in fetch.await_args_list] == [host, host]
+        factory.assert_called_once_with(host, current[CONF_ROOT_PASSWORD], request.public_key)
+        assert await journal.async_load() is None
+        remaining = await journal.async_retained(record.transaction_id)
+        if operation == "finalize":
+            assert ("finalize_baseline",) in harness.events
+            assert remaining is None
+            await update()
+        else:
+            assert harness.operations.rolled_back_snapshot is not None
+            assert ("cleanup_staged", record.transaction_id) in harness.events
+            assert remaining == replace(row, state="restored")
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
+
+
 @pytest.mark.parametrize("failure", ["mismatch", "unreachable"])
 @pytest.mark.parametrize("route", ["service", "repair"])
 @pytest.mark.allow_lingering_timers
@@ -749,17 +860,7 @@ async def test_real_verifier_errors_stay_typed_through_registered_routes(
         journal = ProvisioningJournal(hass)
         record = _record(ProvisioningPhase.STAGED)
         transaction = record.transaction_id
-        await journal.async_create(record)
-        for phase in (
-            ProvisioningPhase.ACTIVATION_PENDING,
-            ProvisioningPhase.ACTIVATED,
-            ProvisioningPhase.VERIFYING,
-            ProvisioningPhase.PENDING_CONFIG_COMMIT,
-        ):
-            await journal.async_transition(transaction, phase)
-        await journal.async_complete_commit(transaction, subentry_id="panel-office")
-        row = await journal.async_retained(transaction)
-        assert row is not None
+        row = await _commit_office_install(journal, record)
         fetch = AsyncMock(
             return_value=HostIdentity(_OTHER_PUBLIC_KEY, _OTHER_FINGERPRINT),
             side_effect=shell.PanelIdentityError("host_unreachable")

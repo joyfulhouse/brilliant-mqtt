@@ -119,6 +119,22 @@ set_mode:
       required: true
       selector:
         text:
+kiosk_status:
+  name: Read HA Kiosk reports
+  description: >-
+    Read the last MQTT reports for one existing HA Kiosk on the default
+    brilliant_kiosk base. Reports may be stale. This action never installs
+    software or changes screen controls.
+  fields:
+    node:
+      name: Kiosk MQTT node
+      description: >-
+        Copy the node from brilliant_kiosk/<node>/kiosk_state.
+        Use brilliant_ followed by the first 12 characters of the Brilliant device ID.
+      required: true
+      example: brilliant_0123456789ab
+      selector:
+        text:
 migrate_to_fleet:
   name: Migrate legacy panels to the fleet
   description: >-

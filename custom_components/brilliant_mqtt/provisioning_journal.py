@@ -150,6 +150,7 @@ PROVISIONING_ERROR_CODES = frozenset(
         "unactivated_baseline_not_proven",
         "ownerless_finalize_reauthentication_required",
         "inspection_failed",
+        "i350_bus_check_failed",
         "invalid_panel_install_request",
         "invalid_provisioning_dependency",
         "journal_failed",
@@ -1204,16 +1205,27 @@ class RetainedRollback:
             or current.phase in {ProvisioningPhase.COMMITTED, ProvisioningPhase.ROLLED_BACK}
         ):
             return None
-        provenance = replace(
+        if not self.matches_onboarding(current):
+            return None
+        return current.panel_request.root_password
+
+    def matches_onboarding(self, current: ProvisioningRecord) -> bool:
+        """Match the original capture across phase, error and login changes."""
+        if self.record.operation not in {
+            ProvisioningOperation.INSTALL,
+            ProvisioningOperation.UPGRADE,
+        } or current.operation not in {
+            self.record.operation,
+            ProvisioningOperation.ONBOARDING_ROLLBACK,
+        }:
+            return False
+        return self.record == replace(
             current,
             operation=self.record.operation,
             phase=self.record.phase,
             last_error=self.record.last_error,
             panel_request=replace(current.panel_request, root_password=_CREDENTIAL_PLACEHOLDER),
         )
-        if provenance != self.record:
-            return None
-        return current.panel_request.root_password
 
     def _to_storage(self) -> dict[str, object]:
         record = self.record._to_storage()
@@ -1249,13 +1261,6 @@ class RetainedRollback:
         )
 
 
-_OWNERLESS_JOURNAL_OPERATIONS = frozenset(
-    {
-        ProvisioningOperation.INSTALL,
-        ProvisioningOperation.UPGRADE,
-        ProvisioningOperation.ONBOARDING_ROLLBACK,
-    }
-)
 _OWNERLESS_JOURNAL_PHASES = frozenset(
     {
         ProvisioningPhase.STAGED,
@@ -1297,13 +1302,12 @@ def ownerless_journal_recovery_allowed(
     )
     return (
         settled_state
-        and record.operation in _OWNERLESS_JOURNAL_OPERATIONS
         and record.phase in _OWNERLESS_JOURNAL_PHASES
-        and retained.record.transaction_id == record.transaction_id
-        and retained.record.operation
-        in {ProvisioningOperation.INSTALL, ProvisioningOperation.UPGRADE}
-        and retained.record.panel_request.public_key == record.panel_request.public_key
-        and retained.record.panel_request.fingerprint == record.panel_request.fingerprint
+        and retained.matches_onboarding(record)
+        and (
+            record.phase is not ProvisioningPhase.STAGED
+            or retained.ownerless_unactivated_discard_allowed
+        )
         and retained.finalization_origin is None
     )
 

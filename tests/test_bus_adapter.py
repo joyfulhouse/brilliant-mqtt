@@ -638,7 +638,7 @@ class TestInteractiveScheduling:
             name="Synthetic light",
             kind=DeviceKind.LIGHT,
             variables={
-                "intensity": Variable("intensity", "0"),
+                "intensity": Variable("intensity", "0", externally_settable=True),
                 "max_intensity_value": Variable("max_intensity_value", "255"),
             },
         )
@@ -739,7 +739,7 @@ class TestInteractiveScheduling:
             name="Synthetic light",
             kind=DeviceKind.LIGHT,
             variables={
-                "intensity": Variable("intensity", "0"),
+                "intensity": Variable("intensity", "0", externally_settable=True),
                 "max_intensity_value": Variable("max_intensity_value", "255"),
             },
         )

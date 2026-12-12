@@ -591,6 +591,71 @@ async def test_mode_catalog_event_and_rejected_confirmation_are_symmetric(
 
 
 @pytest.mark.allow_lingering_timers
+@pytest.mark.parametrize("panel_timeout", [True, False])
+async def test_mode_timeout_remains_unconfirmed_without_automatic_retry(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,
+    monkeypatch: pytest.MonkeyPatch,
+    panel_timeout: bool,
+) -> None:
+    runtime = SceneControl(hass)
+    await runtime.async_start({"office"}, default_panel="office", actions={})
+    async_fire_mqtt_message(
+        hass,
+        "brilliant/ha-control/v1/mode/catalog/office",
+        _mode_catalog(100, [{"mode_id": "away", "display_name": "Away"}]),
+        retain=True,
+    )
+    async_fire_mqtt_message(
+        hass,
+        "brilliant/ha-control/v1/status/mode/office",
+        _mode_status(101),
+        retain=True,
+    )
+    await hass.async_block_till_done()
+    if not panel_timeout:
+        monkeypatch.setattr(scene_control_module, "_RESULT_TIMEOUT_SECONDS", 0)
+
+    service_task = hass.async_create_task(runtime.async_set_mode("office", "away"))
+    await asyncio.sleep(0)
+    topic = "brilliant/ha-control/v1/mode/command/"
+    command = json.loads(_published(mqtt_mock, topic)[0].args[1])
+    if panel_timeout:
+        # A matching mode observed before this request can arrive during the wait.
+        async_fire_mqtt_message(
+            hass,
+            "brilliant/ha-control/v1/mode/event/office",
+            _mode_event(command["issued_at_ms"] - 1),
+        )
+        async_fire_mqtt_message(
+            hass,
+            mode_result_topic(command["command_id"]),
+            encode_json(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "mapping_version": MAPPING_VERSION,
+                    "command_id": command["command_id"],
+                    "panel": "office",
+                    "mode_id": "away",
+                    "accepted": False,
+                    "error": "timeout",
+                    "timestamp_ms": command["issued_at_ms"] + 1,
+                }
+            ),
+        )
+    with pytest.raises(HomeAssistantError, match="may already be active") as error:
+        await service_task
+    source = "timed out on the panel" if panel_timeout else "Home Assistant timed out"
+    assert source in str(error.value)
+    assert "execution failed" not in str(error.value)
+    assert "Check the panel" in str(error.value)
+    assert "retry" in str(error.value)
+    assert runtime.pending_count == 0
+    assert len(_published(mqtt_mock, topic)) == 1
+    await runtime.async_stop()
+
+
+@pytest.mark.allow_lingering_timers
 @pytest.mark.parametrize(
     ("panel", "scene_id", "message"),
     [

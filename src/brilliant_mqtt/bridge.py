@@ -35,7 +35,7 @@ from brilliant_mqtt.mapping import (
     has_calibrated_motion_thresholds,
     payload_fields,
 )
-from brilliant_mqtt.mesh_pending import PENDING_RPC_RECEIPT, MeshPending, PendingMeshWrite
+from brilliant_mqtt.mesh_pending import MeshPending, PendingMeshWrite
 from brilliant_mqtt.model import (
     MESH_CAPACITY,
     BrilliantDevice,
@@ -47,6 +47,7 @@ from brilliant_mqtt.model import (
 from brilliant_mqtt.motion_derive import MotionDeriver
 from brilliant_mqtt.protocols import BusClient, CommandSubscribeError, MqttClient
 from brilliant_mqtt.retained_topics import RetainedTopicLedger
+from brilliant_mqtt.slider_config import decode_slider_config_target
 from brilliant_mqtt.wired_feedback import (
     Begin,
     Capture,
@@ -892,8 +893,56 @@ class Bridge:
     def _payload_fields(self, device: BrilliantDevice) -> dict[str, object]:
         """Render payload fields with this bridge's motion passthrough configuration."""
         if self._motion_native_passthrough:
-            return payload_fields(device, native_motion_passthrough=True)
-        return payload_fields(device)
+            fields = payload_fields(device, native_motion_passthrough=True)
+        else:
+            fields = payload_fields(device)
+        if device.device_id == _MESH_DEVICE_ID and device.kind is DeviceKind.ALWAYS_ON:
+            # A load can lose control while its previous write is still settling.
+            # Preserve the pending overlay without restoring the command route.
+            if self._monitor_has_feedback(device):
+                fields["mesh_write_status"] = "idle"
+            on = device.variables.get("on")
+            if on is None:
+                reason = "invalid" if "on" in device.capture_unknown else "missing"
+            else:
+                reason = "invalid" if on.externally_settable else "read_only"
+            flag = device.variables.get("dimmable")
+            fields["mesh_load"] = {
+                "type": device.peripheral_type,
+                "on": reason,
+                "dimmable": flag.value if flag and flag.value in ("0", "1") else None,
+                "slider_target": self._mesh_slider_target(device.peripheral_id),
+            }
+        return fields
+
+    def _monitor_has_feedback(self, device: BrilliantDevice) -> bool:
+        return (
+            device.device_id == _MESH_DEVICE_ID
+            and device.kind is DeviceKind.ALWAYS_ON
+            and device.peripheral_id in self._mesh.feedback_view
+        )
+
+    def _mesh_slider_target(self, pid: str) -> str:
+        """Classify only the exact paired config. Never expose or route to its IDs."""
+        config = self._devices.get(f"switch_config:{pid}")
+        if config is None or config.device_id != _MESH_DEVICE_ID or config.peripheral_type != 72:
+            return "missing"
+        slider = config.variables.get("slider_config")
+        if not slider or not slider.value:
+            return "missing"
+        target = decode_slider_config_target(slider.value)
+        if target is None:
+            return "invalid"
+        if target[0] != _MESH_DEVICE_ID:
+            return "external"
+        if target[1] == pid:
+            return "self"
+        other = self._devices.get(target[1])
+        if other is None or other.device_id != _MESH_DEVICE_ID:
+            return "unseen_mesh"
+        if other.kind in (DeviceKind.LIGHT, DeviceKind.SWITCH):
+            return "mapped_mesh"
+        return "unmapped_mesh"
 
     @staticmethod
     def _same_binding(previous: BrilliantDevice, device: BrilliantDevice) -> bool:
@@ -1181,7 +1230,7 @@ class Bridge:
                     continue
                 device = updated
             descriptors = entities_for(device, self._panel)
-            if not descriptors:
+            if not descriptors and not self._monitor_has_feedback(device):
                 self._remember_device(device)
                 continue
             if self._is_wired_primary(device):
@@ -1499,7 +1548,7 @@ class Bridge:
                 continue
             if not self._mesh_delivery_current(device):
                 continue
-            if not entities_for(device, self._panel):
+            if not entities_for(device, self._panel) and not self._monitor_has_feedback(device):
                 continue
             if self._stale_mesh_capture(device):
                 continue
@@ -2046,7 +2095,7 @@ class Bridge:
         # never-reconciled peripheral publishes state HA ignores until the
         # periodic resync re-runs reconcile and closes the gap.
         descriptors = entities_for(device, self._panel)
-        if not descriptors:
+        if not descriptors and not self._monitor_has_feedback(device):
             self._remember_device(device)
             return
 
@@ -2362,7 +2411,7 @@ class Bridge:
             result = await self._write_command(device, peripheral_id, sets, decode, carrier=carrier)
             if isinstance(result, Superseded):
                 return
-            receipt = result
+            receipt: str | None = result
         except (asyncio.TimeoutError, TimeoutError):
             # Both classes: they are distinct on the panel's Python 3.10, and
             # the bus adapter raises the asyncio one while the panel lib's own
@@ -2387,7 +2436,7 @@ class Bridge:
             ):
                 await self._mesh.publish_failure(peripheral_id, generation)
                 return
-            receipt = settled_outcome if isinstance(settled_outcome, str) else PENDING_RPC_RECEIPT
+            receipt = settled_outcome if isinstance(settled_outcome, str) else None
         except Exception:
             if not self._mesh.is_current(peripheral_id, generation):
                 # Superseded mid-flight — the newer command owns the pending

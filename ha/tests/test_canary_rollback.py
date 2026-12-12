@@ -10,14 +10,14 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import json as json_util
 
-from custom_components.brilliant_mqtt import panel_ops
+from custom_components.brilliant_mqtt import incumbent_health, panel_ops
 from custom_components.brilliant_mqtt.panel_health import PanelHealthError, PanelHealthObserver
 from custom_components.brilliant_mqtt.panel_provisioner import (
     PanelProvisioner,
@@ -453,10 +453,11 @@ async def test_named_rollback_recovery_rejects_foreign_owner(
     assert await journal.async_load() == before
 
 
-@pytest.mark.parametrize("policy", ["blocked", "unchanged", "override", "auto"])
+@pytest.mark.parametrize("policy", ["blocked", "unchanged", "override", "auto", "pilot"])
 async def test_migration_inherits_shared_identity_admission(
     hass: HomeAssistant,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     policy: str,
 ) -> None:
     from collections.abc import Mapping
@@ -494,11 +495,44 @@ async def test_migration_inherits_shared_identity_admission(
         setup: UUID,
     ) -> PanelReleaseBundle:
         bundle = await harness.release(requested, fleet, transaction, setup)
-        return replace(bundle, local_payload_dir=str(payload), version="0.14.0")
+        return replace(bundle, local_payload_dir=str(payload), version="0.15.0")
 
     provisioner._release_provider = release
     before = await panel_ops.snapshot_panel(shell)
-    if policy == "auto":
+    if policy == "pilot":
+        from custom_components.brilliant_mqtt.provisioning_journal import JOURNAL_STORAGE_KEY
+
+        identity = await harness.fetch_identity(request.host)
+        monkeypatch.setenv(incumbent_health.PILOT_ENV, identity.fingerprint)
+        write = Store._async_write_data
+
+        async def fail_journal(store: Store, data: dict[str, object]) -> None:
+            if store.key == JOURNAL_STORAGE_KEY:
+                raise OSError("journal disk failure")
+            await write(store, data)
+
+        monkeypatch.setattr(Store, "_async_write_data", fail_journal)
+        with pytest.raises(PanelProvisioningError, match="journal_failed"):
+            await provisioner.async_install(request, _fleet(), harness.progress)
+        monkeypatch.setattr(Store, "_async_write_data", write)
+        assert shell.commands.count("systemctl restart brilliant-mqtt") == 1
+        restarted = ProvisioningJournal(hass)
+        assert await restarted.async_load() is None
+        (armed,) = await restarted.async_retained_records()
+        assert armed.ownerless_unactivated_discard_allowed
+        live = await panel_ops.snapshot_panel(shell)
+        assert live.environment_file != before.environment_file
+        assert replace(armed.record.prior_snapshot, baseline=None) == stored_snapshot_from_panel(
+            live
+        )
+        provisioner._journal = restarted
+        provisioner._retained_owner_exists = AsyncMock(return_value=False)
+        await provisioner.async_discard_unactivated_ownerless_baseline(
+            armed, request.host, request.root_password, identity
+        )
+        assert await restarted.async_retained_records() == ()
+        assert not await panel_ops.baseline_retained(shell)
+    elif policy == "auto":
         await provisioner.async_install(request, _fleet(), harness.progress)
         installed = await panel_ops._read_release_identities(shell)
         expected = (await panel_ops.candidate_identities(str(payload)))["bridge"]
@@ -1529,13 +1563,16 @@ async def test_stopped_pre_ordinal_bridge_recovers_only_through_canaried_update(
         await manager.async_shutdown()
 
 
-@pytest.mark.parametrize("selected_watchdog", [False, True])
+@pytest.mark.parametrize(
+    ("selected_watchdog", "pilot"), [(False, False), (True, False), (True, True)]
+)
 async def test_manager_update_cannot_reach_ca_without_durable_complete_baseline(
     hass: HomeAssistant,
     tmp_path: Path,
     payload_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     selected_watchdog: bool,
+    pilot: bool,
 ) -> None:
     from custom_components.brilliant_mqtt import fleet_manager
     from custom_components.brilliant_mqtt.const import CONF_COMPONENTS, CONF_SSH_HOST_KEY
@@ -1557,6 +1594,8 @@ async def test_manager_update_cannot_reach_ca_without_durable_complete_baseline(
             json.dumps({"brilliant-mqtt": [True, True], "brilliant-wifi-watchdog": [True, True]})
         )
     shell._pinned = _record().panel_request.public_key
+    if pilot:
+        monkeypatch.setenv(incumbent_health.PILOT_ENV, _record().panel_request.fingerprint)
     _, manager = _fleet_panel_manager(
         hass,
         panel_overrides={
@@ -1587,6 +1626,12 @@ async def test_manager_update_cannot_reach_ca_without_durable_complete_baseline(
         record = await journal.async_load()
         assert record is not None and record.phase is ProvisioningPhase.ACTIVATION_PENDING
         assert record.prior_snapshot.baseline is not None
+        if pilot:
+            assert shell.commands.count("systemctl restart brilliant-mqtt") == 1
+            identities = record.prior_snapshot.baseline.identities
+            rotated = identities["bridge"].deployment_id
+            assert rotated and rotated != "b" * 32 and rotated != record.transaction_id.hex
+            assert identities["wifi_watchdog"].deployment_id == rotated
         retained = await journal.async_retained(record.transaction_id)
         assert retained is not None and retained.state == "armed"
         reached.set()
@@ -2500,3 +2545,127 @@ async def test_rollback_verification_refuses_crash_looping_restored_bridge(
         await panel_ops.rollback_snapshot(shell, baseline, staged)
 
     assert await panel_ops.baseline_retained(shell)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["partial", "lost_ack", "twice", "stale", "candidate", "denied", "expired", "cancel", "state"],
+)
+async def test_interrupted_archive_recovery(
+    hass: HomeAssistant,
+    payload_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    import asyncssh
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.brilliant_mqtt import fleet_manager
+    from custom_components.brilliant_mqtt import manager as manager_module
+    from custom_components.brilliant_mqtt.const import CONF_SSH_HOST_KEY
+    from custom_components.brilliant_mqtt.mutation_fence import PanelWriterError
+    from custom_components.brilliant_mqtt.shell import RunResult
+    from tests.test_manager import _fleet_panel_manager
+    from tests.test_panel_provisioner import _FakeObserver, _health
+
+    (payload_dir / "VERSION").write_text("0.11.0")
+    shell = RehearsalShell(tmp_path / "panel")
+    shell.install()
+    shell._pinned = _record().panel_request.public_key
+    _, manager = _fleet_panel_manager(hass, panel_overrides={CONF_SSH_HOST_KEY: shell._pinned})
+    journal = ProvisioningJournal(hass)
+    provisioner = _Harness().provisioner(manager._ssh_lock)
+    provisioner._journal = journal
+    provisioner._operations = panel_ops
+    provisioner._health_observer_factory = lambda _slug: _FakeObserver([], _health())
+    monkeypatch.setattr(fleet_manager, "_get_recovery_provisioner", lambda _hass: provisioner)
+    monkeypatch.setattr(manager, "_shell", lambda: shell)
+    original = shell.put_bytes
+    run = shell.run
+    transfers: list[tuple[str, bytes]] = []
+    progress: list[int] = []
+    waits: list[float] = []
+
+    async def backoff(delay: float) -> None:
+        waits.append(delay)
+        assert manager._ssh_lock.locked() and manager._repairing
+        assert manager.update_status["next_attempt"] == 2
+        assert manager.update_status["stage"] == "transfer"
+        assert progress[-1] == 40
+        if fault == "candidate":
+            (payload_dir / "app/changed.py").write_text("changed")
+        elif fault == "cancel":
+            raise asyncio.CancelledError
+        elif fault == "state":
+            from custom_components.brilliant_mqtt.update_intent import UpdateIntent
+
+            monkeypatch.setattr(UpdateIntent, "_persist", Mock(side_effect=OSError("private")))
+
+    async def fenced(command: str) -> RunResult:
+        if shell.connect_count == 2 and command == "true" and fault == "stale":
+            raise PanelWriterError("panel_writer_unsettled")
+        return await run(command)
+
+    async def interrupt(data: bytes, path: str, mode: int) -> None:
+        if path == panel_ops._STAGING_TARBALL:
+            active = await journal.async_load()
+            assert active is not None and active.prior_snapshot.baseline is not None
+            transfers.append((active.transaction_id.hex, data))
+            if fault == "denied":
+                raise asyncssh.SFTPPermissionDenied("private")
+            if fault == "expired":
+                monkeypatch.setattr(manager_module, "_connect_retry_clock", lambda: float("inf"))
+            if len(transfers) == 1 or fault == "twice":
+                await original(data if fault == "lost_ack" else data[:20], path, mode)
+                if fault == "lost_ack":
+                    raise TimeoutError
+                raise asyncssh.SFTPConnectionLost("private")
+        await original(data, path, mode)
+
+    monkeypatch.setattr(manager_module, "_connect_retry_sleep", backoff)
+    monkeypatch.setattr(shell, "run", fenced)
+    monkeypatch.setattr(shell, "put_bytes", interrupt)
+    try:
+        if fault == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await manager.async_update_agent(progress=progress.append)
+            assert manager.update_status["error"] == "cancelled"
+            assert shell.connect_count == len(transfers) == 1
+            assert not manager._ssh_lock.locked() and not manager._repairing
+            assert "next_attempt" not in manager.update_status
+            return
+        if fault not in {"partial", "lost_ack"}:
+            with pytest.raises(HomeAssistantError) as raised:
+                await manager.async_update_agent(progress=progress.append)
+            assert "private" not in str(raised.value.translation_placeholders)
+            assert len(waits) == (0 if fault in {"denied", "expired"} else 1)
+            assert shell.connect_count == (2 if fault in {"stale", "twice"} else 1)
+            assert len(transfers) == (2 if fault == "twice" else 1)
+            assert panel_ops._swap_command() not in shell.commands
+            assert 100 not in progress
+            retained = await ProvisioningJournal(hass).async_retained_records()
+            assert len(retained) == 1 and retained[0].state != "soak"
+            if fault == "stale":
+                active = await ProvisioningJournal(hass).async_load()
+                assert active and active.transaction_id.hex == transfers[0][0]
+                assert retained[0].state == "rollback_failed"
+            if fault == "twice":
+                assert retained[0].state == "restored"
+                assert await journal.async_load() is None
+            if fault == "state":
+                assert manager.update_status["error"] == "update_state_failed"
+            return
+        await manager.async_update_agent(progress=progress.append)
+        assert shell.connect_count == 2
+        assert len(waits) == 1
+        assert len(transfers) == 2 and transfers[0] == transfers[1]
+        assert shell.commands.count(panel_ops._swap_command()) == 1
+        assert progress.count(100) == 1
+        assert await journal.async_load() is None
+        retained = await journal.async_retained_records()
+        assert len(retained) == 1 and retained[0].state == "soak"
+        assert retained[0].record.transaction_id.hex == transfers[0][0]
+        assert manager.update_status == {"stage": "complete", "attempt": 2}
+    finally:
+        await manager.async_shutdown()

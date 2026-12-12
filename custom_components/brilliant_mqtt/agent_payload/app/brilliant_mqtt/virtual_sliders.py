@@ -369,6 +369,7 @@ class _SliderClassifier:
             self._tap_timer.cancel()
         self._tap_timer = None
         self._tap_count = 0
+        self._last_intensity_ts = float("-inf")
         self.cancel_intensity(self._state.raw_intensity)
 
     def cancel_intensity(self, new_raw: int | None = None) -> None:
@@ -377,7 +378,7 @@ class _SliderClassifier:
             self._intensity_timer.cancel()
         self._intensity_timer = None
         if new_raw is not None:
-            self._last_intensity_ts = float("-inf")
+            # HA feedback changes the baseline, but the finger may still be down.
             self._baseline_raw = new_raw
 
     async def handle_virtual_var_set(self, var_name: str, value: Any) -> None:
@@ -405,8 +406,7 @@ class _SliderClassifier:
             if now - self._last_intensity_ts <= _BOTTOM_OUT_WINDOW_S:
                 if not on_val and self._state.mode is not SliderMode.GESTURE_50:
                     self.cancel_intensity()
-                    await self._emit_locked_intensity(self._spec.min_raw)
-                    await self._set_variable("intensity", self._state.raw_intensity)
+                    await self._emit_locked_intensity(self._spec.min_raw, bottom_contact=True)
                 return
             # A return from the bottom zone can report ON without a tap.
             if on_val and self._state.is_on and self._tap_count == 0:
@@ -472,18 +472,18 @@ class _SliderClassifier:
             return
         await self._emit_locked_intensity(raw_val)
 
-    async def _emit_locked_intensity(self, raw_val: int) -> None:
+    async def _emit_locked_intensity(self, raw_val: int, *, bottom_contact: bool = False) -> None:
         st = self._state
         previous = st.step
         st.set_position(self._spec, raw_val, dragging=True)
+        # Bottom contact arrives as "on", so the host still has the last drag value.
+        if bottom_contact or raw_val != st.raw_intensity:
+            await self._set_variable("intensity", st.raw_intensity)
         if st.mode is SliderMode.GESTURE_50:
             if raw_val == st.raw_intensity:
                 return
             event = "swipe_up" if raw_val > st.raw_intensity else "swipe_down"
-            await self._set_variable("intensity", st.raw_intensity)
         elif st.mode is SliderMode.STEPPED:
-            if raw_val != st.raw_intensity:
-                await self._set_variable("intensity", st.raw_intensity)
             if previous == st.step:
                 return
             event = f"step_{st.step}"
@@ -1349,7 +1349,8 @@ class VirtualSliderController:
         )
 
     async def _publish_state(self, slider_id: str, *, event: str | None = None) -> None:
-        st = self._states[slider_id]
+        # A mode command can arrive while publishing the retained half of this pair.
+        st = replace(self._states[slider_id])
         state_payload = {
             "state": "ON" if st.is_on else "OFF",
             "brightness": st.brightness,

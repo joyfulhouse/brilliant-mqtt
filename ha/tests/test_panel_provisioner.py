@@ -22,6 +22,7 @@ from custom_components.brilliant_mqtt.const import (
     COMPONENT_BRIDGE,
     COMPONENT_BUS_WATCHDOG,
     COMPONENT_WIFI_WATCHDOG,
+    CONF_ALLOW_AARCH64,
     CONF_COMPONENTS,
     CONF_FEATURE_OVERRIDES,
     CONF_HOST,
@@ -39,6 +40,7 @@ from custom_components.brilliant_mqtt.entry_data import FleetConfig
 from custom_components.brilliant_mqtt.errors import OperationError, OperationStage
 from custom_components.brilliant_mqtt.panel_health import PanelHealthEvidence
 from custom_components.brilliant_mqtt.panel_inspection import (
+    I350_BUS_CHECK,
     PanelCompatibilityError,
     PanelFacts,
 )
@@ -78,7 +80,7 @@ from custom_components.brilliant_mqtt.provisioning_journal import (
 )
 from custom_components.brilliant_mqtt.release_identity import ReleaseIdentity, RollbackBaseline
 from custom_components.brilliant_mqtt.setup_protocol import PreflightRequest
-from custom_components.brilliant_mqtt.shell import HostIdentity, PanelShell
+from custom_components.brilliant_mqtt.shell import HostIdentity, PanelShell, RunResult
 from tests.cert_fixtures import ca_pem
 from tests.fakes import FakePanelProcess, FakeShell
 
@@ -300,11 +302,11 @@ async def test_concrete_release_provider_uses_bundled_payload_and_broker_seam(
     )
 
     assert bundle.local_payload_dir.endswith("/custom_components/brilliant_mqtt/agent_payload")
-    assert bundle.version == "0.14.0"
+    assert bundle.version == "0.15.0"
     assert bundle.transaction_id == _TRANSACTION_ID
     assert bundle.mqtt_ca == _CA_BYTES
     assert bundle.mqtt_ca_path == (
-        f"/var/brilliant-mqtt/releases/0.14.0--{_TRANSACTION_ID.hex}/mqtt-ca.pem"
+        f"/var/brilliant-mqtt/releases/0.15.0--{_TRANSACTION_ID.hex}/mqtt-ca.pem"
     )
     parsed = panel_ops.parse_env(bundle.environment)
     assert parsed["BRILLIANT_PANEL"] == "office"
@@ -1016,6 +1018,8 @@ class _Harness:
         self.ids = iter((_TRANSACTION_ID, _SETUP_ID))
         self.duplicate_found = False
         self.inspection_error: PanelCompatibilityError | None = None
+        self.facts = _facts()
+        self.inspection_consent: bool | None = None
         self.preflight_error: BaseException | None = None
         self.omit_custom_ca = False
         self.repair_reporter = _FakeRepairReporter(self.events)
@@ -1043,12 +1047,13 @@ class _Harness:
         *,
         allow_aarch64: bool = False,
     ) -> PanelFacts:
-        del shell, allow_aarch64
+        del shell
+        self.inspection_consent = allow_aarch64
         assert identity.fingerprint == _FINGERPRINT
         self.events.append(("inspect",))
         if self.inspection_error is not None:
             raise self.inspection_error
-        return _facts()
+        return self.facts
 
     async def duplicate(self, fingerprint: str) -> bool:
         self.events.append(("duplicate", fingerprint))
@@ -1182,6 +1187,9 @@ async def test_install_has_exact_durable_order_and_returns_canonical_panel_data(
 
     assert result.identity == HostIdentity(_PUBLIC_KEY, _FINGERPRINT)
     assert result.facts == _facts()
+    assert harness.inspection_consent is False
+    assert I350_BUS_CHECK not in harness.shell.commands
+    assert CONF_ALLOW_AARCH64 not in result.panel_data
     assert result.version == _VERSION
     assert result.health == _health()
     assert result.transaction_id == _TRANSACTION_ID
@@ -1342,6 +1350,68 @@ def _exception_graph(root: BaseException) -> list[BaseException]:
             pending.append(error.__cause__)
         pending.extend(argument for argument in error.args if isinstance(argument, BaseException))
     return found
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        RunResult(1, "", "SECRET import error"),
+        RunResult(0, "", ""),
+        RunResult(0, "ok\n", "SECRET warning"),
+        RunResult(0, "ok\n", "", interrupted=True),
+        TimeoutError("SECRET timeout"),
+    ],
+)
+async def test_i350_bus_check_fails_before_release_or_writes(
+    response: RunResult | TimeoutError,
+) -> None:
+    harness = _Harness()
+    harness.facts = replace(_facts(), architecture="aarch64")
+    command = I350_BUS_CHECK
+    if isinstance(response, TimeoutError):
+        harness.shell.run_errors[command] = response
+    else:
+        harness.shell.responses[command] = response
+
+    with pytest.raises(PanelProvisioningError) as raised:
+        await harness.provisioner().async_install(
+            replace(_request(), allow_aarch64=True), _fleet(), harness.progress
+        )
+
+    assert raised.value.code == "i350_bus_check_failed"
+    assert _exception_graph(raised.value) == [raised.value]
+    assert harness.shell.commands == [command]
+    assert not any(
+        event[0] in {"release", "snapshot", "journal_create"} for event in harness.events
+    )
+    assert harness.events[-1] == ("shell_close",)
+
+
+async def test_i350_install_checks_bus_and_persists_consent() -> None:
+    harness = _Harness()
+    harness.facts = replace(
+        _facts(), architecture="aarch64", python_version="3.10.13", firmware="v26.11.18.1"
+    )
+    harness.shell.responses[I350_BUS_CHECK] = RunResult(0, "ok\n", "")
+    result = await harness.provisioner().async_install(
+        replace(_request(), allow_aarch64=True), _fleet(), harness.progress
+    )
+    assert harness.shell.commands.count(I350_BUS_CHECK) == 1
+    assert harness.inspection_consent is True
+    assert result.panel_data[CONF_ALLOW_AARCH64] is True
+
+
+@pytest.mark.parametrize("consent", [True, False])
+async def test_i350_consent_must_match_install_inspection(consent: bool) -> None:
+    harness = _Harness()
+    harness.facts = replace(_facts(), architecture="armv7l" if consent else "aarch64")
+    with pytest.raises(PanelProvisioningError) as raised:
+        await harness.provisioner().async_install(
+            replace(_request(), allow_aarch64=consent), _fleet(), harness.progress
+        )
+    assert raised.value.code == "inspection_failed"
+    assert harness.shell.commands == []
+    assert harness.journal.record is None
 
 
 async def test_unsupported_toolchain_stops_before_snapshot_journal_or_panel_write() -> None:
@@ -3091,7 +3161,7 @@ async def test_ownerless_discard_marker_does_not_block_another_panels_recovery(
 
 
 @pytest.mark.parametrize("journal_write_fails", (False, True))
-@pytest.mark.parametrize("finalize_fault", (None, "error", "cancel"))
+@pytest.mark.parametrize("finalize_fault", (None, "error", "cancel", "owner_during_proof"))
 async def test_discard_unactivated_baseline_requires_matching_capture_and_no_candidate(
     hass: HomeAssistant,
     monkeypatch: pytest.MonkeyPatch,
@@ -3147,6 +3217,8 @@ async def test_discard_unactivated_baseline_requires_matching_capture_and_no_can
         ) -> None:
             events.append(f"prove:{version}:{transaction_id}")
             assert snapshot.baseline == record.prior_snapshot.baseline
+            if finalize_fault == "owner_during_proof":
+                provisioner._retained_owner_exists = AsyncMock(return_value=True)
 
         async def finalize_baseline(
             self, _shell: PanelShell, _snapshot: panel_ops.PanelSnapshot
@@ -3190,6 +3262,13 @@ async def test_discard_unactivated_baseline_requires_matching_capture_and_no_can
             expected, "office.iot.example", "SECRET-root-password", identity
         )
 
+    if finalize_fault == "owner_during_proof":
+        with pytest.raises(PanelProvisioningError, match="ownerless_recovery_unavailable"):
+            await discard(retained)
+        assert "finalize" not in events
+        assert await journal.async_retained_records() == (retained,)
+        assert not shell.connected
+        return
     if finalize_fault is not None:
         expected = asyncio.CancelledError if finalize_fault == "cancel" else panel_ops.PanelOpError
         with pytest.raises(expected):

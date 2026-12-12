@@ -4,18 +4,26 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import asyncssh
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import json as json_util
 
 from . import panel_ops
-from .provisioning_journal import _async_settle_storage
+from .provisioning_journal import (
+    ProvisioningJournal,
+    ProvisioningOperation,
+    ProvisioningPhase,
+    RetainedRollback,
+    _async_settle_storage,
+)
 from .release_identity import ReleaseIdentity
-from .shell import PanelProcess, PanelShell, RunResult
+from .shell import PanelProcess, PanelShell, RunResult, _ShellOperations
 
 
 class UpdateIntent:
@@ -37,6 +45,7 @@ class UpdateIntent:
         self.audit = uuid4()
         self.request = uuid4().hex
         self.probe: dict[str, ReleaseIdentity | None] | None = None
+        self.deadline = 0.0
         key = hashlib.sha256(owner.encode()).hexdigest()
         self.path = Path(hass.config.path(".storage", "brilliant_mqtt.update." + key))
         self.data: dict[str, Any] = {
@@ -56,6 +65,8 @@ class UpdateIntent:
             previous = json.loads(self.path.read_bytes())
         except FileNotFoundError:
             previous = None
+        if data["stage"] == self.data["stage"] == "transfer" and previous != self.data:
+            raise panel_ops.PanelOpError("update_state_failed")
         if previous is not None:
             if not isinstance(previous, dict) or previous.get("owner") != data["owner"]:
                 raise ValueError
@@ -94,8 +105,57 @@ class AuthorizedShell:
     def __init__(self, shell: PanelShell, intent: UpdateIntent, path: str) -> None:
         self._shell = shell
         self._intent = intent
-        self._authorize = intent.authorize
+        self._revoked = False
         self._path = path
+        self.retry_archive: Callable[[Exception, bytes], Awaitable[None]] | None = None
+        if isinstance(shell, _ShellOperations):
+            shell.guard_uploads(self._check_upload_owner)
+
+    def _authorize(self) -> None:
+        self._intent.authorize()
+        if self._revoked:
+            raise panel_ops.PanelOpError("panel_writer_unsettled")
+
+    async def reconnect_for_transfer(self, pin: str) -> None:
+        """A failed reconciliation must never lend a fresh connection to rollback."""
+        self._authorize()
+        try:
+            await self._shell.connect()
+            if self.pinned_host_key() != pin:
+                raise panel_ops.PanelOpError("update_owner_changed")
+            await self._verify_transfer()
+        except BaseException:
+            self._revoked = True
+            raise
+
+    async def _verify_transfer(self) -> None:
+        """Require the live admission, its armed journal and the original writer chain."""
+        from .panel_provisioner import panel_snapshot_from_stored
+
+        intent = self._intent
+        transaction = UUID(intent.data["transaction"])
+        journal = ProvisioningJournal(intent.hass)
+        active = await journal.async_load()
+        if (
+            active is None
+            or active.operation is not ProvisioningOperation.UPDATE
+            or active.transaction_id != transaction
+            or active.phase is not ProvisioningPhase.ACTIVATION_PENDING
+            or active.panel_request.slug != intent.data["panel"]
+            or active.panel_request.public_key != self.pinned_host_key()
+            or active.staged_version != intent.candidate["bridge"].version
+            or active.prior_snapshot.baseline is None
+            or await journal.async_retained(transaction)
+            != RetainedRollback(replace(active, phase=ProvisioningPhase.STAGED))
+        ):
+            raise panel_ops.PanelOpError("provisioning_recovery_required")
+        # The first command on the reconnected adapter consumes the interrupted
+        # SFTP writer's successor. Never observe a fresh generation here.
+        await self.verify_update()
+        if await panel_ops._read_release_identities(self, probe=True) != intent.probe:
+            raise panel_ops.PanelOpError("release_identity_changed")
+        await panel_ops.verify_baseline(self, panel_snapshot_from_stored(active.prior_snapshot))
+        await intent.check_candidate(self._path)
 
     async def before_audit(self) -> None:
         await self._intent.check_candidate(self._path)
@@ -137,7 +197,17 @@ class AuthorizedShell:
         if self._intent.data["stage"] == "publishing":
             await self._intent.check_candidate(self._path)
         self._authorize()
-        await self._shell.put_bytes(data, remote_path, mode)
+        if self.retry_archive is not None and remote_path == panel_ops._STAGING_TARBALL:
+            retry, self.retry_archive = self.retry_archive, None
+            try:
+                await self._shell.put_bytes(data, remote_path, mode)
+            except (OSError, asyncssh.Error) as error:
+                await retry(error, data)
+        else:
+            await self._shell.put_bytes(data, remote_path, mode)
+        self._authorize()
+
+    async def _check_upload_owner(self) -> None:
         self._authorize()
 
     async def put_dir(self, local_dir: str, remote_dir: str) -> None:

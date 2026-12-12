@@ -176,6 +176,8 @@ def test_panel_day_two_actions_translate_every_reachable_surface() -> None:
         "rename": {"name"},
         "address": {"host"},
         "repair_credentials": {"root_password"},
+        "components": {"component"},
+        "component_confirm": {"confirm"},
         "overrides": {
             "voice_wake_word",
             "voice_ha_host",
@@ -192,12 +194,14 @@ def test_panel_day_two_actions_translate_every_reachable_surface() -> None:
         "address",
         "repair_credentials",
         "components",
+        "component_confirm",
         "overrides",
         "rebind",
         "rebind_confirm",
     }
 
     assert not required_steps - steps.keys()
+    assert panel["progress"]["component_change"]
     for step_id in required_steps:
         _assert_nonempty_keys(steps[step_id], {"title", "description"})
     assert set(steps["reconfigure"]["menu_options"]) == {
@@ -239,7 +243,11 @@ def test_panel_day_two_actions_translate_every_reachable_failure() -> None:
             "invalid_flow_state",
             "parent_changed",
             "reconfigure_successful",
-            "manage_components_with_panel_entities",
+            "component_ca_missing",
+            "component_identity_changed",
+            "component_baseline_retained",
+            "component_update_required",
+            "component_failed",
             "feature_override_change_requires_agent_rollout",
             "runtime_unavailable",
             "rebind_blocked_by_panel_onboarding",

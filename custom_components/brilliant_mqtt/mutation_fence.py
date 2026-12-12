@@ -109,14 +109,20 @@ while True:
         break
     except subprocess.TimeoutExpired:
         pass
+interrupted = status < 0 or status >= 128
 while True:
     try:
-        os.wait()
+        _, wait_status = os.wait()
     except ChildProcessError:
         break
+    # The shell may exit successfully before an adopted writer is interrupted.
+    # Keep reaping every survivor, but invalidate this session's successor.
+    descendant = os.waitstatus_to_exitcode(wait_status)
+    if descendant < 0 or descendant >= 128:
+        interrupted = True
 for stream in streams:
     stream.join()
-if stopping or status < 0 or status >= 128:
+if stopping or interrupted:
     # Settlement permits a fresh observation, never a queued dependent write.
     publish(os.urandom(16).hex())
     if stopping and status in (0, -signal.SIGTERM, 128 + signal.SIGTERM):

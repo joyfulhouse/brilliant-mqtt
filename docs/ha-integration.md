@@ -164,6 +164,9 @@ broker, command, or credential text.
   experimental opt-in (default off) can admit that one panel; the armv7l
   gate is otherwise unchanged. Voice is refused on aarch64. The i.MX6 Wi-Fi
   last-resort reset is skipped when `sdhci-esdhc-imx` is absent.
+- `i350_bus_check_failed` stops an experimental installation before staging.
+  Let the panel finish booting and retry. The [i350 diagnostic](brilliant-panel/i350-support.md)
+  checks the bus service, socket and firmware library import.
 - Broker, TLS, authentication, ACL, retained-message, and MQTT timeout codes
   link directly to their error-specific section in the
   [MQTT prerequisite guide](install/mqtt-broker.md).
@@ -275,9 +278,17 @@ Each panel subentry has focused day-two actions:
 - **Change address** and **Repair SSH credentials** first fetch the candidate
   host identity and require it to match the stored fingerprint before a
   password is sent.
-- **Components** points to the panel device's observable component switches and
-  selectors. Set inactive Voice or Hue CA values in **Panel overrides**, then
-  enable the component from its device control.
+- **Local components** lists the saved selections for this panel. Choose a
+  Wi-Fi watchdog, bus watchdog or Hue CA recovery action, review its effects
+  and explicitly confirm installation or removal. Browsing makes no panel
+  connection. Set the fleet or panel diyHue CA before installing its helper.
+  Removing the helper leaves the saved setting and any CA already added to
+  the Hue trust bundle intact. The device switches use the same manager.
+  If a change is unverified, check Repairs and retry the same switch action.
+  A saved selection alone does not prove a service is running.
+- Legacy **Voice satellite** uses a separate download and the panel microphone.
+  Manage it from the device switch. No replacement plugins are qualified.
+  The [plugin contract](design/plugin-metadata-contract.md) remains offline.
 - An active Voice wake word changes through the **Wake word** selector. To
   change an active Voice host override or Hue CA certificate, disable that
   component, edit the override, and enable it again; the flow refuses a silent
@@ -592,7 +603,9 @@ no agent code and enabling a missing watchdog are refused with
 `baseline_retained_finalize_first`. Non-code repair of the installed release
 still runs. A baseline counts as retained when the panel holds the on-panel
 marker or Home Assistant holds a retained record for that panel's slug or pinned
-host key. Finalize the baseline after canary sign-off, or roll back, first.
+host key. Both the local catalog and the device switches also refuse watchdog
+removal while a baseline is retained. Complete recovery or canary sign-off and
+finalize the retained baseline before removing either watchdog.
 
 Existing installations are enrolled by hashing their selected code trees. Their
 ordinal is initially **unknown**, even if their `VERSION` matches the bundle.
@@ -693,6 +706,36 @@ Two further services run existing Brilliant scenes and modes:
 Both take an optional `panel` (defaulting to the configured scene panel) and
 reject unknown fields and unknown IDs. Full semantics, error conditions, and
 YAML examples: [scene bridge guide → Services](brilliant-panel/home-assistant-integration.md#services).
+
+### Read HA Kiosk reports
+
+If an independently managed [HA Kiosk](https://github.com/MikeI-Code/brilliant-ha-kiosk/blob/v1.7.2/docs/INTEGRATION.md)
+already publishes to Home Assistant's MQTT broker, an administrator can run
+**Developer Tools → Actions → Brilliant MQTT Fleet Manager: Read HA Kiosk reports**.
+Copy the node from the existing `brilliant_kiosk/<node>/kiosk_state` topic.
+The node starts with `brilliant_` followed by the first 12 characters of the
+Brilliant device ID. It differs from the fleet panel slug. Only the upstream
+default MQTT base is supported.
+
+```yaml
+action: brilliant_mqtt.kiosk_status
+data:
+  node: brilliant_0123456789ab
+```
+
+The action listens for up to three seconds on eight exact topics, then
+unsubscribes. It returns the reported `kiosk_state` (`active`, `disabled`,
+`failed` or `not_installed`) and `availability` (`online` or `offline`).
+Only an `active` and `online` report includes `screen` values for `display_state`,
+`backlight` (0–15), `screensaver`, `night_mode`, `motion_wake` and `smart_dim`.
+Missing or invalid values are `null`. If all are missing, check the node,
+broker connection and read permissions.
+
+Retained messages can outlive the kiosk. Even `active` and `online` together
+cannot establish current health, screen ownership or successful rollback.
+There is no ongoing subscription, credential setup, installation or screen
+handoff. Continue using the existing installer for lifecycle operations.
+See the [pilot blockers](design/ha-kiosk-evidence.md) for details.
 
 ## Events
 

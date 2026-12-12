@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-12
+
+Integration and panel agent 0.15.0 use release ordinal 10. Voice remains at
+0.1.1. Keep a rollback baseline until the new installation has been verified.
+
+### Added
+
+- Manage bundled watchdogs and Hue CA recovery from a panel's component
+  catalog. The read-only kiosk status action can inspect an existing kiosk.
+  Neither feature replaces the stock panel UI.
+- Mesh write diagnostics distinguish a native acceptance from an unknown
+  result while the 80-second observation window runs. Smart Switch diagnostics
+  report why a motion-capable load lacks a writable control.
+
+### Fixed
+
+- Interrupted bridge archive uploads can retry once before the swap after
+  verifying the writer, journal, baseline and release. Interrupted child
+  processes invalidate queued writes.
+- Re-adding a panel after staged onboarding cleanup now offers a separate
+  verified discard step. An ownership change stops removal.
+- Fixed slider feedback during bottom contact and mode changes. Mode
+  timeout messages distinguish panel confirmation from MQTT delivery.
+- Experimental i350 installation checks the native bus service and observer
+  before staging. The existing per-panel opt-in still applies.
+
 ## [0.14.0] - 2026-12-11
 
 The integration and agent both use version 0.14.0 at release ordinal 9. Voice remains

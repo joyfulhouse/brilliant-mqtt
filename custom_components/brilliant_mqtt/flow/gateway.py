@@ -97,7 +97,7 @@ async def async_ownerless_recovery_candidate(
 async def async_ownerless_unactivated_candidate(
     hass: HomeAssistant, host: str, identity: HostIdentity
 ) -> RetainedRollback | None:
-    """Select an armed pre-activation baseline that never gained an execution journal."""
+    """Select an armed pre-activation baseline with no remaining execution journal."""
     from ..fleet_manager import _async_retained_owner_exists
 
     journal = ProvisioningJournal(hass)

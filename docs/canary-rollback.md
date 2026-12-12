@@ -296,7 +296,8 @@ It accepts verified restored onboarding baselines, including a verified
 first-install undo to absence. It also accepts one narrower case: an `armed`
 onboarding baseline whose phase is still `staged`, whose recovery deployment
 id is empty, and which has no execution journal and no panel subentry. That
-is the residue of a journal save that failed before candidate staging.
+can happen if a journal save failed before staging or recovery already cleaned
+up an inactive staged candidate.
 Confirming it re-reads the panel, requires the live owned files to match the
 capture, requires `check_restored` to succeed, and requires this transaction's
 release directory to be absent. Only then does it delete the capture and the
@@ -331,6 +332,13 @@ recovery remains unresolved. A retry is not guaranteed to remove an orphaned
 capture; automated orphan cleanup is outside this change.
 
 ## Interrupted onboarding without an HA panel owner
+
+If Add Brilliant panel is interrupted before activation with a `staged` journal,
+use the same recovery steps below. The first confirmation cleans up only the
+inactive candidate and clears its journal. **Remove unactivated onboarding
+baseline** then asks separately for permission to verify and discard that
+transaction's capture. If verification fails, the baseline stays armed.
+Resolve the reported error and retry **Add Brilliant panel**.
 
 If Add Brilliant panel is interrupted after activation but before Home Assistant
 created the panel entry, the execution journal stays at an onboarding phase such
@@ -394,9 +402,13 @@ shell that cannot be built for an invalid or reassigned address reports
 ## Interrupted update and writer ownership (#219, #285)
 
 An explicit update owns one panel while it waits. The first fleet-lock acquisition
-starts a shared five-attempt, 120-second budget. Only classified transient failures
-before authentication and during a successful connection's non-enrolling identity
-probe can back off. An authentication failure, pin change, expired deadline,
+starts a shared five-attempt, 120-second retry budget. Classified transient failures
+before authentication or during a non-enrolling identity probe can back off.
+During transfer, one interrupted upload of the bridge staging archive may also
+retry within that same budget. The retry requires the same pinned writer,
+armed baseline, active journal, incumbent identities and exact candidate.
+It resends the same archive before the swap. It never repeats admission,
+activation or a companion upload. An authentication failure, pin change, expired deadline,
 unload, cancellation or changed candidate ends the attempt. HA rechecks the owner,
 credential, component selection and pin, compares the requested version, ordinal
 and digests, and compares the read-only probe to admission. MQTT availability

@@ -230,10 +230,12 @@ variable on the existing execution peripheral:
 - scene: `last_executed_scene_id=<existing-scene-id>`;
 - mode: `manual_mode_id=<existing-mode-id>`.
 
-The write response is not success. A scene command succeeds only after a newer
-matching dynamic scene execution record. A mode command succeeds only after a
-newer matching `manual_mode_id` observation. The bridge cannot create, edit,
-upload, or execute arbitrary scene blobs.
+A scene command requires a newer matching dynamic scene execution record.
+For a mode, the bridge checks the last validated `manual_mode_id` when it
+receives the request. If the mode already matches, a successful bus write
+confirms the request even if the panel emits no new event. Otherwise the bridge
+requires a new matching observation timestamped at or after receipt of the
+request. The bridge cannot create, edit, upload, or execute arbitrary scene blobs.
 
 ## Home Assistant surfaces
 
@@ -316,9 +318,8 @@ confirmation; it does not optimistically declare success.
   yields `timeout`; unavailable execution yields `execution_unavailable`;
   malformed catalog/execution data makes status unavailable with
   `malformed_data`.
-- HA waits 16 seconds so the panel's 15-second terminal result can arrive. A
-  successful service response confirms a matching observed execution, not merely
-  MQTT publication or a successful bus set call.
+- HA waits 16 seconds so the panel's 15-second terminal result can arrive.
+  MQTT publication alone never confirms a command.
 
 ## Diagnostics and troubleshooting
 
@@ -365,6 +366,7 @@ all `brilliant/#` traffic.
 | Offline transport | Retained status `available:false` and `reason` | `execution_unavailable` means no execution peripheral; `state_untrusted`/`state_capacity` concerns durable state; `malformed_data` concerns native records. Stop the pilot on bus instability. |
 | Unknown ID | HA service says the scene/mode is unavailable, or agent result is `unknown_scene`/`unknown_mode` | Refresh catalog and use its exact current ID. Never send a display name or arbitrary blob. |
 | Confirmation timeout | HA waits 16 seconds; panel result may say `timeout` after 15 seconds | Check for a matching execution record and panel status. Do not retry repeatedly; verify physical state and logs first. |
+| `set_mode` times out with the requested mode already active | The bridge may have missed the earlier change. A poll can recover that older observation, but it cannot confirm this request. | Check the panel first. If you still need confirmation, wait for the bridge to refresh and call `set_mode` once more. The new call has its own command ID. The original timeout stands. |
 | Malformed MQTT | HA logs one ignored invalid scene-control message; no event/action | Compare exact fields, schema/mapping version, retain flag, timestamp, topic/payload panel, and canonical deduplication key. |
 | No Backyard tile | Expected safe-baseline behavior | Use HA scene surfaces. This integration does not create native tiles; room metadata alone does not enable them. Selected partner stubs and generic Virtual Control hosting remain separate gated research tracks. |
 

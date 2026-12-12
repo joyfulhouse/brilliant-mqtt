@@ -68,6 +68,23 @@ async def test_reboot_disconnect_after_dispatch(
     assert conn.run.await_count == 2
 
 
+async def test_reboot_channel_refusal_after_probe_is_not_a_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    shell = _LegacyAsyncsshShell("test", "", None)
+    conn = AsyncMock()
+    conn.run.side_effect = [
+        RunResult(0, "a" * 32, ""),
+        asyncssh.ChannelOpenError(asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED, "refused"),
+    ]
+    monkeypatch.setattr(shell, "_conn", conn)
+    with pytest.raises(fence.PanelWriterError, match="panel_writer_unsettled"):
+        await panel_ops.reboot(shell)
+    assert conn.run.await_count == 2
+
+
 @pytest.mark.parametrize("disconnect", [False, True], ids=["channel_timeout", "transport_loss"])
 async def test_inflight_swap_cannot_overwrite_recovery(local_panel: Path, disconnect: bool) -> None:
     root = local_panel
@@ -118,6 +135,35 @@ async def test_delayed_dispatch_loses_generation(local_panel: Path) -> None:
     assert (await _Local().run(current)).exit_status == 0
     assert (await _Local().run(late)).exit_status == 125
     assert not (local_panel / "stale").exists()
+
+
+async def test_panel_reboot_clears_busy_but_rejects_preboot_dispatch(
+    local_panel: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    boot_id = local_panel / "boot_id"
+    boot_id.write_text("11111111-1111-4111-8111-111111111111\n")
+    monkeypatch.setattr(
+        fence,
+        "_SUPERVISOR",
+        fence._SUPERVISOR.replace("/proc/sys/kernel/random/boot_id", str(boot_id)),
+    )
+    live = local_panel / "live"
+    live.write_text("incumbent")
+    delayed = await fence.MutationFence().wrap(_CONN, f"echo stale > {live}")
+    lock = local_panel / "lock"
+    (lock / "generation").write_text("BUSY")
+    # Restarting HA creates a fresh fence but cannot clear the panel's BUSY.
+    with pytest.raises(fence.PanelWriterError, match="unsettled"):
+        await fence.MutationFence().wrap(_CONN, "true")
+
+    # Model a panel boot with empty volatile storage and a new kernel boot ID.
+    lock.rename(local_panel / "previous-run")
+    boot_id.write_text("22222222-2222-4222-8222-222222222222\n")
+    assert (await _Local().run(delayed)).exit_status == 125
+    assert live.read_text() == "incumbent"
+    recovery = await fence.MutationFence().wrap(_CONN, f"echo restored > {live}")
+    assert (await _Local().run(recovery)).exit_status == 0
+    assert live.read_text().strip() == "restored"
 
 
 async def test_killed_supervisor_blocks_recovery_and_reboot(
@@ -185,7 +231,16 @@ async def test_orphan_surviving_signal_blocks_fresh_writer_until_done(local_pane
     assert (root / "live").read_text().strip() == "restored"
 
 
-@pytest.mark.parametrize("command", ["kill -KILL $$", "sh -c 'kill -TERM $$'", "exit 128"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "kill -KILL $$",
+        "sh -c 'kill -TERM $$'",
+        "exit 128",
+        "sh -c 'sleep 0.1; kill -TERM $$' & exit 0",
+        "(sleep 0.1; exit 143) & exit 0",
+    ],
+)
 async def test_child_interruption_allows_only_fresh_writer(
     local_panel: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
@@ -246,3 +301,60 @@ async def test_delayed_sftp_server_cannot_open_after_restore(
     assert (await _Local().run(restored)).exit_status == 0
     assert (await _Local().run(session.command)).exit_status == 125
     assert not (local_panel / "stale-upload").exists()
+
+
+@pytest.mark.parametrize("superseded", [False, True])
+async def test_reconnected_upload_requires_its_own_successor(
+    local_panel: Path, monkeypatch: pytest.MonkeyPatch, superseded: bool
+) -> None:
+    """A surviving upload holds the lock across close and pinned reconnect."""
+    from unittest.mock import AsyncMock
+
+    class Connection(_Local):
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
+    shell = _LegacyAsyncsshShell("test", "", key)
+    monkeypatch.setattr(asyncssh, "connect", AsyncMock(side_effect=[Connection(), Connection()]))
+    await shell.connect()
+    archive = local_panel / "archive"
+    release = local_panel / "release"
+    old = await shell._fence.wrap(
+        _CONN,
+        f"echo started; while ! test -f {release}; do sleep 0.02; done; echo partial > {archive}",
+    )
+    writer = await _start(old)
+    try:
+        assert writer.stdout
+        assert await asyncio.wait_for(writer.stdout.readline(), 5) == b"started\n"
+        await shell.close()
+        if superseded:
+            release.touch()
+            await asyncio.wait_for(writer.wait(), 5)
+            other = await fence.MutationFence().wrap(_CONN, f"echo restored > {archive}")
+            assert (await _Local().run(other)).exit_status == 0
+        await shell.connect()
+        barrier = asyncio.create_task(shell.run("true"))
+        if not superseded:
+            await asyncio.sleep(0.1)
+            assert not barrier.done()
+    finally:
+        release.touch(exist_ok=True)
+        await asyncio.wait_for(writer.wait(), 5)
+    try:
+        if superseded:
+            with pytest.raises(fence.PanelWriterError):
+                await barrier
+            assert archive.read_text().strip() == "restored"
+        else:
+            assert (await barrier).exit_status == 0
+            assert archive.read_text().strip() == "partial"
+            assert (await shell.run(f"echo complete > {archive}")).exit_status == 0
+            assert (await _Local().run(old)).exit_status == 125
+            assert archive.read_text().strip() == "complete"
+    finally:
+        await shell.close()

@@ -246,7 +246,7 @@
             "rename": "Rename panel",
             "address": "Change network address",
             "repair_credentials": "Repair SSH credentials",
-            "components": "Manage installed components",
+            "components": "Local components",
             "overrides": "Edit feature overrides & advanced settings",
             "rebind": "Replace physical panel"
           }
@@ -284,8 +284,24 @@
           }
         },
         "components": {
-          "title": "Manage installed components",
-          "description": "Component switches and selectors live with this panel's Home Assistant device so their state and failures remain observable."
+          "title": "Local components",
+          "description": "Choose a component bundled with Brilliant MQTT for `{panel}`. The list shows saved selections. It does not check live service health. No stock replacements are available.\n\nLegacy Voice satellite ({voice}) uses the microphone and a separate download. Manage it with the panel's device switch and wake word selector.",
+          "data": {
+            "component": "Component"
+          },
+          "data_description": {
+            "component": "Review the effect on this panel before confirming an install or removal."
+          }
+        },
+        "component_confirm": {
+          "title": "Review component change",
+          "description": "**{action} {component}** on `{panel}`?\n\n{details}\n\nInstallation starts the component. Removal uninstalls it. The panel's saved overrides remain available.",
+          "data": {
+            "confirm": "I approve this change on this panel"
+          },
+          "data_description": {
+            "confirm": "Brilliant MQTT will use the panel's saved SSH connection."
+          }
         },
         "overrides": {
           "title": "Edit panel feature overrides & advanced settings",
@@ -329,7 +345,7 @@
         },
         "panel_recover_journal": {
           "title": "Roll back interrupted panel onboarding",
-          "description": "An interrupted Add Brilliant panel operation for this panel never created a Home Assistant panel entry, and its automatic recovery has not finished. Panel: {panel}. Host: {host}. Pinned SSH fingerprint: {fingerprint}. Transaction: {transaction}. Journal phase: {phase}. Last recovery error: {last_error}. Confirming uses the address and root password you just entered, after the panel proved the pinned identity, to restore the panel's recorded prior state (for a first install, the agent is removed). Nothing is finalized or deleted unless restoration is verified. A verified restore then asks separately before its baseline is finalized.",
+          "description": "An interrupted Add Brilliant panel operation for this panel never created a Home Assistant panel entry, and its automatic recovery has not finished. Panel: {panel}. Host: {host}. Pinned SSH fingerprint: {fingerprint}. Transaction: {transaction}. Journal phase: {phase}. Last recovery error: {last_error}. After verifying the pinned identity, Home Assistant uses the address and root password you just entered. For a staged install, it cleans up the inactive candidate. Otherwise it restores the recorded prior state (for a first install, the agent is removed). Removing the baseline requires separate confirmation and verification.",
           "data": {
             "confirm_recover": "I confirm rolling back this interrupted onboarding"
           }
@@ -343,7 +359,7 @@
         },
         "panel_discard_unactivated": {
           "title": "Remove unactivated onboarding baseline",
-          "description": "Add Brilliant panel armed a rollback baseline for {panel} and then could not save the provisioning journal, so no panel entry was created and no candidate was staged. Host: {host}. Pinned SSH fingerprint: {fingerprint}. Transaction: {transaction}. Confirming checks that the panel still matches that capture and that this transaction's release directory is absent, then deletes only that capture and the Home Assistant baseline. It does not install a release. If the check fails, both records stay in place.",
+          "description": "An interrupted setup left a rollback baseline for {panel} with no panel entry or active provisioning journal. Host: {host}. Pinned SSH fingerprint: {fingerprint}. Transaction: {transaction}. Confirming checks that the panel still matches that capture and that this transaction's release directory is absent, then deletes only that capture and the Home Assistant baseline. It does not install a release. If the check fails, both records stay in place.",
           "data": {
             "confirm_discard": "I confirm removal of this unactivated rollback baseline"
           }
@@ -360,6 +376,7 @@
         }
       },
       "progress": {
+        "component_change": "Applying the component change and saving this panel's selection.",
         "panel_provision": "Inspecting, staging, validating, activating, and health-checking the panel. If any step fails, the prior panel state is restored automatically."
       },
       "error": {
@@ -385,6 +402,7 @@
         "panel_authentication_failed": "The panel rejected the root password.",
         "firmware_unknown": "The panel firmware could not be identified.",
         "inspection_failed": "The panel could not be inspected safely.",
+        "i350_bus_check_failed": "Could not verify the i350 message bus. Let the panel finish starting, then retry. If this persists, check the bus service, socket and library with panel_diagnostics.sh.",
         "inspection_timeout": "Panel inspection timed out. Verify the panel is responsive and retry.",
         "inspection_output_invalid": "The panel returned invalid inspection data.",
         "insufficient_memory": "The panel does not have enough available memory for installation.",
@@ -462,7 +480,11 @@
         "mesh_priority_conflict": "Another panel claimed mesh priority `{mesh_priority}` while onboarding was in progress. The new panel was rolled back.",
         "recovery_failed": "The panel could not be rolled back automatically. Follow the provisioning recovery instructions before retrying.",
         "reconfigure_successful": "The panel settings were updated successfully.",
-        "manage_components_with_panel_entities": "Manage installed components from this panel's Home Assistant device controls. Use its switches, selectors, and repair action so progress and failures stay visible.",
+        "component_ca_missing": "Set a public diyHue CA certificate in the fleet settings or panel overrides before installing Hue CA recovery. No panel changes were made.",
+        "component_identity_changed": "The SSH identity has changed. Verify the panel and its address before retrying.",
+        "component_baseline_retained": "This panel retains a rollback baseline. Keep the watchdog selection unchanged until you complete canary recovery or sign-off and finalize the baseline.",
+        "component_update_required": "The installed code differs from the bundle. Use the panel's Update entity to change releases.",
+        "component_failed": "Home Assistant could not confirm the component change. Check Repairs and panel connectivity. Retry the same action using the panel's device switch.",
         "feature_override_change_requires_agent_rollout": "This override is already in use by an active panel component. Nothing was changed. Change an active wake word with the panel's Wake word selector, or disable the affected Voice satellite or Hue CA recovery component, edit its override, and enable it again.",
         "runtime_unavailable": "The Brilliant MQTT fleet manager is not running. Reload the integration, confirm the fleet is healthy, and retry.",
         "rebind_blocked_by_panel_onboarding": "Another panel onboarding or recovery transaction is active, or Home Assistant could not prove its safety journal is readable and empty. Nothing was changed. Finish or recover that operation, repair storage if needed, then retry Replace physical panel.",
@@ -722,6 +744,16 @@
         "mode_id": {
           "name": "Mode ID",
           "description": "Stable mode ID from the selected panel's current catalog."
+        }
+      }
+    },
+    "kiosk_status": {
+      "name": "Read HA Kiosk reports",
+      "description": "Read the last MQTT reports for one existing HA Kiosk on the default brilliant_kiosk base. Reports may be stale. This action never installs software or changes screen controls.",
+      "fields": {
+        "node": {
+          "name": "Kiosk MQTT node",
+          "description": "Copy the node from brilliant_kiosk/<node>/kiosk_state. Use brilliant_ followed by the first 12 characters of the Brilliant device ID."
         }
       }
     },

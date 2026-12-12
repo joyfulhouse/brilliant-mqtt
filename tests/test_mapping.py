@@ -887,7 +887,7 @@ def _mesh_dimmer() -> BrilliantDevice:
         peripheral_type=27,
         variables={
             "on": Variable("on", "0"),
-            "intensity": Variable("intensity", "600"),
+            "intensity": Variable("intensity", "600", externally_settable=True),
             "dimmable": Variable("dimmable", "1"),
             "display_name": Variable("display_name", "Office Desk Lights"),
             "power": Variable("power", "-1"),

@@ -1139,7 +1139,7 @@ def mesh_dimmer() -> BrilliantDevice:
         peripheral_type=27,
         variables={
             "on": Variable("on", "0"),
-            "intensity": Variable("intensity", "600"),
+            "intensity": Variable("intensity", "600", externally_settable=True),
             "dimmable": Variable("dimmable", "1"),
             "display_name": Variable("display_name", "Office Desk Lights"),
             "power": Variable("power", "-1"),
@@ -1510,7 +1510,7 @@ def mesh_load_with_motion() -> BrilliantDevice:
         peripheral_type=27,
         variables={
             "on": Variable("on", "0"),
-            "intensity": Variable("intensity", "600"),
+            "intensity": Variable("intensity", "600", externally_settable=True),
             "display_name": Variable("display_name", "Office Desk Lights"),
             "movement_detected": Variable("movement_detected", "1"),
             "motion_score": Variable("motion_score", "0"),
@@ -1635,7 +1635,7 @@ def _mesh_dimmer_at(on: str, intensity: str = "600") -> BrilliantDevice:
         peripheral_type=27,
         variables={
             "on": Variable("on", on),
-            "intensity": Variable("intensity", intensity),
+            "intensity": Variable("intensity", intensity, externally_settable=True),
         },
     )
 
@@ -1780,8 +1780,11 @@ def _mesh_feedback_payload(
     status: str = "idle",
     requested: dict[str, str] | None = None,
     deadline: float | None = None,
+    *,
+    rpc: str = "accepted",
 ) -> dict[str, object]:
     return {
+        **({"mesh_write_rpc": rpc} if status in ("pending", "unconfirmed") else {}),
         "state": state,
         "brightness": 153,
         "mesh_write_status": status,
@@ -2277,7 +2280,7 @@ class TestMeshConfirmedWrites:
 class TestMeshWriteTimeout:
     """Issue #72: a mesh primary write that hits the caller deadline is
     UNRESOLVED, not failed — the RPC keeps running detached in the bus
-    adapter. The bridge arms a real pending record (placeholder receipt,
+    adapter. The bridge arms a real pending record (no acceptance receipt,
     normal confirm window) so `state: null` flows through every publish path
     until an observation settles it."""
 
@@ -2301,7 +2304,7 @@ class TestMeshWriteTimeout:
 
         assert bus.commands == []
         assert [json.loads(p[1]) for p in _mesh_states(mqtt)] == [
-            _mesh_feedback_payload(None, "pending", {"on": "0"}, 1080.0)
+            _mesh_feedback_payload(None, "pending", {"on": "0"}, 1080.0, rpc="unknown")
         ]
         assert sleeper.requested == [80.0]  # the normal resolver, not a one-off null
         assert any("unresolved" in r.getMessage() for r in caplog.records)
@@ -2316,7 +2319,7 @@ class TestMeshWriteTimeout:
         )
 
         assert [json.loads(p[1]) for p in _mesh_states(mqtt)] == [
-            _mesh_feedback_payload(None, "pending", {"on": "0"}, 1080.0)
+            _mesh_feedback_payload(None, "pending", {"on": "0"}, 1080.0, rpc="unknown")
         ]
         assert sleeper.requested == [80.0]
         await bridge.withdraw()
@@ -2357,7 +2360,7 @@ class TestMeshWriteTimeout:
             _mesh_feedback_payload("ON", "contradicted")
         ]
         contradicted = [r.getMessage() for r in caplog.records if "contradicted" in r.getMessage()]
-        assert contradicted and "rpc pending" in contradicted[0]  # the placeholder receipt
+        assert contradicted and "no acceptance receipt" in contradicted[0]
         await sleeper.release_all()  # the dropped timer must not fire
         assert len(_mesh_states(mqtt)) == 1
 
@@ -2575,7 +2578,7 @@ class TestMeshWriteTimeout:
         await sleeper.release_all()
 
         assert [json.loads(p[1]) for p in _mesh_states(mqtt)] == [
-            _mesh_feedback_payload(None, "unconfirmed")
+            _mesh_feedback_payload(None, "unconfirmed", rpc="unknown")
         ]
         assert bridge._mesh.confirm_tasks_view == {}
         await bridge.withdraw()
@@ -2635,7 +2638,7 @@ class TestMeshWriteTimeout:
         await sleeper.release_all()
 
         assert [json.loads(p[1]) for p in _mesh_states(mqtt)] == [
-            _mesh_feedback_payload(None, "unconfirmed")
+            _mesh_feedback_payload(None, "unconfirmed", rpc="unknown")
         ]
         await bridge.withdraw()
 

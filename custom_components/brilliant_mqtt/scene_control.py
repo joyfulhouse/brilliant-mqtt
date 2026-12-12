@@ -47,6 +47,10 @@ _MAX_JSON_NODES = 2_048
 _MAX_JSON_DEPTH = 12
 _MAX_STRING_LENGTH = 4_096
 _RESULT_TIMEOUT_SECONDS = 16.0
+_MODE_TIMEOUT_GUIDANCE = (
+    "The requested mode may already be active. Check the panel first. "
+    "If you still need confirmation, wait for the bridge to refresh and retry once."
+)
 
 _TOPIC_PREFIX = ("brilliant", "ha-control", "v1")
 _SERVICE_PATTERN = re.compile(r"[a-z0-9_]+")
@@ -414,8 +418,17 @@ class SceneControl:
                 if not future.done():
                     future.cancel()
         if timed_out:
+            if kind == "mode":
+                raise HomeAssistantError(
+                    "Home Assistant timed out waiting for the Brilliant mode result. "
+                    f"{_MODE_TIMEOUT_GUIDANCE}"
+                ) from None
             raise HomeAssistantError(f"Brilliant {kind} confirmation timed out.") from None
         if not result.accepted:
+            if kind == "mode" and result.error == "timeout":
+                raise HomeAssistantError(
+                    f"Brilliant mode confirmation timed out on the panel. {_MODE_TIMEOUT_GUIDANCE}"
+                )
             detail = f": {result.error}" if result.error is not None else ""
             raise HomeAssistantError(f"Brilliant {kind} execution failed{detail}.")
 
