@@ -107,6 +107,22 @@ async def accept_catalog(hass: HomeAssistant, catalog: PluginCatalog) -> None:
         _check(await store.async_load() == updated)
 
 
+async def record_bundled_trust(hass: HomeAssistant, admission: asyncio.Lock) -> bool:
+    """Advance sticky trust on every setup, opted in or not; False refuses the catalog.
+
+    Recording is local and contacts no panel. Skipping it while opted out would let a
+    later integration rollback re-offer a release that an interim catalog revoked.
+    """
+    try:
+        catalog = plugin_bundled.load_catalog()
+        if catalog.manifests or catalog.revision > 1:
+            async with admission:
+                await accept_catalog(hass, catalog)
+    except Exception:
+        return False
+    return True
+
+
 async def fetch_artifact(hass: HomeAssistant, release: PluginManifest) -> bytes:
     """Read only the catalog URL and never follow redirects or expand HTTP codings."""
     artifact = release.artifact
@@ -186,6 +202,20 @@ def recovery_issue(hass: HomeAssistant, panel: str, needed: bool) -> None:
         translation_key="plugin_recovery",
         translation_placeholders={"panel": panel},
     )
+
+
+async def flag_unsettled_recovery(hass: HomeAssistant, panel: str) -> None:
+    """After a failure, require review only for journaled or unreadable evidence.
+
+    A refusal before intent (stale selection, offline panel) mutated nothing, and an
+    issue on a clean journal could only be cleared by a later successful start.
+    """
+    try:
+        state = await PluginJournal(hass, panel).load()
+    except PluginError:
+        state = None
+    if state is None or state.pending or state.recovered:
+        recovery_issue(hass, panel, True)
 
 
 async def preserve_recovery_issue(hass: HomeAssistant, panel: str) -> None:

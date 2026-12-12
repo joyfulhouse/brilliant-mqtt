@@ -70,6 +70,10 @@ class PluginState:
     def blocks_core(self) -> bool:
         return bool(self.pending or (self.plugin_id and not self.removed))
 
+    def bound_to(self, fingerprint: str) -> bool:
+        """Plugin code stays pinned; verified removal lets an explicit rebind take over."""
+        return not self.blocks_core or not self.fingerprint or self.fingerprint == fingerprint
+
 
 def _require(condition: bool) -> None:
     if not condition:
@@ -287,7 +291,7 @@ async def async_rollout(
     try:
         _require(authorized() and before == await journal.load())
         text(fingerprint)
-        _require(not before.fingerprint or before.fingerprint == fingerprint)
+        _require(before.bound_to(fingerprint))
         _require(operation in choices(catalog, before))
         release = release_for(catalog, operation.target)
         tree = None
