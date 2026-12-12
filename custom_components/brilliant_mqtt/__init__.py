@@ -24,7 +24,7 @@ from homeassistant.core import (
     SupportsResponse,
     callback,
 )
-from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError, Unauthorized
 from homeassistant.helpers import (
     config_validation as cv,
 )
@@ -38,6 +38,7 @@ from homeassistant.helpers import (
     issue_registry as ir,
 )
 from homeassistant.helpers import target as target_helpers
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
@@ -77,6 +78,7 @@ from .fleet_manager import (
 from .fleet_manager import (
     get_panel_provisioner as get_panel_provisioner,
 )
+from .incumbent_health import UpdatePilot
 from .kiosk_status import async_register_kiosk_status
 from .manager import PanelManager, async_delete_panel_issues
 from .migration_coordinator import (
@@ -111,6 +113,15 @@ _SERVICE_SCHEMA = vol.Schema(
         vol.Optional(ATTR_AREA_ID): vol.Any(None, str, [str]),
     },
     extra=vol.ALLOW_EXTRA,
+)
+
+_REHEARSE_UPDATE_SCHEMA = vol.Schema(
+    {
+        vol.Required("update_entity"): vol.All(str, cv.entity_id),
+        vol.Required("fingerprint"): vol.All(str, vol.Match(r"^SHA256:[A-Za-z0-9+/]{43}\Z")),
+        vol.Required("confirm_update"): vol.All(bool, True),
+    },
+    extra=vol.PREVENT_EXTRA,
 )
 
 # Scene/mode commands address ONE panel: by HA target (entity/device/area, resolved
@@ -384,6 +395,56 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async def _uninstall(call: ServiceCall) -> None:
         await _apply_to_all(call, lambda m: m.async_uninstall())
 
+    async def _rehearse_update(call: ServiceCall) -> ServiceResponse:
+        if not call.context.user_id or call.context.parent_id is not None:
+            raise Unauthorized(context=call.context)
+        registry = er.async_get(hass)
+        entity = registry.async_get(call.data["update_entity"])
+        if (
+            entity is None
+            or entity.domain != "update"
+            or entity.platform != DOMAIN
+            or entity.disabled
+            or not entity.config_entry_id
+            or (entry := hass.config_entries.async_get_entry(entity.config_entry_id)) is None
+            or entry.domain != DOMAIN
+            or entry.state is not ConfigEntryState.LOADED
+            or not isinstance(entry.runtime_data, FleetManager)
+        ):
+            raise HomeAssistantError("Select one loaded Brilliant agent update entity")
+        fleet = entry.runtime_data
+        key = entity.config_subentry_id or entry.entry_id
+        manager = fleet.panels.get(key)
+        if (
+            manager is None
+            or manager.store.subentry_id != entity.config_subentry_id
+            or entity.unique_id != f"{manager.management_id}_agent_update"
+        ):
+            raise HomeAssistantError("The agent update entity has no matching panel owner")
+
+        def is_current() -> bool:
+            return (
+                entry.state is ConfigEntryState.LOADED
+                and entry.runtime_data is fleet
+                and fleet.panels.get(key) is manager
+                and registry.async_get(entity.entity_id) is entity
+            )
+
+        pilot = UpdatePilot(call.data["fingerprint"], is_current)
+        try:
+            await manager.async_update_agent(pilot=pilot)
+            if manager.update_status.get("stage") == "noop" and pilot.outcome == "not_run":
+                return {"update": "unchanged", **pilot.report()}
+            if manager.update_status.get("stage") != "complete" or pilot.outcome != "passed":
+                raise HomeAssistantError("Pilot update completion was not verified")
+            return {"update": "complete", **pilot.report()}
+        except HomeAssistantError as error:
+            raise HomeAssistantError(
+                f"Rehearsal: {pilot.outcome} ({pilot.elapsed_ms} ms). Update: {error}"
+            ) from None
+        finally:
+            pilot.fingerprint = None
+
     async def _canary(call: ServiceCall) -> None:
         managers = await _managers_for(call)
         if len(managers) != 1 or _TARGET_KEYS.isdisjoint(call.data):
@@ -436,6 +497,14 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async_register_kiosk_status(hass)
     hass.services.async_register(DOMAIN, "repair", _repair, schema=_SERVICE_SCHEMA)
     hass.services.async_register(DOMAIN, "redeploy", _redeploy, schema=_SERVICE_SCHEMA)
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "rehearse_update",
+        _rehearse_update,
+        schema=_REHEARSE_UPDATE_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
     hass.services.async_register(DOMAIN, "canary_rollback", _canary, schema=_SERVICE_SCHEMA)
     hass.services.async_register(DOMAIN, "canary_finalize", _canary, schema=_SERVICE_SCHEMA)
     hass.services.async_register(DOMAIN, "uninstall", _uninstall, schema=_SERVICE_SCHEMA)

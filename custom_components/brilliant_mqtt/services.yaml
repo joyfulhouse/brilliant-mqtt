@@ -21,6 +21,34 @@ redeploy:
       required: false
       selector:
         object:
+rehearse_update:
+  name: Rehearse restart and install update
+  description: >-
+    Admin only. For one supervised panel, restart the current bridge, verify
+    fresh health and install the admitted update. Not a dry run. Identical
+    code skips both steps. Returns the outcome and rehearsal time.
+  fields:
+    update_entity:
+      name: Agent update entity
+      description: Choose the designated pilot panel only.
+      required: true
+      selector:
+        entity:
+          filter:
+            domain: update
+            integration: brilliant_mqtt
+    fingerprint:
+      name: Verified SSH fingerprint
+      description: The exact SHA256 fingerprint of this panel's pinned SSH host key.
+      required: true
+      selector:
+        text:
+    confirm_update:
+      name: Restart and install the update
+      description: I consent to the extra restart and the actual update for this call only.
+      required: true
+      selector:
+        boolean:
 canary_rollback:
   name: Roll back retained canary
   description: Restore one named baseline and require a fresh MQTT session. Select exactly one panel.

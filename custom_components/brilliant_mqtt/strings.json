@@ -727,6 +727,24 @@
       "name": "Redeploy agent",
       "description": "Force-push the bundled agent payload and restart the bridge."
     },
+    "rehearse_update": {
+      "name": "Rehearse restart and install update",
+      "description": "Admin only. Restart one current bridge, verify fresh health and install the admitted update. Not a dry run. Identical code skips both steps. Returns the outcome and rehearsal time.",
+      "fields": {
+        "update_entity": {
+          "name": "Agent update entity",
+          "description": "Choose the designated pilot panel only."
+        },
+        "fingerprint": {
+          "name": "Verified SSH fingerprint",
+          "description": "The exact SHA256 fingerprint of this panel's pinned SSH host key."
+        },
+        "confirm_update": {
+          "name": "Restart and install the update",
+          "description": "I consent to the extra restart and the actual update for this call only."
+        }
+      }
+    },
     "uninstall": {
       "name": "Uninstall agent",
       "description": "Stop, disable, and remove the agent from the panel (explicit only)."

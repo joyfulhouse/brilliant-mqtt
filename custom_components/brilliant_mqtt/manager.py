@@ -58,6 +58,7 @@ from .const import (
     CONF_HOST,
     CONF_HOT_POLL_SECONDS,
     CONF_HUE_CA_CERT,
+    CONF_IDENTITY_FINGERPRINT,
     CONF_MESH_PRIORITY,
     CONF_PANEL,
     CONF_RESYNC_SECONDS,
@@ -103,6 +104,7 @@ from .entry_data import (
     PanelConfigStore,
     effective_hue_ca_cert,
 )
+from .incumbent_health import UpdatePilot
 from .mqtt_payload import decode_mqtt_payload
 from .mutation_fence import PanelWriterError
 from .panel_ops import PanelOpError
@@ -111,6 +113,7 @@ from .shell import (
     AsyncsshShell as _StrictAsyncsshShell,
 )
 from .shell import (
+    HostIdentity,
     PanelIdentityError,
     PanelShell,
     RunResult,
@@ -296,6 +299,7 @@ class _ConnectTrace:
     # Set once the opt-in unpinned re-pin connect starts: it offers the password to
     # a host presenting a NEW key, so a failure from that point is never retried.
     repin_started: bool = False
+    allow_repin: bool = True
     # Set when a failed connect had reached SSH user authentication, so the
     # password may have been offered: never retried (lockout avoidance).
     reached_auth: bool = False
@@ -727,8 +731,10 @@ class PanelManager:
             # Caught BEFORE any generic asyncssh.Error (this is the only except here,
             # so every other connect failure propagates to the caller's handler).
             await self._async_close_shell_or_raise(shell)
-            if not isinstance(self.store, LegacyPanelStore) or not self._opt(
-                OPT_TRUST_HOST_KEY_CHANGES, DEFAULT_TRUST_HOST_KEY_CHANGES
+            if (
+                (trace is not None and not trace.allow_repin)
+                or not isinstance(self.store, LegacyPanelStore)
+                or not self._opt(OPT_TRUST_HOST_KEY_CHANGES, DEFAULT_TRUST_HOST_KEY_CHANGES)
             ):
                 raise _HostKeyChanged from None
             if trace is not None:
@@ -775,7 +781,9 @@ class PanelManager:
         self._notify()
 
     @asynccontextmanager
-    async def _async_locked_update_connect(self, intent: UpdateIntent) -> AsyncIterator[PanelShell]:
+    async def _async_locked_update_connect(
+        self, intent: UpdateIntent, *, pilot: UpdatePilot | None = None
+    ) -> AsyncIterator[PanelShell]:
         """Yield a connected shell under the fleet SSH lock, retrying transient faults.
 
         Only connect and the non-enrolling identity probe are retried (#219).
@@ -802,7 +810,7 @@ class PanelManager:
         try:
             while True:
                 attempt += 1
-                trace = _ConnectTrace(authorize=intent.authorize)
+                trace = _ConnectTrace(authorize=intent.authorize, allow_repin=pilot is None)
                 if connect_deadline is None:
                     await self._ssh_lock.acquire()
                     started = _connect_retry_clock()
@@ -840,6 +848,10 @@ class PanelManager:
                             if self._shutting_down:
                                 raise _PanelConnectFailed(None, attempt, shutdown=True)
                             intent.authorize()
+                            if pilot is not None and shell.pinned_host_key() != self.store.data.get(
+                                DATA_SSH_HOST_KEY
+                            ):
+                                raise PanelOpError("update_owner_changed")
                             self.update_status["stage"] = "identity_probe"
                             intent.probe = await panel_ops._read_release_identities(
                                 shell, probe=True
@@ -1831,7 +1843,9 @@ class PanelManager:
         raise PanelOpError("plugin_handback_required")
 
     @asynccontextmanager
-    async def _async_canary_update(self, shell: PanelShell, version: str) -> AsyncIterator[UUID]:
+    async def _async_canary_update(
+        self, shell: PanelShell, version: str, *, pilot: UpdatePilot | None = None
+    ) -> AsyncIterator[UUID]:
         from .fleet_manager import _get_recovery_provisioner
         from .panel_health import PanelHealthError
         from .panel_provisioner import PanelProvisioningError
@@ -1861,6 +1875,7 @@ class PanelManager:
                 version,
                 subentry_id=self.store.panel_id,
                 validate=shell.verify_update if isinstance(shell, AuthorizedShell) else None,
+                pilot=pilot,
             ) as transaction:
                 yield transaction
         except (PanelProvisioningError, ProvisioningJournalError) as error:
@@ -1997,6 +2012,7 @@ class PanelManager:
         *,
         release_override: Mapping[str, object] | None = None,
         requested_version: str | None = None,
+        pilot: UpdatePilot | None = None,
     ) -> None:
         """Push the bundled agent payload, refresh configs, restart, verify via LWT.
 
@@ -2014,7 +2030,7 @@ class PanelManager:
         a timer that would outlive shutdown (facet a).
 
         Unlike async_repair (timers/button → swallow + escalate), this runs only from
-        the update.install service call, so on failure it escalates AND re-raises as
+        explicit update actions, so on failure it escalates AND re-raises as
         HomeAssistantError (I4) — otherwise HA reports the install "done" while the
         agent is broken.
         """
@@ -2022,6 +2038,23 @@ class PanelManager:
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="already_in_progress"
             )
+        if pilot is not None:
+            key = self.store.data.get(DATA_SSH_HOST_KEY)
+            fingerprint = pilot.fingerprint
+            if (
+                not isinstance(key, str)
+                or fingerprint is None
+                or pilot.outcome != "not_run"
+                or release_override is not None
+                or not pilot.is_current()
+                or self._shutting_down
+                or self.store.data.get(CONF_IDENTITY_FINGERPRINT, fingerprint) != fingerprint
+            ):
+                raise HomeAssistantError("Pilot requires the current pinned panel owner")
+            try:
+                HostIdentity(key, fingerprint)
+            except PanelIdentityError:
+                raise HomeAssistantError("Pilot fingerprint does not match the pin") from None
         self._repairing = True
         # Cancel any pending grace timer (as async_repair does) so an outage that armed
         # it can't fire a spurious needs_attention during this update's recovery window.
@@ -2045,6 +2078,11 @@ class PanelManager:
             )
 
             def authorize() -> None:
+                if pilot is not None:
+                    assert fingerprint is not None
+                    pilot.require(fingerprint)
+                    if owner.data.get(CONF_IDENTITY_FINGERPRINT, fingerprint) != fingerprint:
+                        raise PanelOpError("update_owner_changed")
                 if (
                     self._shutting_down
                     or self.store is not owner
@@ -2087,7 +2125,7 @@ class PanelManager:
             async with AsyncExitStack() as connected:
                 try:
                     shell = await connected.enter_async_context(
-                        self._async_locked_update_connect(intent)
+                        self._async_locked_update_connect(intent, pilot=pilot)
                     )
                 except _HostKeyChanged:
                     self.update_status["error"] = "host_key_changed"
@@ -2145,7 +2183,12 @@ class PanelManager:
                         await intent.checkpoint("baseline")
                         await intent.check_candidate(str(_payload_dir()))
                         shell.retry_layout = partial(self._async_retry_layout, intent, shell)
-                        async with self._async_canary_update(shell, version) as transaction:
+                        canary = (
+                            self._async_canary_update(shell, version)
+                            if pilot is None
+                            else self._async_canary_update(shell, version, pilot=pilot)
+                        )
+                        async with canary as transaction:
                             self.update_status["stage"] = "transfer"
                             await intent.checkpoint("transfer", transaction=transaction.hex)
                             await intent.check_candidate(str(_payload_dir()))
@@ -2216,6 +2259,8 @@ class PanelManager:
                 self._escalate(summary)
             raise self._translated_failure("update_failed", summary) from None
         finally:
+            if pilot is not None:
+                self.update_status.update(pilot.report())
             self._repairing = False
 
     async def async_uninstall(self) -> None:
