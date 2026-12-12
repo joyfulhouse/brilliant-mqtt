@@ -315,3 +315,17 @@ def test_touch_moving_into_reserved_area_cancels_remote_drag() -> None:
     assert touch.feed(event(MT_X, 45) + SYNC, 2, True) == [(CANCEL, 0, 0)]
     assert touch.return_at is None
     assert touch.feed(LIFT, 3, True) == []
+
+
+def test_mt_slot_reuse_keeps_axes_the_kernel_does_not_repeat() -> None:
+    # Linux filters unchanged ABS_MT values per slot, even across tracking IDs.
+    touch = Touch()
+    assert touch.feed(contact(200, 300), 1, True) == [(DOWN, 100, 150)]
+    assert touch.feed(LIFT, 2, True) == [(UP, 100, 150)]
+    assert touch.feed(event(TRACKING, 23) + event(MT_Y, 500) + SYNC, 3, True) == [(DOWN, 100, 250)]
+    assert touch.feed(LIFT, 4, True) == [(UP, 100, 250)]
+    assert touch.feed(event(TRACKING, 24) + SYNC, 5, True) == [(DOWN, 100, 250)]
+    assert touch.feed(LIFT, 6, True) == [(UP, 100, 250)]
+    assert not touch.feed(contact(10, 10) + LIFT, 7, False)
+    assert not touch.feed(event(TRACKING, 25) + SYNC, 8, False)
+    assert touch.return_at == 10
