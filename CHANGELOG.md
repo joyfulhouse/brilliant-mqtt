@@ -14,6 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failures. Experimental per-panel opt-in is unchanged (#155).
 - After observing read-only or unknown marker storage, the bus watchdog no
   longer treats a restored older marker as fresh crash evidence (#143).
+- Plugin metadata validation (offline only, no plugins ship) now models typed
+  systemd edges. A stock replacement can share ordinary boot prerequisites with
+  the bus, while untyped edges and every effect on core still fail closed.
+  Replacement mutation scope is limited to the unit's own files, drop-ins and
+  enablement links. Catalogs bind each plugin ID to one publisher identity and
+  each artifact to one release. Core component names are reserved, conflicts
+  must be plugin IDs, and display takeover requires a stock replacement
+  (Refs #283).
 
 ## [0.15.0] - 2026-12-12
 
