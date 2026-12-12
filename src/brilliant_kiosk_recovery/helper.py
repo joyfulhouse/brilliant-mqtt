@@ -213,6 +213,17 @@ class Record:
         return self.current if self.phase == "active" else ""
 
 
+class LocalDisplay(Protocol):
+    @property
+    def active(self) -> bool: ...
+    def preflight(self, record: Record, release: Release) -> None: ...
+    def start(self, record: Record, release: Release) -> None: ...
+    def check(self, record: Record) -> None: ...
+    def budget(self) -> float: ...
+    def pump(self, seconds: float, *, committed: bool) -> None: ...
+    def close(self) -> None: ...
+
+
 def durable_write(path: Path, payload: bytes) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         stream.write(payload)
@@ -245,6 +256,7 @@ class KioskHelper:
         self.frames = -1
         self.arm_timer: Callable[[float], None] | None = None
         self.last_health: float | None = None
+        self.display: LocalDisplay | None = None
 
     def _deadline(self, seconds: int) -> float:
         deadline = time.monotonic() + seconds
@@ -313,6 +325,8 @@ class KioskHelper:
         stock = record.baseline
         require(stock is not None and record.identity == self.fw.identity())
         assert stock is not None
+        if self.display is not None:
+            self.display.check(record)
         sample = self.fw.health()
         require(sample.generation == record.generation and sample.frames > self.frames)
         now = time.monotonic()
@@ -341,6 +355,8 @@ class KioskHelper:
         ready_by = self._deadline(90)
         require(self.fw.identity() == record.identity and self.fw.evidence().verified())
         require(self.fw.exclusive_manager())
+        if self.display is not None:
+            self.display.close()
         self.fw.fence(record.generation)
         self.fw.drain()
         require(self.fw.drained())
@@ -350,6 +366,9 @@ class KioskHelper:
         record = self.save(replace(record, phase="starting"))
         _remaining(ready_by)
         self.fw.start(release, record.generation)
+        if self.display is not None:
+            require(self.fw.identity() == record.identity and self.fw.exclusive_manager())
+            self.display.start(record, release)
         self.frames = -1
         self.last_health = None
         self._check_health(record)
@@ -359,13 +378,18 @@ class KioskHelper:
             self.arm_timer(_remaining(deadline))
         record = self.save(replace(record, phase="probation"))
         while time.monotonic() - ready < 60:
-            time.sleep(1)
+            if self.display is None:
+                time.sleep(1)
+            else:
+                self.display.pump(1, committed=False)
             self._check_health(record)
         _remaining(deadline)
         previous = record.previous if record.current == release.manifest_sha256 else record.current
         record = self.save(replace(record, phase="routing"))
         _remaining(deadline)
         self.fw.route_kiosk(record.generation)
+        if self.display is not None:
+            self.display.check(record)
         _remaining(deadline)
         active = self.save(
             replace(record, phase="active", current=release.manifest_sha256, previous=previous)
@@ -393,8 +417,12 @@ class KioskHelper:
             record = replace(record, cleanup_pending=True, removal_pending=removal)
         record = self.save(replace(record, phase="restoring"))
         try:
-            self.fw.fence(record.generation)
-            self.fw.drain()
+            try:
+                self.fw.fence(record.generation)
+                self.fw.drain()
+            finally:
+                if self.display is not None:
+                    self.display.close()
             require(self.fw.drained())
             # Another writer: plugin fenced, stock untouched, durable repair (no race).
             require(self.fw.exclusive_manager())
@@ -553,6 +581,13 @@ class KioskHelper:
             result = self._restore(intent, action)
         else:
             stage_by = self._deadline(MONITOR_SECONDS if record.active else STAGING_SECONDS)
+            if record.active and self.display is not None and self.display.active:
+                # A committed display is not pumped while staging. Yield before its
+                # stream or peer acknowledgement window ends, or a refused update
+                # tears down the healthy session.
+                stage_by = min(stage_by, time.monotonic() + self.display.budget())
+                if self.arm_timer is not None:
+                    self.arm_timer(_remaining(stage_by))
             require(self.eligible(record) and tree is not None)
             assert tree is not None
             target = str(request["manifest_sha256"])
@@ -582,6 +617,8 @@ class KioskHelper:
             if not record.active:
                 require(self.fw.stock_ready())
                 require(self.fw.snapshot() == stock)
+            if self.display is not None:
+                self.display.preflight(intent, release)
             require(self.eligible(record))
             _remaining(stage_by)
             intent = self.save(replace(intent, baseline=stock, phase="handoff"))

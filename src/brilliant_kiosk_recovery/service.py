@@ -86,6 +86,24 @@ class KioskService:
         # Sample again now, not after the loop sleep, or the lease gap expires.
         self.helper.monitor()
 
+    def idle(self) -> None:
+        """Pump only committed sessions, in the worker's exclusive writer loop."""
+        display = self.helper.display
+        if display is None or not display.active:
+            time.sleep(1)
+            return
+        try:
+            record = self.helper.read()
+            require(bool(record.active))
+            display.check(record)
+            display.pump(1, committed=True)
+        except Exception:
+            try:
+                self.helper.monitor(interrupted=True)
+            finally:
+                if display.active:
+                    display.close()
+
     def serve(self) -> None:
         """One supervised worker per panel; SSH and HA are not lifetime dependencies."""
         with (self.root / "owner.lock").open("ab") as owner:
@@ -97,13 +115,16 @@ class KioskService:
                 while True:
                     _arm(MONITOR_SECONDS)
                     self.tick(startup=startup)
-                    _arm(0)
+                    display = self.helper.display
+                    _arm(MONITOR_SECONDS if display is not None and display.active else 0)
                     startup = False
-                    time.sleep(1)
+                    self.idle()
             finally:
                 _arm(0)
                 self.helper.arm_timer = None
                 signal.signal(signal.SIGALRM, previous)
+                if self.helper.display is not None:
+                    self.helper.display.close()
 
     def dispatch(self, args: list[str]) -> None:
         """Entry point for a reviewed profile launcher with a fixed private root."""

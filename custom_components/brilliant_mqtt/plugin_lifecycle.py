@@ -29,6 +29,7 @@ from .plugin_manifest import (
 )
 from .plugin_staging import ReviewedFile, stage_plugin
 from .provisioning_journal import Store
+from .room_relay import RoomBinding, RoomProviders, RoomRelay
 
 
 class PluginError(RuntimeError):
@@ -276,6 +277,58 @@ def _settle(
     return result
 
 
+class RoomHandoff:
+    """Prepare the host before intent; the panel provider must await local ownership."""
+
+    def __init__(
+        self,
+        path: str,
+        providers: RoomProviders,
+        authorized: Callable[[], bool],
+        retire: Callable[[], None] | None = None,
+    ) -> None:
+        self.path = path
+        self.providers = providers
+        self.authorized = authorized
+        self.retire = retire
+        self.relay: RoomRelay | None = None
+
+    async def prepare(self, intent: PluginState) -> None:
+        binding = RoomBinding(
+            intent.panel_id,
+            intent.fingerprint,
+            self.path,
+            intent.target,
+            intent.generation + 1,
+            intent.transaction_id,
+            intent.boot_id,
+        )
+        self.relay = RoomRelay(binding, self.authorized)
+        await self.relay.prepare(self.providers[0])
+
+    async def activate(
+        self, adapter: PluginAdapter, request: dict[str, object], tree: Path | None
+    ) -> dict[str, object]:
+        relay = self.relay
+        if relay is None or not relay.valid():
+            raise PluginError("room_unavailable")
+        if self.retire:
+            self.retire()
+        pairing = asyncio.create_task(relay.connect(self.providers[1]))
+        try:
+            reply = await adapter.apply(request, tree)
+            if reply.get("recovered") is True:
+                relay.close()
+            else:
+                _require(reply.get("generation") == relay.binding.generation)
+                await pairing
+                await relay.wait_ready()
+            return reply
+        finally:
+            pairing.cancel()
+            await asyncio.gather(pairing, return_exceptions=True)
+
+
 async def async_rollout(
     journal: PluginJournal,
     adapter: PluginAdapter,
@@ -286,6 +339,7 @@ async def async_rollout(
     authorized: Callable[[], bool],
     *,
     fingerprint: str,
+    handoff: RoomHandoff | None = None,
 ) -> PluginState:
     """Caller owns admission through shell close. Never replay an uncertain mutation."""
     before = operation.before
@@ -296,6 +350,7 @@ async def async_rollout(
         _require(before.bound_to(fingerprint))
         _require(operation in choices(catalog, before))
         release = release_for(catalog, operation.target)
+        _require((handoff is not None) == (release is not None and release.id == "ha_kiosk"))
         tree = None
         if release:
             bundle = await fetch(release)
@@ -334,10 +389,16 @@ async def async_rollout(
             "version": release.version if release else "",
             "previous_manifest_sha256": live["manifest_sha256"],
         }
+        if handoff is not None:
+            await handoff.prepare(intent)
         _require(authorized() and before == await journal.load())
         await journal.save(intent)
         _require(authorized())
-        reply = await adapter.apply(request, tree)
+        reply = (
+            await handoff.activate(adapter, request, tree)
+            if handoff is not None
+            else await adapter.apply(request, tree)
+        )
         settled = _settle(intent, release, reply)
         observed = await adapter.probe(before.panel_id)
         for key in ("panel_id", "boot_id", "firmware_profile", "owner", "manifest_sha256"):
@@ -345,10 +406,18 @@ async def async_rollout(
         _require(integer(observed["generation"], 0, 2**63 - 1) == reply["generation"])
         if settled.active:
             _require(authorized() and observed["eligible"] is True)
+            if handoff is not None:
+                _require(handoff.relay is not None and handoff.relay.valid())
         _require(await journal.load() == intent)
         await journal.save(settled)
         return settled
+    except asyncio.CancelledError:
+        if handoff and handoff.relay:
+            handoff.relay.close()
+        raise
     except Exception:
+        if handoff and handoff.relay:
+            handoff.relay.close()
         raise PluginError("plugin_operation_unverified") from None
     finally:
         await asyncio.to_thread(stack.close)

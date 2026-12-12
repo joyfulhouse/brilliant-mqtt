@@ -168,7 +168,12 @@ class Renderer:
 
 
 def render(
-    page: Any, channel: socket.socket, target: str, abandon: Callable[[], None] = _abandon
+    page: Any,
+    channel: socket.socket,
+    target: str,
+    abandon: Callable[[], None] = _abandon,
+    *,
+    check_view: Callable[[], None] | None = None,
 ) -> None:
     image = import_module("PIL.Image")
     session = page.context.new_cdp_session(page)
@@ -185,6 +190,8 @@ def render(
     def check() -> None:
         if changed or page.url != target or len(page.context.pages) != 1:
             raise ValueError("dashboard navigation stopped")
+        if check_view is not None:
+            check_view()
 
     def capture() -> bytes:
         check()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
@@ -12,26 +11,10 @@ from homeassistant.config_entries import ConfigEntry
 from .const import CONF_IDENTITY_FINGERPRINT, CONF_PANEL, SUBENTRY_TYPE_PANEL
 from .entry_data import EntryDataError, PanelConfig
 from .plugin_manifest import digest
+from .room_relay import dashboard_path as dashboard_path
 from .shell import HostIdentity, PanelIdentityError
 
 ASSIGNMENTS = "dashboard_assignments"
-_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-_DASHBOARD = re.compile(r"lovelace|[a-z0-9][a-z0-9_]*(?:-[a-z0-9_]+)+")
-_RESERVED = frozenset({"developer-tools", "media-browser", "shopping-list"})
-
-
-def dashboard_path(value: object) -> str:
-    """Require an explicit dashboard and view, never a URL to resolve."""
-    if isinstance(value, str) and value.startswith("/") and len(value) <= 130:
-        parts = value[1:].split("/")
-        if (
-            len(parts) == 2
-            and parts[0] not in _RESERVED
-            and _DASHBOARD.fullmatch(parts[0])
-            and all(_SEGMENT.fullmatch(part) for part in parts)
-        ):
-            return value
-    raise ValueError("invalid_dashboard_path")
 
 
 @dataclass(frozen=True)
