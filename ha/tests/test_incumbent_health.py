@@ -223,7 +223,7 @@ async def test_hung_acknowledgements_are_bounded(
     monkeypatch.setattr(pilot, "_ACK_SECONDS", 0.02)
     try:
         async with asyncio.timeout(2):
-            with pytest.raises(panel_ops.PanelOpError, match="health_failed"):
+            with pytest.raises(panel_ops.PanelOpError, match="rehearsal_restart_timeout"):
                 await pilot._restart(shell)
     finally:
         release.set()
@@ -252,7 +252,7 @@ async def test_wrong_incumbent_evidence_blocks_managed_update(
     token = panel_ops._RELEASE_ADMISSION.set(admission)
     try:
         async with provisioner._lock:
-            with pytest.raises(panel_ops.PanelOpError, match="health_failed"):
+            with pytest.raises(panel_ops.PanelOpError, match="rehearsal_health_mismatch"):
                 async with provisioner.async_managed_update(
                     shell, request, record.fleet_profile, "0.11.0", subentry_id="office"
                 ):

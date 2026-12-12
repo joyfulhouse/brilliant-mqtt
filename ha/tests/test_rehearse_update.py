@@ -15,7 +15,7 @@ from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.typing import MqttMockHAClient
 
-from custom_components.brilliant_mqtt import fleet_manager, panel_ops
+from custom_components.brilliant_mqtt import fleet_manager, incumbent_health, panel_ops
 from custom_components.brilliant_mqtt.const import (
     DATA_SSH_HOST_KEY,
     DOMAIN,
@@ -23,6 +23,7 @@ from custom_components.brilliant_mqtt.const import (
 )
 from custom_components.brilliant_mqtt.incumbent_health import PILOT_ENV, UpdatePilot, async_rehearse
 from custom_components.brilliant_mqtt.provisioning_journal import ProvisioningJournal
+from custom_components.brilliant_mqtt.shell import PanelShell
 from tests.canary_rehearsal import RehearsalShell
 from tests.fakes import FakeShell
 from tests.test_canary_rollback import durable_store as durable_store
@@ -222,7 +223,9 @@ async def test_explicit_pilot_never_skips_missing_incumbent_or_changed_identity(
     assert not harness.events
 
 
-@pytest.mark.parametrize("outcome", ["passed", "failed", "cancelled"])
+@pytest.mark.parametrize(
+    "outcome", ["passed", "failed", "cancelled", "snapshot_timeout", "snapshot_failed"]
+)
 async def test_service_measures_actual_rehearsal_before_update(
     hass: HomeAssistant,
     mqtt_mock: MqttMockHAClient,
@@ -251,6 +254,18 @@ async def test_service_measures_actual_rehearsal_before_update(
     monkeypatch.setattr(fleet_manager, "_get_recovery_provisioner", lambda _hass: provisioner)
     monkeypatch.setattr(manager, "_shell", lambda: shell)
     try:
+        if outcome.startswith("snapshot_"):
+            snapshot = panel_ops.snapshot_panel
+            monkeypatch.setattr(incumbent_health, "_SNAPSHOT_SECONDS", 0.1, raising=False)
+
+            async def failed_resample(transport: PanelShell) -> panel_ops.PanelSnapshot:
+                if "systemctl restart brilliant-mqtt" not in shell.commands:
+                    return await snapshot(transport)
+                if outcome == "snapshot_timeout":
+                    await asyncio.sleep(1)
+                raise RuntimeError("private raw diagnostic")
+
+            monkeypatch.setattr(panel_ops, "snapshot_panel", failed_resample)
         if outcome == "passed":
             response = await _call(hass, hass_admin_user, _request(hass))
             assert response == {
@@ -277,11 +292,19 @@ async def test_service_measures_actual_rehearsal_before_update(
                     with pytest.raises(asyncio.CancelledError):
                         await task
             else:
-                with pytest.raises(HomeAssistantError, match="Rehearsal: failed"):
+                with pytest.raises(HomeAssistantError, match="Rehearsal: failed") as raised:
                     await _call(hass, hass_admin_user, _request(hass))
-            assert manager.update_status["rehearsal"] == outcome
+                code = "rehearsal_health_failed" if outcome == "failed" else f"rehearsal_{outcome}"
+                assert manager.update_status["error"] == code
+                assert code in str(raised.value)
+                assert "private" not in str(raised.value)
+            assert manager.update_status["rehearsal"] == (
+                "cancelled" if outcome == "cancelled" else "failed"
+            )
             assert shell.commands.count("systemctl restart brilliant-mqtt") == 1
-            assert shell.commands.count("systemctl start brilliant-mqtt") == 1
+            assert shell.commands.count("systemctl start brilliant-mqtt") == (
+                0 if outcome.startswith("snapshot_") else 1
+            )
             assert panel_ops._swap_command() not in shell.commands
             assert not await journal.async_retained_records()
         assert manager.update_status["rehearsal_ms"] > 0

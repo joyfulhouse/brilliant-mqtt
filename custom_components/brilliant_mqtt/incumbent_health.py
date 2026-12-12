@@ -9,11 +9,13 @@ import os
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from . import panel_ops
 from .const import PANEL_ENV_FILE, PANEL_VAR_DIR, SERVICE_NAME
+from .panel_health import PanelHealthError
 from .panel_ops import PanelLayout, PanelOpError, PanelSnapshot
 from .shell import PanelShell
 
@@ -22,8 +24,27 @@ if TYPE_CHECKING:
 
 PILOT_ENV = "BRILLIANT_INCUMBENT_PILOT_FINGERPRINT"
 _ACK_SECONDS = 20.0
+_SNAPSHOT_SECONDS = 90.0
+_IDENTITY_SECONDS = 60.0
 _LOGGER = logging.getLogger(__name__)
 _DRAINING: set[asyncio.Task[object]] = set()
+
+
+class RehearsalStage(StrEnum):
+    SUBSCRIBE = "subscribe"
+    BASELINE = "baseline"
+    IDENTITY = "identity"
+    ROTATE = "rotate"
+    RESTART = "restart"
+    HEALTH = "health"
+    SNAPSHOT = "snapshot"
+    CORRELATION = "correlation"
+    CLOSE = "close"
+
+
+REHEARSAL_ERRORS = frozenset(
+    f"rehearsal_{stage}_{reason}" for stage in RehearsalStage for reason in ("timeout", "failed")
+) | {"rehearsal_health_mismatch", "rehearsal_snapshot_changed"}
 
 
 @dataclass(slots=True, repr=False)
@@ -89,12 +110,23 @@ BRILLIANT_REHEARSE"""
     return command, expected
 
 
-async def _bounded[T](operation: Awaitable[T], seconds: float) -> T:
+async def _bounded[T](operation: Awaitable[T], seconds: float, stage: RehearsalStage) -> T:
     """Bound even a transport that ignores cancellation during teardown."""
+    reason = "failed"
 
     async def capture() -> tuple[T] | None:
+        nonlocal reason
         try:
             return (await operation,)
+        except TimeoutError:
+            reason = "timeout"
+            return None
+        except PanelHealthError as error:
+            if error.code == "panel_health_timeout":
+                reason = "timeout"
+            elif stage is RehearsalStage.HEALTH and error.code == "panel_health_version_mismatch":
+                reason = "mismatch"
+            return None
         except (Exception, asyncio.CancelledError):
             return None
 
@@ -103,7 +135,7 @@ async def _bounded[T](operation: Awaitable[T], seconds: float) -> T:
         done, _ = await asyncio.wait({task}, timeout=seconds)
         if done and not task.cancelled() and (result := task.result()) is not None:
             return result[0]
-        raise PanelOpError("health_failed")
+        raise PanelOpError(f"rehearsal_{stage}_{reason if done else 'timeout'}")
     finally:
         if not task.done():
             _DRAINING.add(task)
@@ -119,13 +151,25 @@ async def _check_cancellation() -> None:
         raise asyncio.CancelledError
 
 
-async def _settled_ack(shell: PanelShell, action: str) -> bool:
-    async def acknowledged() -> bool:
+async def _settled_ack(shell: PanelShell, action: str) -> None:
+    async def acknowledged() -> str | None:
         try:
-            result = await _bounded(shell.run(f"systemctl {action} {SERVICE_NAME}"), _ACK_SECONDS)
-            return result.exit_status == 0
+            result = await _bounded(
+                shell.run(f"systemctl {action} {SERVICE_NAME}"),
+                _ACK_SECONDS,
+                RehearsalStage.RESTART,
+            )
+            return (
+                None
+                if result.exit_status == 0 and not result.interrupted
+                else "rehearsal_restart_failed"
+            )
+        except PanelOpError as error:
+            if str(error) == "rehearsal_restart_timeout":
+                return "rehearsal_restart_timeout"
+            return "rehearsal_restart_failed"
         except (Exception, asyncio.CancelledError):
-            return False
+            return "rehearsal_restart_failed"
 
     task = asyncio.create_task(acknowledged())
     cancellation = None
@@ -134,20 +178,20 @@ async def _settled_ack(shell: PanelShell, action: str) -> bool:
             await asyncio.wait({task})
         except asyncio.CancelledError as error:
             cancellation = error
-    success = not task.cancelled() and task.result()
-    if action == "start" and not success:
+    failure = "rehearsal_restart_failed" if task.cancelled() else task.result()
+    if action == "start" and failure:
         _LOGGER.warning("Incumbent bridge recovery unconfirmed, check service before retry")
     if cancellation is not None:
         raise cancellation
-    return success
+    if action == "restart" and failure:
+        raise PanelOpError(failure)
 
 
 async def _restart(shell: PanelShell, verify: Callable[[], Awaitable[None]] | None = None) -> None:
     """Settle the one restart and recover even if health observation is cancelled."""
     await _check_cancellation()
     try:
-        if not await _settled_ack(shell, "restart"):
-            raise PanelOpError("health_failed")
+        await _settled_ack(shell, "restart")
         if verify is not None:
             await verify()
     except BaseException:
@@ -214,46 +258,57 @@ async def _rehearse(
         or admission.code_policy != "admit"
         or (bridge := admission.incumbent.get("bridge")) is None
     ):
-        raise PanelOpError("health_failed")
+        raise PanelOpError("rehearsal_identity_failed")
     deployment = uuid4().hex
     command, expected = _rotation(snapshot, deployment)
     observer = observer_factory(panel)
     try:
-        await _bounded(observer.async_subscribe(), _ACK_SECONDS)
-        if await _bounded(panel_ops.baseline_retained(shell), _ACK_SECONDS):
+        await _bounded(observer.async_subscribe(), _ACK_SECONDS, RehearsalStage.SUBSCRIBE)
+        if await _bounded(
+            panel_ops.baseline_retained(shell), _ACK_SECONDS, RehearsalStage.BASELINE
+        ):
             raise PanelOpError("baseline_retained_finalize_first")
-        await _bounded(panel_ops._revalidate_release(shell, admission), _ACK_SECONDS)
-        result = await _bounded(shell.run(command), _ACK_SECONDS)
-        if result.exit_status != 0:
+        await _bounded(
+            panel_ops._revalidate_release(shell, admission),
+            _IDENTITY_SECONDS,
+            RehearsalStage.IDENTITY,
+        )
+        result = await _bounded(shell.run(command), _ACK_SECONDS, RehearsalStage.ROTATE)
+        if result.exit_status != 0 or result.interrupted:
             raise PanelOpError("baseline_changed")
         observer.mark_activation_started(bridge.version, deployment)
 
         async def verify() -> None:
             seconds = min(health_seconds, 90.0)
-            evidence = await _bounded(observer.async_wait(bridge.version, seconds), seconds)
+            evidence = await _bounded(
+                observer.async_wait(bridge.version, seconds), seconds, RehearsalStage.HEALTH
+            )
             if (
                 evidence.panel != panel
                 or evidence.agent_version != bridge.version
                 or evidence.deployment_id != deployment
             ):
-                raise PanelOpError("health_failed")
+                raise PanelOpError("rehearsal_health_mismatch")
 
         await _restart(shell, verify)
-        observed = await _bounded(panel_ops.snapshot_panel(shell), _ACK_SECONDS)
+        observed = await _bounded(
+            panel_ops.snapshot_panel(shell), _SNAPSHOT_SECONDS, RehearsalStage.SNAPSHOT
+        )
         if observed != expected:
-            raise PanelOpError("baseline_changed")
+            raise PanelOpError("rehearsal_snapshot_changed")
         await _bounded(
             panel_ops._refresh_admitted_correlation(
                 shell, admission, f"BRILLIANT_DEPLOYMENT_ID={deployment}\n"
             ),
-            _ACK_SECONDS,
+            _IDENTITY_SECONDS,
+            RehearsalStage.CORRELATION,
         )
     except BaseException:
         try:
-            await _bounded(observer.async_close(), _ACK_SECONDS)
+            await _bounded(observer.async_close(), _ACK_SECONDS, RehearsalStage.CLOSE)
         except PanelOpError:
             _LOGGER.warning("Incumbent health observer cleanup unconfirmed")
         raise
     else:
-        await _bounded(observer.async_close(), _ACK_SECONDS)
+        await _bounded(observer.async_close(), _ACK_SECONDS, RehearsalStage.CLOSE)
         return observed

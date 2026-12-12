@@ -44,9 +44,10 @@ _PIN = "SHA256:" + "a" * 43
         ("slow_snapshot", None),
         ("snapshot_timeout", "rehearsal_snapshot_timeout"),
         ("probe_refused", "rehearsal_snapshot_failed"),
-        ("wrong_version", "rehearsal_health_failed"),
+        ("wrong_version", "rehearsal_health_mismatch"),
         ("stale_deployment", "rehearsal_health_timeout"),
-        ("drift", "identity"),
+        ("drift", "rehearsal_correlation_failed"),
+        ("slow_refresh", None),
     ],
 )
 async def test_office_rehearsal_boundaries(
@@ -130,6 +131,8 @@ async def test_office_rehearsal_boundaries(
                 await delay(1.0 if scenario == "slow_snapshot" else 0.5)
         elif "BRILLIANT_RELEASE_IDENTITY_READ" in command and "restart" in events:
             events.append("refresh")
+            if scenario == "slow_refresh":
+                await delay(28.0)
         return await run(command)
 
     monkeypatch.setattr(shell, "run", timed_run)
@@ -150,8 +153,7 @@ async def test_office_rehearsal_boundaries(
                 pilot=request,
             )
         except panel_ops.PanelOpError as error:
-            if scenario != "drift":
-                assert str(error) == expected_error, (request.report(), events)
+            assert str(error) == expected_error, (request.report(), events)
             assert request.outcome == "failed"
         else:
             assert expected_error is None
@@ -174,7 +176,9 @@ async def test_office_rehearsal_boundaries(
         elif scenario == "probe_refused":
             assert events[3:] == []
         else:
-            assert request.elapsed_ms == (21_000 if scenario == "slow_snapshot" else 18_500)
+            assert request.elapsed_ms == {"slow_snapshot": 21_000, "slow_refresh": 46_500}.get(
+                scenario, 18_500
+            )
             assert events[3:] == ["file"] * 5 + ["refresh"]
             if scenario == "drift":
                 assert admission.incumbent["bridge"] == incumbent

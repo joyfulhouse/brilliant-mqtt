@@ -104,7 +104,7 @@ from .entry_data import (
     PanelConfigStore,
     effective_hue_ca_cert,
 )
-from .incumbent_health import UpdatePilot
+from .incumbent_health import REHEARSAL_ERRORS, UpdatePilot
 from .mqtt_payload import decode_mqtt_payload
 from .mutation_fence import PanelWriterError
 from .panel_ops import PanelOpError
@@ -253,6 +253,7 @@ _SAFE_PANEL_OP_DETAILS = {
 }
 _PANEL_OP_CODE_PREFIX_LIMIT = 64
 for _canary_code in (
+    *REHEARSAL_ERRORS,
     "update_state_failed",
     "update_owner_changed",
     "update_audit_uncertain",
