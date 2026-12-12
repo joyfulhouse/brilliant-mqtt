@@ -158,7 +158,12 @@ def verify_artifact_bytes(manifest: PluginManifest, raw: bytes) -> None:
 
 
 def configured_plugin_catalog(options: Mapping[str, object]) -> PluginCatalog | None:
-    """Internal opt-in only. No user-facing selection or catalog entries yet."""
+    """Only a literal opt-in exposes the reviewed integration catalog."""
     if options.get(OPT_PLUGINS_ENABLED, DEFAULT_PLUGINS_ENABLED) is not True:
         return None
-    return PluginCatalog(1, ())
+    from .plugin_bundled import load_catalog
+
+    try:
+        return load_catalog()
+    except PluginValidationError:
+        return None

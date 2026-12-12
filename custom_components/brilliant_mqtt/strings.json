@@ -631,8 +631,27 @@
         "title": "Advanced fleet operations",
         "description": "These operations can affect panel-wide behavior and require extra safety checks.",
         "menu_options": {
-          "mesh_priorities": "Mesh priorities"
+          "mesh_priorities": "Mesh priorities",
+          "plugins": "Managed plugins"
         }
+      },
+      "plugins": {
+        "title": "Managed plugins",
+        "description": "Opt in to the reviewed catalog. Changing this switch only saves the setting. Reopen this page and select a panel to manage a plugin. Recovery and removal remain available when opted out.",
+        "data": {
+          "plugins_enabled": "Allow reviewed plugin selections",
+          "panel": "Panel to manage"
+        }
+      },
+      "plugin_action": {
+        "title": "Manage a plugin on {panel}",
+        "description": "Last verified state: {status}. Installed: {current}. Previous: {previous}. Updates are manual. Only one plugin may own this panel. Disable retains code and settings; remove cleans up code and credentials; purge also deletes preferences.",
+        "data": {"action": "Operation and reviewed release"}
+      },
+      "plugin_confirm": {
+        "title": "Confirm {action}: {plugin} on {panel}",
+        "description": "Review the exact release, resource profile, stock handoff and privacy changes. Only approve the listed access for this panel. A failed handoff returns ownership to stock. Manifest pin: {pin}.\n\n{details}",
+        "data": {"confirm": "I approve this operation and the declared permissions for this panel"}
       },
       "mesh_priorities": {
         "title": "Mesh priority rollout required",
@@ -650,7 +669,8 @@
       }
     },
     "progress": {
-      "broker_validation": "Validating Home Assistant MQTT readiness, broker authentication, bidirectional fleet topics, discovery writes, retained messages, and cleanup."
+      "broker_validation": "Validating Home Assistant MQTT readiness, broker authentication, bidirectional fleet topics, discovery writes, retained messages, and cleanup.",
+      "plugin_change": "Checking identity, journal, ownership and health. Do not change the panel while verification is in progress."
     },
     "error": {
       "invalid_value": "Enter a valid value in the documented format.",
@@ -679,6 +699,12 @@
     "abort": {
       "invalid_parent": "The Brilliant MQTT fleet is unavailable or no longer valid. Reload the integration and open its settings again.",
       "invalid_flow_state": "The settings flow lost its validated state. Open Brilliant MQTT settings and retry.",
+      "plugin_unavailable": "No qualified plugin release is available. No panel was contacted.",
+      "plugin_select_panel": "Select a panel to manage its plugins.",
+      "plugin_disable_first": "Disable active plugins and finish pending recovery before opting out.",
+      "plugin_complete": "The panel verified the plugin operation.",
+      "plugin_stock_restored": "Stock ownership was verified. No plugin is active. Review the panel before another activation.",
+      "plugin_failed": "The operation could not be verified. Check Repairs and reopen Managed plugins to recover stock ownership before retrying.",
       "parent_changed": "Fleet settings changed while this form was open. Nothing was saved; open the relevant settings page again.",
       "broker_change_requires_guided_flow": "Installed panels still depend on the current MQTT transport. Nothing was changed. Open the MQTT broker rollout guide before moving the fleet to a different host, port, credentials, or TLS profile.",
       "reconfigure_successful": "The Brilliant MQTT fleet settings were updated successfully.",
@@ -857,6 +883,10 @@
     }
   },
   "issues": {
+    "plugin_recovery": {
+      "title": "Check managed plugin ownership",
+      "description": "Panel {panel} needs review. Open Configure > Advanced > Managed plugins. Recover or disable the replacement, verify stock control and complete cleanup before updating or removing the bridge. If the panel was removed, re-adopt the same pinned identity first."
+    },
     "needs_attention": {
       "title": "Brilliant panel needs attention",
       "description": "Panel `{panel}` needs attention: {reason}. This issue clears automatically once the bridge recovers."

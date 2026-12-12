@@ -1,13 +1,45 @@
 # Plugin metadata contract, version 1
 
-This covers the first two offline slices of Phase 2 of [the component-plugin design](component-plugins.md)
-([#283](https://github.com/joyfulhouse/brilliant-mqtt/issues/283)). It supplies
-pure metadata checks in `plugin_manifest.py` and `plugin_catalog.py`, plus an
-internal integration option, `plugins_enabled`, which defaults to `false` and
-accepts only the boolean `true` as opt-in. `FleetManager.plugin_catalog` is
-`None` while disabled and an empty catalog while enabled. No option is exposed
-in forms, no plugin component is registered, and no catalog entries ship.
-Neither state can install, enable, update or execute a plugin.
+The [component-plugin design](component-plugins.md) separates catalog validation
+from per-panel activation. Configure > Advanced > Managed plugins exposes the
+default-off `plugins_enabled` option. Switching it on only exposes the catalog.
+No real releases, inventories or firmware qualifications ship. Opening the
+form or opting in does not contact a panel.
+
+## Managed lifecycle
+
+Reopen Managed plugins, choose a panel, then review a specific operation,
+publisher, pinned release, permissions, stock targets and resource profile.
+The manager compares the reviewed selection to the live fleet and journal
+inside the shared lifecycle and SSH locks. Only one installed plugin is
+permitted per panel. All starts require fresh confirmation, an eligible
+adapter probe and verified inventory. The transport uses the existing host
+key, never automatic repinning. A change of boot or firmware requires stock
+recovery before a new explicit activation. No boot or repair path starts code.
+
+`plugin_bundled.py` holds reviewed bytes and policy. `plugin_registry.py`
+maps exact manifest digests to reviewed inventories and statically maps
+plugin/adapter names to trusted integration code. HTTPS downloads cannot
+redirect or exceed the catalog byte count. The HA private trust store retains
+revision, catalog digest, publisher/key bindings, minimum safe versions and
+revocations independently of release rollback and purge. A previous release
+must still be in the accepted catalog. A missing or invalid catalog cannot
+authorize a start; stock recovery remains available.
+
+`plugin_lifecycle.py` records intent before the adapter may mutate stock.
+The adapter owns on-panel persistence, service isolation, resource and
+privacy enforcement, independent rescue and verified stock restoration.
+HA checks transaction, generation, ownership, boot and release in the reply
+and probes again before committing. A lost or ambiguous response preserves
+the pending journal. On setup, pending operations and withdrawn active
+releases request stock handback, never a replay of activation. A repair issue
+survives entry removal for re-adoption with the same identity. Core update,
+uninstall and rebind require completed plugin removal. Disable keeps the
+verified release, remove requires cleanup proof, and purge additionally
+clears preferences. Unconfirmed cleanup cannot authorize a new start.
+
+`ha/tests/test_plugin_flow.py` and `ha/tests/test_plugin_lifecycle.py` exercise
+the HA path offline. They do not qualify an adapter, firmware or pilot panel.
 
 ## Manifest
 
@@ -192,7 +224,6 @@ expanded. An unrelated template instance is not protected by that rule.
 No replacement path beneath `/var/brilliant-mqtt` is permitted in this slice;
 future plugin-owned release storage is not a stock replacement target.
 
-These checks validate metadata only. They make no claim about local recovery,
-firmware compatibility, resource enforcement, consent, runtime isolation or
-stock handback. Helpers/rescue, journals, HA mediation and all panel execution
-remain out of scope. No pilot is selected or contacted and no plugin is enabled.
+Metadata checks alone do not qualify local recovery, firmware compatibility,
+resource enforcement, runtime isolation or stock handback. An adapter must
+independently prove those properties before a release can be approved.

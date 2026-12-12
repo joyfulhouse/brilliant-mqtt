@@ -4046,7 +4046,7 @@ async def test_fleet_advanced_mesh_screen_defers_unsafe_live_reordering(
     advanced = await _start_fleet_options_step(hass, entry, "advanced")
 
     assert advanced["type"] is FlowResultType.MENU
-    assert tuple(cast(Iterable[str], advanced["menu_options"])) == ("mesh_priorities",)
+    assert tuple(cast(Iterable[str], advanced["menu_options"])) == ("mesh_priorities", "plugins")
     result = await hass.config_entries.options.async_configure(
         advanced["flow_id"],
         {"next_step_id": "mesh_priorities"},
