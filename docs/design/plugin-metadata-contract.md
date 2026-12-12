@@ -50,6 +50,47 @@ selected assignment during rollout. The existing adapter and independent
 helper still have to verify live eligibility, the staged tree and stock
 restoration before takeover. Neither a real release nor a review ships here.
 
+## Private room handoff
+
+Kiosk activation additionally requires an unchecked-by-default **Share this
+view** confirmation for this operation. A selected release, a saved plan,
+an old journal or an old stream is never a grant. No production provider is
+registered. The normal integration cannot start a client without both trusted
+providers. Stock recovery is independent of the browser and the relay.
+
+`FleetManager(..., room_streams=(host.open, panel.open))` accepts two async
+openers. Each receives an immutable `RoomBinding(panel, fingerprint, path,
+manifest_sha256, generation, transaction_id, boot_id)` and must independently
+verify its peer and readiness before returning a fresh `RoomStream(binding,
+channel, valid, start=None)`. Matching metadata alone is not authentication.
+`binding.renderer_config()` contains only the assigned slug, path and viewport.
+The operator must supply an independently authorized renderer with the intended
+view already loaded, a reviewed client, trusted private transport, a qualified
+firmware profile and proven local rescue. Never forward a login page.
+
+The host prepares first (30 seconds). Only after durable intent does the
+panel opener wait for the helper's matching ownership generation, including
+local proof of restoration (120 seconds). A provider must honor cancellation,
+release any untransferred resources and invalidate its grant on peer, boot,
+identity, generation or permission changes. The relay owns the transferred
+connected Unix stream sockets. `valid()` must be synchronous, cheap, and return
+exactly `True` on the HA loop. Optional synchronous `start()` callbacks run
+only after both sides validate, panel first. The host should defer its frame
+pump until then. The relay neither dials nor listens. The panel must validate
+the decoded frame; only an acknowledgement of a forwarded frame establishes
+readiness. The helper's independent health, generation and post-commit probe
+checks still apply.
+
+`FleetManager.revoke_room(subentry_id)` withdraws authority on the HA loop.
+Stream loss, local return, malformed framing, expired acknowledgements or
+revocation close both channels. The manager requests stock handback against
+the exact recorded operation; stale completions cannot recover over a new
+owner. A failed handback retains the journal and a repair issue. Shutdown
+fences the streams; independent local rescue must work even if HA disappears.
+HA restart requests stock recovery instead of reopening a session. Update,
+enable and rollback each require new confirmation, matching pins and fresh
+streams; re-pinning alone never retargets an existing session.
+
 ## Managed lifecycle
 
 Reopen Managed plugins, choose a panel, then review a specific operation,
