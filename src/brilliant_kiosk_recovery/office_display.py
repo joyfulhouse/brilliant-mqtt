@@ -23,6 +23,10 @@ _GET_SEALS = 1034
 _FIXED_SIZE = 0x01 | 0x02 | 0x04
 _STALE = 5.0
 _FIRST_FRAME = 3.0
+# The room renderer abandons its stream four seconds after its last acknowledgement
+# (tools/kiosk_renderer.py). Keep one second for result bookkeeping and a health sample.
+_ACK_WINDOW = 4.0
+_SLACK = 1.0
 
 
 @dataclass(frozen=True)
@@ -147,7 +151,8 @@ class OfficeDisplay:
             self.reader = FrameReader()
             self.touch = Touch()
             self.sequence = 0
-            self.expires = time.monotonic() + _FIRST_FRAME
+            self.acked = time.monotonic()
+            self.expires = self.acked + _FIRST_FRAME
             self.active = True
             try:
                 self.check(record)
@@ -160,6 +165,11 @@ class OfficeDisplay:
             except BaseException:
                 self.active = False
                 raise
+
+    def budget(self) -> float:
+        """Seconds the worker may block without pumping before this session must end."""
+        require(self.active)
+        return min(self.expires, self.acked + _ACK_WINDOW) - _SLACK - time.monotonic()
 
     def _release(self) -> None:
         self.office.provider.release(self.binding)
@@ -227,7 +237,8 @@ class OfficeDisplay:
                 require(os.pwrite(self.handles.surface, pixels, 0) == FRAME_BYTES)
                 self.sequence = self.reader.sequence
                 self._send(ACK)
-                self.expires = time.monotonic() + _STALE
+                self.acked = time.monotonic()
+                self.expires = self.acked + _STALE
             self.reader = FrameReader()
             if first:
                 return

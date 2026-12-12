@@ -219,6 +219,7 @@ class LocalDisplay(Protocol):
     def preflight(self, record: Record, release: Release) -> None: ...
     def start(self, record: Record, release: Release) -> None: ...
     def check(self, record: Record) -> None: ...
+    def budget(self) -> float: ...
     def pump(self, seconds: float, *, committed: bool) -> None: ...
     def close(self) -> None: ...
 
@@ -580,6 +581,13 @@ class KioskHelper:
             result = self._restore(intent, action)
         else:
             stage_by = self._deadline(MONITOR_SECONDS if record.active else STAGING_SECONDS)
+            if record.active and self.display is not None and self.display.active:
+                # A committed display is not pumped while staging. Yield before its
+                # stream or peer acknowledgement window ends, or a refused update
+                # tears down the healthy session.
+                stage_by = min(stage_by, time.monotonic() + self.display.budget())
+                if self.arm_timer is not None:
+                    self.arm_timer(_remaining(stage_by))
             require(self.eligible(record) and tree is not None)
             assert tree is not None
             target = str(request["manifest_sha256"])

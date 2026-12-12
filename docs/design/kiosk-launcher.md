@@ -74,7 +74,10 @@ sealed against growth, shrinkage and seal changes, a read-only synthetic
 touch pipe and an already connected private Unix stream. One full BFR1 frame
 is written at offset zero before its BIN1 acknowledgement. The other two
 pages remain untouched. First draw must complete within three seconds; five
-seconds without a complete new frame ends the session. Remote touch input
+seconds without a complete new frame ends the session. The worker does not pump
+while it stages an update, so staging with a committed session is bounded by the
+stream and the renderer's four-second acknowledgement window, less one second of
+bookkeeping. A refused or timed-out update leaves the healthy session running. Remote touch input
 is withheld through probation. The physical upper-left 48 by 48 corner is
 reserved: holding it for two seconds requests a local handback even without
 host cooperation. Partial writes, revoked leases, renderer loss and malformed
