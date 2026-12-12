@@ -172,8 +172,7 @@ def choices(catalog: PluginCatalog | None, state: PluginState) -> list[PluginOpe
     if state.blocks_core:
         if state.active:
             result.append(PluginOperation(state, "disable"))
-        else:
-            result.append(PluginOperation(state, "recover"))
+        result.append(PluginOperation(state, "recover"))
         result.extend(PluginOperation(state, action) for action in ("remove", "purge"))
     elif state.removed:
         result.append(PluginOperation(state, "purge"))
@@ -216,6 +215,9 @@ def _preflight(
     text(live["boot_id"])
     text(live["firmware_profile"])
     active = live["manifest_sha256"]
+    if live["owner"] == "repair_required":
+        _require(operation.action == "recover" and release is None and active == "")
+        return
     _require(live["owner"] == ("brilliant-mqtt" if active else "stock"))
     _require(isinstance(active, str) and active in {"", before.current, before.target})
     if release:

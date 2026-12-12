@@ -2248,7 +2248,7 @@ class FleetManager:
                 state = await PluginJournal(self.hass, panel.panel).load()
                 if state.pending or (state.active and not release_for(catalog, state.current)):
                     recovery_issue(self.hass, panel.panel, True)
-                    operation = PluginOperation(state, "recover" if state.pending else "disable")
+                    operation = PluginOperation(state, "recover")
                     self.entry.async_create_background_task(
                         self.hass,
                         self._async_restore_plugin(panel_id, panel, operation),
