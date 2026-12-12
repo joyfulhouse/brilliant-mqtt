@@ -11,11 +11,15 @@ from pathlib import Path
 from types import FrameType
 from uuid import UUID
 
-from .helper import KioskHelper, durable_write, require
+from .helper import MONITOR_SECONDS, KioskHelper, durable_write, require
 
 
 def _expired(signum: int, frame: FrameType | None) -> None:
     raise TimeoutError("kiosk_worker_deadline")
+
+
+def _arm(seconds: float) -> None:
+    signal.setitimer(signal.ITIMER_REAL, seconds)
 
 
 class KioskService:
@@ -55,7 +59,7 @@ class KioskService:
 
     def tick(self, *, startup: bool = False) -> None:
         """Never restart a queued takeover after a worker crash or power loss."""
-        self.helper.monitor()
+        self.helper.monitor(interrupted=startup)
         pending = self.root / "pending"
         if not pending.exists():
             return
@@ -70,6 +74,8 @@ class KioskService:
             result = self.helper.apply(request, tree if tree.exists() else None)
         except Exception:
             result = {"failed": transaction}
+        if self.helper.arm_timer is not None:
+            self.helper.arm_timer(MONITOR_SECONDS)
         if not (job / "result").exists():
             durable_write(job / "result", json.dumps(result).encode())
         pending.unlink()
@@ -82,16 +88,18 @@ class KioskService:
         with (self.root / "owner.lock").open("ab") as owner:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
             previous = signal.signal(signal.SIGALRM, _expired)
+            self.helper.arm_timer = _arm
             startup = True
             try:
                 while True:
-                    signal.alarm(180)
+                    _arm(MONITOR_SECONDS)
                     self.tick(startup=startup)
-                    signal.alarm(0)
+                    _arm(0)
                     startup = False
                     time.sleep(1)
             finally:
-                signal.alarm(0)
+                _arm(0)
+                self.helper.arm_timer = None
                 signal.signal(signal.SIGALRM, previous)
 
     def dispatch(self, args: list[str]) -> None:

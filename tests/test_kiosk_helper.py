@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 
 from brilliant_kiosk_recovery import helper as kiosk_helper
+from brilliant_kiosk_recovery import service as kiosk_service
 from brilliant_kiosk_recovery.helper import (
     UNIT,
     Cleanup,
@@ -82,6 +83,12 @@ class Panel:
     def prove_restore(self, stock: StockImage) -> bool:
         self.events.append("prove_restore")
         return self.rescue and stock.state() == BASELINE.state()
+
+    def prove_stock_transition(self, origin: Identity, live: Identity, stock: StockImage) -> bool:
+        self.events.append("prove_transition")
+        return (
+            origin == IDENTITY and live.firmware_profile == "verified_stock" and stock == NEW_STOCK
+        )
 
     def stage(self, release: Release, tree: Path) -> Path:
         sealed = tree.parent / release.manifest_sha256
@@ -402,6 +409,168 @@ def test_new_boot_uses_persistent_only_unknown_firmware_stays_fenced(rig: Rig) -
     assert rig.helper.read().phase == "recovery_required" and not rig.panel.running
 
 
+NEW_STOCK = replace(BASELINE, persistent="new vendor", runtime="new links", bus_pid=62)
+TRANSITIONS = frozenset({("pilot", "reviewed", "verified_stock")})
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+def test_verified_post_ota_stock_allows_removal_without_replaying_old_files(
+    rig: Rig, disabled: bool
+) -> None:
+    rig.run("install", FIRST)
+    if disabled:
+        rig.run("disable")
+    rig.panel.events.clear()
+    rig.panel.live = replace(IDENTITY, firmware_profile="unknown", boot_id=str(uuid4()))
+    rig.panel.stock = NEW_STOCK
+    with pytest.raises(KioskError, match="recovery_required"):
+        rig.helper.monitor()
+    assert rig.helper.probe()["owner"] == "repair_required"
+    rig.panel.live = replace(rig.panel.live, firmware_profile="verified_stock")
+    with pytest.raises(KioskError, match="recovery_required"):
+        rig.run("recover")
+    rig.helper = KioskHelper(rig.root, rig.panel, RELEASES, stock_transitions=TRANSITIONS)
+    assert rig.run("recover")["owner"] == "stock"
+    assert rig.helper.read().baseline == BASELINE
+    rig.helper = KioskHelper(rig.root, rig.panel, RELEASES, stock_transitions=TRANSITIONS)
+    assert not rig.helper.probe()["eligible"]
+    with pytest.raises(KioskError):
+        rig.run("enable", FIRST)
+    assert rig.run("remove")["cleanup_complete"]
+    assert rig.panel.stock == NEW_STOCK and rig.helper.read().baseline is None
+    assert not {"restore", "restore_persistent", "start"}.intersection(rig.panel.events)
+    assert rig.panel.events.count("prove_transition") >= 2
+
+
+@pytest.mark.parametrize("problem", ["unverified", "inactive", "identity", "core"])
+def test_post_ota_uncertainty_preserves_repair_and_never_cleans(
+    rig: Rig, problem: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.run("install", FIRST)
+    rig.run("disable")
+    rig.helper = KioskHelper(rig.root, rig.panel, RELEASES, stock_transitions=TRANSITIONS)
+    rig.panel.events.clear()
+    rig.panel.live = replace(IDENTITY, firmware_profile="verified_stock", boot_id=str(uuid4()))
+    rig.panel.stock = NEW_STOCK
+    if problem == "unverified":
+        rig.panel.stock = BASELINE
+    elif problem == "inactive":
+        rig.panel.stock = replace(NEW_STOCK, active=False)
+    else:
+
+        def drift() -> bool:
+            if problem == "identity":
+                rig.panel.live = replace(rig.panel.live, boot_id=str(uuid4()))
+            else:
+                _restart_core(rig, bridge_pid=777)
+            return True
+
+        monkeypatch.setattr(rig.panel, "stock_ready", drift)
+    with pytest.raises(KioskError, match="recovery_required"):
+        rig.run("remove")
+    assert rig.helper.read().baseline == BASELINE
+    assert rig.helper.probe()["owner"] == "repair_required"
+    assert not {"restore", "restore_persistent", "remove"}.intersection(rig.panel.events)
+
+
+def test_restarted_supervisor_cannot_renew_an_old_lease(rig: Rig) -> None:
+    rig.run("install", FIRST)
+    service = KioskService(rig.root, KioskHelper(rig.root, rig.panel, RELEASES))
+    service.tick(startup=True)
+    service.tick()
+    assert rig.panel.stock == BASELINE and not rig.panel.running
+    assert service.helper.probe()["generation"] == 2
+    assert rig.panel.events.count("restore") == 1
+
+
+def test_monitor_gap_cannot_be_hidden_by_one_fresh_sample(rig: Rig) -> None:
+    rig.run("install", FIRST)
+    rig.panel.clock.sleep(6)
+    rig.helper.monitor()
+    assert not rig.panel.running and rig.panel.stock == BASELINE
+
+
+def test_worker_rearms_after_activation_alarm(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    service = KioskService(rig.root, rig.helper)
+    request = rig.request("install", FIRST)
+    transaction = str(request["transaction_id"])
+    timers: list[float] = []
+
+    class Loop:
+        @staticmethod
+        def sleep(seconds: float) -> None:
+            if (service.jobs / transaction).exists():
+                raise SystemExit
+            service.command("prepare", transaction)
+            job = service.jobs / transaction
+            shutil.copytree(rig.tree, job / "tree")
+            (job / "request").write_text(json.dumps(request))
+            service.command("submit", transaction)
+
+    def stage_test(release: Release) -> bool:
+        rig.panel.clock.sleep(29)
+        return True
+
+    original_start = rig.panel.start
+
+    def late_start(release: Release, generation: int) -> None:
+        original_start(release, generation)
+        rig.panel.clock.sleep(88)
+
+    def alarm(generation: int) -> None:
+        raise TimeoutError("kiosk_worker_deadline")
+
+    monkeypatch.setattr(kiosk_service, "_arm", timers.append)
+    monkeypatch.setattr(kiosk_service, "time", Loop())
+    monkeypatch.setattr(rig.panel, "self_test", stage_test)
+    monkeypatch.setattr(rig.panel, "start", late_start)
+    monkeypatch.setattr(rig.panel, "route_kiosk", alarm)
+    with pytest.raises(SystemExit):
+        service.serve()
+    assert service.command("result", transaction)["recovered"] is True
+    assert timers == [4, 0, 4, 30, 90, 92, 180, 4, 0, 0]
+    assert rig.helper.arm_timer is None and rig.panel.stock == BASELINE
+
+
+def test_expired_stage_cannot_enter_handoff(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow_test(release: Release) -> bool:
+        rig.panel.clock.sleep(31)
+        return True
+
+    monkeypatch.setattr(rig.panel, "self_test", slow_test)
+    with pytest.raises(TimeoutError):
+        rig.run("install", FIRST)
+    assert "fence" not in rig.panel.events and not rig.helper.path.exists()
+
+
+def test_slow_route_cannot_commit_late_activation(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def slow_route(generation: int) -> None:
+        rig.panel.clock.sleep(121)
+
+    monkeypatch.setattr(rig.panel, "route_kiosk", slow_route)
+    result = rig.run("install", FIRST)
+    assert result["recovered"] is True and rig.panel.stock == BASELINE
+
+
+def test_expired_restore_blocks_cleanup_and_preserves_evidence(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.run("install", FIRST)
+    restore = rig.panel.restore
+
+    def slow_restore(stock: StockImage) -> None:
+        restore(stock)
+        rig.panel.clock.sleep(181)
+
+    monkeypatch.setattr(rig.panel, "restore", slow_restore)
+    with pytest.raises(KioskError, match="recovery_required"):
+        rig.run("remove")
+    assert rig.helper.read().baseline == BASELINE and "remove" not in rig.panel.events
+    assert rig.helper.probe()["owner"] == "repair_required"
+
+
 @pytest.mark.parametrize("crash", [False, True])
 def test_detached_mailbox_and_interrupted_handoff(rig: Rig, crash: bool) -> None:
     service = KioskService(rig.root, rig.helper)
@@ -572,9 +741,15 @@ def test_no_baseline_recover_never_clears_cleanup_debt_or_lost_baseline(rig: Rig
     rig.panel.cleanup_ok = False
     assert not rig.run("purge")["cleanup_complete"]
     debt = rig.helper.read()
-    with pytest.raises(KioskError):
-        rig.run("recover")
-    assert rig.helper.read() == debt
+    rig.helper.save(replace(debt, phase="cleanup"))
+    rig.helper = KioskHelper(rig.root, rig.panel, RELEASES)
+    assert rig.helper.probe()["owner"] == "repair_required"
+    result = rig.run("recover")
+    assert result["owner"] == "stock" and not result["cleanup_complete"]
+    assert rig.helper.read().removal_pending == "purge" and not rig.helper.probe()["eligible"]
+    rig.panel.cleanup_ok = True
+    assert rig.run("remove")["cleanup_complete"]
+    assert rig.panel.events[-1] == "purge"
 
 
 def test_probe_never_reports_unverified_handback_as_stock(rig: Rig) -> None:
