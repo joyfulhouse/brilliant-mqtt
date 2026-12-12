@@ -28,7 +28,7 @@ from brilliant_mqtt.bus import RpcBusAdapter, _session_client_name
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.mapping import EntityDescriptor
-from brilliant_mqtt.model import BrilliantDevice, DeviceKind, Variable
+from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance, DeviceKind, Variable
 from brilliant_mqtt.mqttio import _InboundMessage, _TopicDispatcher
 from brilliant_mqtt.write_admission import (
     AdmissionTicket,
@@ -645,7 +645,13 @@ class TestInteractiveScheduling:
         bridge = Bridge(harness.adapter, FakeMqtt(), "test", sleep=FakeSleeper())
         topic = "brilliant/test/slider/set"
         bridge._devices["slider"] = device
+        # This scheduler unit fixture starts with an already-settled mesh scope.
+        bridge._mesh_disabled = False
+        bridge._mesh_decision = "online"
+        bridge._mesh_availability = "online"
+        device.capture_provenance = CaptureProvenance(harness.adapter.capture_generation, 0)
         bridge._by_cmd_topic[topic] = ("slider", None)
+        bridge._subscribed.add(topic)
 
         async def handle(message: _InboundMessage) -> None:
             await bridge._on_command(message.topic, message.payload)
@@ -747,6 +753,11 @@ class TestInteractiveScheduling:
             else "brilliant/test/slider/set"
         )
         bridge._devices["slider"] = device
+        if device_id == "ble_mesh":
+            bridge._mesh_disabled = False
+            bridge._mesh_decision = "online"
+            bridge._mesh_availability = "online"
+            device.capture_provenance = CaptureProvenance(adapter.capture_generation, 0)
         descriptor = (
             EntityDescriptor(
                 "number",
@@ -760,7 +771,12 @@ class TestInteractiveScheduling:
             if auxiliary
             else None
         )
+        if device_id == "ble_mesh" and auxiliary:
+            # Use a snapshot that actually exposes this synthetic number route.
+            device.kind = DeviceKind.HARDWARE
+            device.variables["screen_brightness"] = Variable("screen_brightness", "0")
         bridge._by_cmd_topic[topic] = ("slider", descriptor)
+        bridge._subscribed.add(topic)
 
         async def handle(message: _InboundMessage) -> None:
             await bridge._on_command(message.topic, message.payload)

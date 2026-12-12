@@ -23,10 +23,12 @@ from homeassistant.helpers.selector import (
 )
 
 from ..broker import BrokerKind
+from ..broker_host import panel_unreachable_broker_host_reason
 from ..certificates import canonical_hue_ca_certificate, is_hue_ca_certificate
 from ..certificates import is_public_certificate_chain as _is_public_certificate_chain
 from ..components import optional
 from ..const import (
+    CONF_ALLOW_AARCH64,
     CONF_BROKER_KIND,
     CONF_COMPONENTS,
     CONF_HA_CONTROL_DOMAINS,
@@ -335,6 +337,8 @@ def normalize_broker_input(
     raw_host = user_input.get(CONF_MQTT_HOST)
     if not _valid_text(raw_host, maximum_bytes=_MAX_BROKER_HOST_BYTES):
         errors[CONF_MQTT_HOST] = "invalid_value"
+    elif isinstance(raw_host, str) and panel_unreachable_broker_host_reason(raw_host) is not None:
+        errors[CONF_MQTT_HOST] = "broker_host_not_panel_reachable"
     raw_username = user_input.get(CONF_MQTT_USERNAME)
     if not _valid_text(raw_username, maximum_bytes=_MAX_MQTT_USERNAME_BYTES):
         errors[CONF_MQTT_USERNAME] = "invalid_value"
@@ -489,6 +493,19 @@ def panel_connect_form_source(user_input: Mapping[str, object]) -> dict[str, obj
         return {}
     assert isinstance(raw_host, str)
     return {CONF_HOST: raw_host.strip()}
+
+
+def experimental_aarch64_schema() -> vol.Schema:
+    """Explicit i350/aarch64 pilot opt-in; default remains off."""
+    return vol.Schema({vol.Required(CONF_ALLOW_AARCH64, default=False): bool})
+
+
+def normalize_experimental_aarch64_input(user_input: Mapping[str, object]) -> bool:
+    """Require an explicit True; any other value is rejected."""
+    value = user_input.get(CONF_ALLOW_AARCH64, False)
+    if value is not True:
+        raise FlowInputError({CONF_ALLOW_AARCH64: "aarch64_opt_in_required"})
+    return True
 
 
 def panel_confirm_schema(suggested_name: str, *, allow_override: bool = False) -> vol.Schema:
@@ -1103,6 +1120,11 @@ def panel_ssh_credentials_schema() -> vol.Schema:
             vol.Optional(CONF_HOST): str,
         }
     )
+
+
+def broker_abort_idle_panel_flow_schema() -> vol.Schema:
+    """Require an explicit choice before aborting an idle Add panel flow."""
+    return vol.Schema({vol.Required("confirm_abort_idle_panel_flow", default=False): bool})
 
 
 def panel_finalize_retained_schema() -> vol.Schema:

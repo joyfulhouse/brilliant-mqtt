@@ -25,6 +25,7 @@ from . import panel_ops
 from .broker import BrokerKind, BrokerProfile
 from .broker_validation import BrokerValidator
 from .const import (
+    CONF_ALLOW_AARCH64,
     CONF_BROKER_KIND,
     CONF_COMPONENTS,
     CONF_ENTRY_KIND,
@@ -84,6 +85,7 @@ from .panel_provisioner import (
     staged_release_from_journal,
     stored_snapshot_from_panel,
 )
+from .plugin_catalog import configured_plugin_catalog
 from .provisioning_journal import (
     ProvisioningJournal,
     ProvisioningOperation,
@@ -1151,6 +1153,7 @@ class FleetManager:
     ) -> None:
         self.hass = hass
         self.entry = entry
+        self.plugin_catalog = configured_plugin_catalog(entry.options)
         # One-shot: a migration-restoration setup must not SSH any panel (the
         # legacy HA-mirror retirement audit runs again on the next ordinary setup).
         self._defer_setup_panel_contact = defer_setup_panel_contact
@@ -2175,6 +2178,8 @@ class FleetManager:
                 CONF_IDENTITY_FINGERPRINT: candidate.fingerprint,
                 CONF_SSH_HOST_KEY: candidate.public_key,
             }
+            # Experimental hardware consent belongs to the previous physical panel.
+            rebound_data.pop(CONF_ALLOW_AARCH64, None)
             rebound_subentry = ConfigSubentry(
                 data=MappingProxyType(rebound_data),
                 subentry_id=subentry.subentry_id,

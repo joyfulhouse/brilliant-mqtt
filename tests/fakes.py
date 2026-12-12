@@ -25,7 +25,13 @@ from brilliant_ha_mirror.mapping import HaEntity, PeripheralSpec, ServiceCall
 from brilliant_mqtt import mqttio
 from brilliant_mqtt import retained_topics as retained_topics_module
 from brilliant_mqtt.commands import VarSet
-from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance, DeviceKind, Variable
+from brilliant_mqtt.model import (
+    BrilliantDevice,
+    CaptureProvenance,
+    DeviceKind,
+    MeshInventory,
+    Variable,
+)
 from brilliant_mqtt.write_admission import AdmissionTicket, WriteClass
 
 
@@ -74,6 +80,7 @@ class FakeBus:
         self._capture_generation = 1
         self._capture_sequence = 0
         self._field_eras: dict[tuple[str, str, str], int] = {}
+        self._mesh_inventory_cbs: list[Callable[[MeshInventory], bool]] = []
 
     @property
     def capture_generation(self) -> int:
@@ -91,7 +98,36 @@ class FakeBus:
         pass
 
     async def get_all(self) -> list[BrilliantDevice]:
-        return [self._captured(device, complete=True) for device in self._devices]
+        self._capture_sequence += 1
+        boundary = CaptureProvenance(self.capture_generation, self._capture_sequence)
+        for callback in self._mesh_inventory_cbs:
+            callback(MeshInventory(0, provenance=boundary, phase="begin"))
+        devices = [self._captured(device, complete=True) for device in self._devices]
+        devices = [
+            replace(d, capture_provenance=replace(d.capture_provenance, sequence=boundary.sequence))
+            if d.device_id == "ble_mesh" and d.capture_provenance is not None
+            else d
+            for d in devices
+        ]
+        ids = frozenset(d.peripheral_id for d in devices if d.device_id == "ble_mesh")
+        evidence = MeshInventory(
+            len(ids), ids, complete=True, provenance=boundary, phase="complete"
+        )
+        accepted = all([callback(evidence) for callback in self._mesh_inventory_cbs])
+        return [d for d in devices if accepted or d.device_id != "ble_mesh"]
+
+    def on_mesh_inventory(
+        self,
+        callback: Callable[[MeshInventory], bool],
+        *,
+        tracked_ids: Callable[[], frozenset[str]],
+        want_device: Callable[[str], bool],
+        can_write: Callable[[str], bool],
+    ) -> None:
+        def deliver(evidence: MeshInventory) -> bool:
+            return callback(evidence) if want_device("ble_mesh") else True
+
+        self._mesh_inventory_cbs.append(deliver)
 
     async def get_peripheral(self, device_id: str, peripheral_id: str) -> BrilliantDevice | None:
         self.scoped_reads.append((device_id, peripheral_id))
@@ -122,7 +158,7 @@ class FakeBus:
     def _captured(self, device: BrilliantDevice, *, complete: bool) -> BrilliantDevice:
         if device.kind is DeviceKind.HARDWARE and device.capture_provenance is not None:
             return device
-        if device.device_id == "ble_mesh" or device.kind not in (
+        if device.device_id != "ble_mesh" and device.kind not in (
             DeviceKind.LIGHT,
             DeviceKind.SWITCH,
             DeviceKind.HARDWARE,
@@ -350,6 +386,10 @@ class FakeMqtt:
         self.connect_count = 0
         self.disconnect_count = 0
         self.reader_failure_latched = False
+        # #113 session signals (MqttSessionSignals).
+        self.acknowledged_qos1 = 0
+        self._connection_lost_cbs: list[Callable[[], None]] = []
+        self.connection_lost = False
 
     async def connect(self) -> None:
         self.connect_count += 1
@@ -369,6 +409,22 @@ class FakeMqtt:
     async def publish(self, topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
         self.published.append((topic, payload, retain))
         self.published_qos.append(qos)
+        if qos >= 1:
+            self.acknowledged_qos1 += 1
+
+    def acknowledged_qos1_publishes(self) -> int:
+        return self.acknowledged_qos1
+
+    def on_connection_lost(self, cb: Callable[[], None]) -> None:
+        self._connection_lost_cbs.append(cb)
+
+    def drop_connection(self) -> None:
+        """Test helper: the broker closes this session (fires callbacks once)."""
+        if self.connection_lost:
+            return
+        self.connection_lost = True
+        for callback in list(self._connection_lost_cbs):
+            callback()
 
     def on_command(self, cb: Callable[[str, str], Awaitable[None]]) -> None:
         self._command_cbs.append(cb)

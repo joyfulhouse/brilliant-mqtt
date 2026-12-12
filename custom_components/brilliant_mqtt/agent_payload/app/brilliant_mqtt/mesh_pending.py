@@ -126,9 +126,9 @@ class MeshPending:
         # bounded per-peripheral registry so MQTT cannot delay expiry.
         self._confirm_tasks: dict[str, asyncio.Task[None]] = {}
         self._publication_tasks: dict[str, asyncio.Task[None]] = {}
-        # Monotonic per-peripheral command counter — NEVER cleared or reused
-        # within a Bridge lifetime, so a stalled bus write from before a
-        # withdraw can never match a generation minted after re-acquisition.
+        # A single serial keeps generations unique across retirement and
+        # reacquisition without retaining a map of every load ever seen.
+        self._serial = 0
         self._generation: dict[str, int] = {}
         self._feedback: dict[str, PendingMeshWrite] = {}
         self._feedback_enabled = True
@@ -147,6 +147,31 @@ class MeshPending:
     @property
     def feedback_view(self) -> Mapping[str, PendingMeshWrite]:
         return MappingProxyType(self._feedback)
+
+    @property
+    def generation_view(self) -> Mapping[str, int]:
+        return MappingProxyType(self._generation)
+
+    def _advance(self, peripheral_id: str) -> int:
+        self._serial += 1
+        self._generation[peripheral_id] = self._serial
+        return self._serial
+
+    def reserve(self, peripheral_id: str) -> None:
+        if peripheral_id not in self._generation:
+            self._advance(peripheral_id)
+
+    def retire(self, peripheral_id: str) -> tuple[asyncio.Task[None], ...]:
+        """Invalidate the binding and hand cancelled work to the cleanup owner."""
+        tasks = tuple(
+            registry[peripheral_id]
+            for registry in (self._confirm_tasks, self._publication_tasks)
+            if peripheral_id in registry
+        )
+        self.drop(peripheral_id)
+        self._generation.pop(peripheral_id, None)
+        self._feedback.pop(peripheral_id, None)
+        return tasks
 
     def generation(self, peripheral_id: str) -> int:
         return self._generation.get(peripheral_id, 0)
@@ -193,7 +218,7 @@ class MeshPending:
             task.cancel()
         self._publication_tasks.clear()
         for peripheral_id in self._generation:
-            self._generation[peripheral_id] += 1
+            self._advance(peripheral_id)
 
     def project(self, peripheral_id: str, fields: dict[str, object]) -> dict[str, object]:
         """Overlay ``state: null`` while a mesh write awaits confirmation.
@@ -228,8 +253,7 @@ class MeshPending:
         must not keep confirming, contradicting, or expiring against a target
         that is no longer wanted.
         """
-        generation = self._generation.get(peripheral_id, 0) + 1
-        self._generation[peripheral_id] = generation
+        generation = self._advance(peripheral_id)
         self.drop(peripheral_id)
         self.set_feedback(
             peripheral_id,
@@ -327,7 +351,11 @@ class MeshPending:
         fully_matched = True
         for name, want in pending.targets.items():
             var = device.variables.get(name)
-            if var is None:
+            # A replayed display snapshot can include cached fields that
+            # weren't present in the native capture carrying this stamp.
+            if var is None or (
+                device.capture_present is not None and name not in device.capture_present
+            ):
                 fully_matched = False
             elif var.value != want:
                 if pending.rpc_unresolved:

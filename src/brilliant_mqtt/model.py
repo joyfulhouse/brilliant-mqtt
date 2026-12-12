@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Literal
 
 
 class DeviceKind(str, Enum):
@@ -94,6 +95,23 @@ class CaptureProvenance:
     captured_at: float | None = field(default=None, compare=False)
 
 
+MESH_CAPACITY = 256
+
+
+@dataclass(frozen=True)
+class MeshInventory:
+    """Bounded membership evidence, separate from coalescible value captures."""
+
+    count: int
+    peripheral_ids: frozenset[str] = frozenset()
+    complete: bool = False
+    provenance: CaptureProvenance | None = None
+    phase: Literal[
+        "push", "begin", "preflight", "complete", "failed", "scoped_read", "slider_read"
+    ] = "push"
+    deleted: bool = False
+
+
 @dataclass
 class BrilliantDevice:
     """Normalized representation of one load/sensor peripheral on a Brilliant panel."""
@@ -106,6 +124,8 @@ class BrilliantDevice:
     variables: dict[str, Variable] = field(default_factory=dict)
     capture_provenance: CaptureProvenance | None = None
     capture_complete: bool = True
+    # A reliable own-PID notification may establish mesh binding authority.
+    capture_binding_reported: bool = False
     capture_present: frozenset[str] | None = None
     capture_unknown: frozenset[str] = frozenset()
     # Notification-wide inventory, captured before per-peripheral callback delivery.

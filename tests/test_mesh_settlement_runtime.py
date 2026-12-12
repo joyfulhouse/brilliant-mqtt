@@ -577,6 +577,10 @@ async def test_reconcile_repairs_routes_from_current_mesh_state(
 
     monkeypatch.setattr(rig.mqtt, "publish", interleave)
     await rig.bridge.reconcile()
+    # ONLINE runs independently of reconcile. Join its interleaved push.
+    owner = rig.bridge._mesh_task("brilliant-mqtt-mesh-availability")
+    if owner is not None:
+        await asyncio.wait_for(asyncio.shield(owner), timeout=2)
     assert pushed
     assert MESH_SET_TOPIC in rig.mqtt.subscriptions
     assert _latest_state(rig)["state"] == "ON"
@@ -606,8 +610,9 @@ async def test_reconnect_during_resubscribe_invalidates_match(
         await _turns(20)
 
 
+@pytest.mark.parametrize("partial", [False, True])
 async def test_timely_success_reduces_post_return_push_before_arming(
-    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, partial: bool
 ) -> None:
     await _accept_native(rig)
     monkeypatch.setattr(bus_mod, "_WRITE_DEADLINE_S", 1)
@@ -622,9 +627,45 @@ async def test_timely_success_reduces_post_return_push_before_arming(
         ticket: AdmissionTicket | None = None,
     ) -> WriteResult:
         result = await write(device_id, peripheral_id, sets, write_class=write_class, ticket=ticket)
-        await _push_on(rig, "1")
+        if partial:
+            other = _RawPeripheral("7", variable_name="signal")
+            other.peripheral_type = 27
+            rig.adapter._dispatch_raw_device(_RawDevice("ble_mesh", {MESH_PID: other}))
+            await _turns(20)
+        else:
+            await _push_on(rig, "1")
         return result
 
     monkeypatch.setattr(rig.adapter, "set_variables", interleave)
     await rig.mqtt.inject(MESH_SET_TOPIC, '{"state":"OFF"}')
-    assert _latest_state(rig)["mesh_write_status"] == "contradicted"
+    assert _latest_state(rig)["mesh_write_status"] == ("pending" if partial else "contradicted")
+
+
+@pytest.mark.parametrize("loss", ["overflow", "withdraw"])
+async def test_detached_receipt_cannot_rearm_reacquired_load(rig: _Rig, loss: str) -> None:
+    prior = rig.bridge._mesh.pending_view[MESH_PID]
+    (native,) = rig.adapter._write_tasks
+    if loss == "overflow":
+        oversized = _RawDevice("ble_mesh", {f"other-{i}": _RawPeripheral() for i in range(257)})
+        rig.adapter._dispatch_raw_device(oversized)
+        assert not rig.bridge.mesh_native_ready()
+        await asyncio.gather(*tuple(rig.bridge._mesh_feedback_tasks), return_exceptions=True)
+    else:
+        await rig.bridge.withdraw()
+    assert MESH_PID not in rig.bridge._mesh.pending_view
+    assert MESH_PID not in rig.bridge._mesh.generation_view
+    assert MESH_SET_TOPIC not in rig.mqtt.subscriptions
+    assert not native.done()
+
+    await rig.bridge.reconcile()
+    assert rig.bridge.mesh_native_ready()
+    assert MESH_SET_TOPIC in rig.mqtt.subscriptions
+    assert rig.bridge._mesh.generation(MESH_PID) > prior.generation
+    assert _latest_state(rig)["mesh_write_status"] == "idle"
+    before = _mesh_states(rig.mqtt)
+    rig.observer.release.set()
+    assert await asyncio.wait_for(asyncio.shield(native), timeout=2) == repr("ok")
+    await _turns(20)
+    assert _mesh_states(rig.mqtt) == before
+    assert MESH_PID not in rig.bridge._mesh.pending_view
+    assert MESH_PID not in rig.bridge._mesh.confirm_tasks_view

@@ -21,7 +21,7 @@ from brilliant_mqtt import heartbeat
 from brilliant_mqtt.bridge import Bridge
 from brilliant_mqtt.config import Settings
 from brilliant_mqtt.heartbeat import BusPhase, write_heartbeat, write_phase
-from brilliant_mqtt.model import BrilliantDevice
+from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance, MeshInventory
 from brilliant_mqtt.retained_topics import RetainedLedgerError
 from tests.fakes import FakeBus, FakeClock, FakeMqtt
 
@@ -54,6 +54,8 @@ class _Bus:
         # the phase/heartbeat mid-handshake.
         self._block_start_until = block_start_until
         self._entered_start = entered_start
+        self._capture_sequence = 0
+        self._mesh_inventory_cbs: list[Callable[[MeshInventory], bool]] = []
 
     def on_reconnect(self, callback: Callable[[], Awaitable[None]]) -> None:
         del callback
@@ -67,6 +69,19 @@ class _Bus:
     ) -> None:
         del callback, coalesce_pushes, want_device
 
+    def on_mesh_inventory(
+        self,
+        callback: Callable[[MeshInventory], bool],
+        *,
+        tracked_ids: Callable[[], frozenset[str]],
+        want_device: Callable[[str], bool],
+        can_write: Callable[[str], bool],
+    ) -> None:
+        def deliver(evidence: MeshInventory) -> bool:
+            return callback(evidence) if want_device("ble_mesh") else True
+
+        self._mesh_inventory_cbs.append(deliver)
+
     async def start(self) -> None:
         self.start_calls += 1
         if self._entered_start is not None:
@@ -78,6 +93,10 @@ class _Bus:
 
     async def get_all(self) -> list[BrilliantDevice]:
         self.read_calls += 1
+        self._capture_sequence += 1
+        boundary = CaptureProvenance(self.capture_generation, self._capture_sequence)
+        for callback in self._mesh_inventory_cbs:
+            callback(MeshInventory(0, provenance=boundary, phase="begin"))
         if self.read_calls == self._block_read_at:
             assert self._entered_read is not None
             assert self._release_read is not None
@@ -85,6 +104,8 @@ class _Bus:
             await self._release_read.wait()
         if self.read_error is not None:
             raise self.read_error
+        for callback in self._mesh_inventory_cbs:
+            callback(MeshInventory(0, complete=True, provenance=boundary, phase="complete"))
         return []
 
     async def shutdown(self) -> None:
@@ -123,6 +144,12 @@ class _Mqtt:
         del callback
 
     def on_message(self, callback: Callable[[str, str, bool], Awaitable[None]]) -> None:
+        del callback
+
+    def acknowledged_qos1_publishes(self) -> int:
+        return 0
+
+    def on_connection_lost(self, callback: Callable[[], None]) -> None:
         del callback
 
     async def subscribe(self, topic: str) -> None:

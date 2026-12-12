@@ -142,6 +142,44 @@ bidirectional control.
   entities regardless of which panel serves them. In-process this is a second
   `Bridge` instance (panel slug `mesh`) gated by an include predicate that
   checks leadership, fed by the same bus adapter subscribed to both devices.
+  A new mesh binding or a change to its type or command capabilities requires
+  a reliable positive report for that peripheral or a complete read. Copied
+  notification entries can refresh an existing binding's names and values,
+  while preserving its type, variable membership, writability and brightness
+  scale. Reports must agree with the frozen peripheral type and field
+  membership; unmarked, duplicate or contradictory reports cannot grant new
+  authority. Retaining an absent field in that binding does not make it a
+  fresh observation for an issued command.
+  The raw mesh inventory is limited to 256 members, including infrastructure
+  without an HA entity. Capacity is checked before inspecting variables or
+  materializing peripheral snapshots. Overflow disables mesh command service
+  and clears its routes, subscriptions and feedback; wired service continues.
+  A routine complete read in a healthy, settled scope blocks new mesh admissions
+  until delivery settles, while existing loads and infrastructure retain native
+  write eligibility and the mesh stays ONLINE. Initial uncertainty, missing or
+  failed complete evidence, missing capture sequence, overflow, generation changes
+  and pending cleanup instead select OFFLINE and block all new native starts,
+  including infrastructure writers such as virtual-slider configuration. Recovery
+  requires a newer non-empty, settled fitting read and local acceptance of the
+  current ONLINE publication; an HA entity is not required for the native fence.
+  Positive per-PID checks still govern entity, route and subscription creation.
+  Already-issued RPCs keep their existing completion, locking and deadline contract.
+  Removal evidence is limited to coherent explicit whole-device deletion.
+  Per-peripheral deletion and missing IDs in complete inventories do not retire
+  loads; inventory-inferred removal is deferred. An empty read never retires
+  loads because the observer mirror can silently freeze or return empty
+  (poc-findings section 8b). It may finish a harmless transient read fence in an
+  already healthy scope, but cannot recover overflow, deletion, missing sequence,
+  cleanup or initial uncertainty. Recovery requires a newer non-empty settled
+  fitting read. Mesh cleanup runs in existing task storage while the shared
+  session can continue panel polling and election work.
+  One Bridge-owned task serializes retained ONLINE/OFFLINE publications and
+  commits only the current decision. Reconcile and poll request publication
+  without joining it; cancelling their callers cannot cancel the publisher.
+  Leadership loss revokes mesh authority immediately and requests background
+  teardown. Reacquisition waits for that teardown to exit, and final session
+  shutdown joins it before adapters close. See
+  [mesh availability ownership](design/mesh-availability-ownership.md).
 - **Scene/mode bridge (opt-in):** when `SCENE_BRIDGE_ENABLED=1`, a
   `SceneBridge` runs on the *same* bus and MQTT sessions (no second adapter):
   it publishes the panel's scene/mode catalogs and execution events under

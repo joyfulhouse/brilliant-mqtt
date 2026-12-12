@@ -19,6 +19,7 @@ Two independent optimizations are proven here:
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -179,7 +180,7 @@ class TestLeadershipTransitionAdmitsFirstPush:
         mqtt = FakeMqtt()
         leader = _Leader(is_leader=False)
 
-        Bridge(
+        bridge = Bridge(
             adapter,
             mqtt,
             "mesh",
@@ -194,7 +195,23 @@ class TestLeadershipTransitionAdmitsFirstPush:
 
         # Leadership acquired: the VERY NEXT push must be admitted and delivered.
         leader.is_leader = True
-        adapter._dispatch_raw_device(_raw_snapshot(_MESH_DEVICE_ID, "leader"))
+        snapshot = _raw_snapshot(_MESH_DEVICE_ID, "leader")
+        # Acquisition now requires a completed fitting read before push admission.
+        adapter._extra_device_ids = (_MESH_DEVICE_ID,)
+        acquisition = _raw_snapshot(_MESH_DEVICE_ID, "acquisition")
+        for peripheral in acquisition.peripherals.values():
+            peripheral.variables["on"].value = "0"
+
+        async def get_device(device_id: str) -> _RawDevice:
+            return acquisition if device_id == _MESH_DEVICE_ID else _RawDevice(device_id, {})
+
+        adapter._obs = SimpleNamespace(get_device=get_device)
+        await bridge.poll_once()
+        counters.normalizations = counters.variables = 0
+        mqtt.published.clear()
+        adapter._dispatch_raw_device(
+            snapshot, reported_peripheral_ids=frozenset(snapshot.peripherals)
+        )
         await asyncio.gather(*adapter._pending_tasks)
 
         assert counters.normalizations == _N_PERIPHERALS
@@ -487,7 +504,10 @@ class TestDeliveryTimeScopeGuard:
         )
 
         # Admitted at dispatch (leader); _dispatch only SCHEDULES the drain.
-        adapter._dispatch_raw_device(_raw_snapshot(_MESH_DEVICE_ID, "leader"))
+        snapshot = _raw_snapshot(_MESH_DEVICE_ID, "leader")
+        adapter._dispatch_raw_device(
+            snapshot, reported_peripheral_ids=frozenset(snapshot.peripherals)
+        )
         # Leadership lost before the scheduled drain delivers to _on_change.
         leader.is_leader = False
         await asyncio.gather(*adapter._pending_tasks)

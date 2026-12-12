@@ -15,6 +15,7 @@ from homeassistant.helpers import data_entry_flow as flow_helpers
 
 from custom_components.brilliant_mqtt.broker import BrokerKind
 from custom_components.brilliant_mqtt.const import (
+    CONF_ALLOW_AARCH64,
     CONF_BROKER_KIND,
     CONF_FEATURE_OVERRIDES,
     CONF_HA_CONTROL_DOMAINS,
@@ -65,7 +66,9 @@ from custom_components.brilliant_mqtt.flow.schemas import (
     broker_advanced_schema,
     broker_schema,
     control_char_errors,
+    experimental_aarch64_schema,
     normalize_broker_input,
+    normalize_experimental_aarch64_input,
     normalize_panel_connect_input,
     normalize_panel_name,
     panel_confirm_schema,
@@ -293,6 +296,66 @@ def test_new_broker_schema_never_serializes_a_supplied_password() -> None:
     encoded = json.dumps(serialized, sort_keys=True)
     assert "IN-PROGRESS-SECRET" not in encoded
     assert SECRET_UNCHANGED not in encoded
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "core-mosquitto",
+        "homeassistant.local.hass.io",
+        "local.hass.io",
+        "a0d7b954-mosquitto.local.hass.io",
+        "127.0.0.1",
+        "localhost",
+        "a0d7b954-mosquitto",
+        "a0d7b954-mosquitto.",
+    ],
+)
+def test_normalize_broker_input_rejects_hosts_panels_cannot_reach(host: str) -> None:
+    with pytest.raises(FlowInputError) as raised:
+        normalize_broker_input(
+            BrokerKind.EXISTING_BROKER,
+            _valid_broker_input(**{CONF_MQTT_HOST: host}),
+        )
+
+    assert dict(raised.value.errors) == {CONF_MQTT_HOST: "broker_host_not_panel_reachable"}
+
+
+@pytest.mark.parametrize("host", ["mqtt-broker", "my-broker", "b0c1d2e3-addon"])
+def test_normalize_broker_input_accepts_hyphenated_lan_names(host: str) -> None:
+    normalized = normalize_broker_input(
+        BrokerKind.EXISTING_BROKER,
+        _valid_broker_input(**{CONF_MQTT_HOST: host}),
+    )
+
+    assert normalized[CONF_MQTT_HOST] == host
+
+
+@pytest.mark.parametrize("kind", [BrokerKind.OFFICIAL_MOSQUITTO, BrokerKind.EXISTING_BROKER])
+@pytest.mark.parametrize("reconfigure", [False, True], ids=["setup", "reconfigure"])
+@pytest.mark.parametrize(
+    "host",
+    [
+        "a0d7b954-mosquitto.lan",
+        " A0D7B954-ESPHome.Example.Test. ",
+        "core-mosquitto.lan",
+    ],
+)
+def test_normalize_broker_input_accepts_dotted_lan_names_with_addon_prefixes(
+    kind: BrokerKind,
+    reconfigure: bool,
+    host: str,
+) -> None:
+    password = SECRET_UNCHANGED if reconfigure else "mqtt-secret"
+    normalized = normalize_broker_input(
+        kind,
+        _valid_broker_input(**{CONF_MQTT_HOST: host, CONF_MQTT_PASSWORD: password}),
+        stored_password="mqtt-secret" if reconfigure else None,
+    )
+
+    assert normalized[CONF_MQTT_HOST] == host.strip().lower()
+    assert normalized[CONF_BROKER_KIND] == kind.value
+    assert normalized[CONF_MQTT_PASSWORD] == "mqtt-secret"
 
 
 def test_normalize_broker_input_flattens_shared_advanced_values() -> None:
@@ -1114,3 +1177,20 @@ def test_panel_feature_overrides_reject_unknown_or_unsafe_values(
     )
     assert dict(raised.value.errors) == {expected_field: expected_error}
     assert repr(value) not in repr(raised.value)
+
+
+def test_experimental_aarch64_schema_defaults_off() -> None:
+    schema = experimental_aarch64_schema()
+    serialized = _serialized(schema)
+    fields = {field["name"]: field for field in serialized}
+    assert set(fields) == {CONF_ALLOW_AARCH64}
+    assert schema({CONF_ALLOW_AARCH64: True}) == {CONF_ALLOW_AARCH64: True}
+
+
+def test_experimental_aarch64_normalization_requires_explicit_true() -> None:
+    assert normalize_experimental_aarch64_input({CONF_ALLOW_AARCH64: True}) is True
+    with pytest.raises(FlowInputError) as raised:
+        normalize_experimental_aarch64_input({CONF_ALLOW_AARCH64: False})
+    assert dict(raised.value.errors) == {CONF_ALLOW_AARCH64: "aarch64_opt_in_required"}
+    with pytest.raises(FlowInputError):
+        normalize_experimental_aarch64_input({})

@@ -52,6 +52,7 @@ CONF_MQTT_TLS_ENABLED = "mqtt_tls_enabled"
 CONF_MQTT_TLS_CA = "mqtt_tls_ca"
 # Voice satellite feature keys.
 CONF_VOICE_ENABLED = "voice_enabled"
+CONF_ALLOW_AARCH64 = "allow_aarch64"
 CONF_VOICE_WAKE_WORD = "voice_wake_word"
 CONF_VOICE_HA_HOST = "voice_ha_host"
 # HA mirror feature keys.
@@ -99,6 +100,8 @@ DATA_HA_MIRROR_RETIRE_VERIFIED = "ha_mirror_retire_verified"
 
 # Options keys + defaults.
 OPT_AUTO_REPAIR = "auto_repair"
+OPT_PLUGINS_ENABLED = "plugins_enabled"
+DEFAULT_PLUGINS_ENABLED = False
 OPT_OFFLINE_GRACE_MINUTES = "offline_grace_minutes"
 OPT_REPAIR_COOLDOWN_MINUTES = "repair_cooldown_minutes"
 OPT_TRUST_HOST_KEY_CHANGES = "trust_host_key_changes"

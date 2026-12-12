@@ -20,11 +20,13 @@ from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
 
 from .broker import BrokerProfile
+from .broker_host import format_broker_endpoint
 from .broker_validation import BrokerValidationResult
 from .const import (
     COMPONENT_BRIDGE,
     COMPONENT_BUS_WATCHDOG,
     COMPONENT_WIFI_WATCHDOG,
+    CONF_ALLOW_AARCH64,
     CONF_COMPONENTS,
     CONF_FEATURE_OVERRIDES,
     CONF_HOST,
@@ -173,11 +175,25 @@ _CORE_COMPONENTS = (
 )
 _PANEL_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _VERSION = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,127}$")
+# Snapshot-stage panel-op codes surfaced as-is because each tells the operator
+# what to do; any other snapshot-stage failure stays the generic snapshot_failed.
+_ACTIONABLE_SNAPSHOT_CODES = frozenset(
+    {"snapshot_probe_failed", "service_crash_looping", "baseline_capture_interrupted"}
+)
 _MAX_JSON_DEPTH = 64
 _MAX_JSON_NODES = 4096
 _PROGRESS_TIMEOUT_SECONDS = 5.0
 RECOVERY_TIMEOUT_SECONDS = 300.0
 INSTALL_LOCK_TIMEOUT_SECONDS = 30.0
+_BROKER_PREFLIGHT_DISCARD_CODES = frozenset(
+    {
+        "broker_connect_failed",
+        "broker_timeout",
+        "broker_unavailable",
+        "broker_connection_rejected",
+    }
+)
+_BROKER_REACHABILITY_CAUSES = frozenset({"ok", "dns", "connection_refused", "timeout", "connect"})
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -192,6 +208,8 @@ class ProvisioningFailureDetail:
     redacted_detail: str
     cleanup_stage: OperationStage | None = None
     cleanup_code: str | None = None
+    broker_endpoint: str = ""
+    connect_cause: str = ""
 
     def __post_init__(self) -> None:
         valid = False
@@ -207,6 +225,10 @@ class ProvisioningFailureDetail:
                 valid = valid and self.cleanup_stage is None and self.cleanup_code is None
             else:
                 OperationError.for_code(self.cleanup_stage, self.cleanup_code)
+            OperationError.for_code(self.stage, self.code).with_connect_context(
+                broker_endpoint=self.broker_endpoint,
+                connect_cause=self.connect_cause,
+            )
         except (TypeError, ValueError):
             valid = False
         if not valid:
@@ -227,6 +249,8 @@ class ProvisioningFailureDetail:
             redacted_detail=error.redacted_detail,
             cleanup_stage=cleanup.stage if cleanup is not None else None,
             cleanup_code=cleanup.code if cleanup is not None else None,
+            broker_endpoint=error.broker_endpoint,
+            connect_cause=error.connect_cause,
         )
 
     def redacted_dict(self) -> dict[str, object]:
@@ -238,6 +262,8 @@ class ProvisioningFailureDetail:
             "summary_key": self.summary_key,
             "documentation_slug": self.documentation_slug,
             "redacted_detail": self.redacted_detail,
+            "broker_endpoint": self.broker_endpoint,
+            "connect_cause": self.connect_cause,
             "cleanup_error": (
                 None
                 if self.cleanup_stage is None
@@ -375,6 +401,7 @@ class PanelInstallRequest:
     feature_overrides: Mapping[str, JsonValue] = field(repr=False)
     hot_poll_seconds: int | None = None
     resync_seconds: int | None = None
+    allow_aarch64: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -388,6 +415,7 @@ class PanelInstallRequest:
             or not isinstance(self.slug, str)
             or _PANEL_SLUG.fullmatch(self.slug) is None
             or self.slug == MESH_PANEL
+            or type(self.allow_aarch64) is not bool
             or type(self.mesh_priority) is not int
             or self.mesh_priority < 0
             or self.mesh_priority > 99
@@ -682,6 +710,18 @@ class ProvisionedPanel:
         )
 
 
+class PanelInspector(Protocol):
+    """Inspect a connected panel; aarch64 is accepted only on explicit opt-in."""
+
+    async def __call__(
+        self,
+        shell: PanelShell,
+        identity: HostIdentity,
+        *,
+        allow_aarch64: bool = False,
+    ) -> PanelFacts: ...
+
+
 class _Journal(Protocol):
     async def async_begin_ownerless_finalize(
         self, expected: RetainedRollback
@@ -826,6 +866,13 @@ class PanelOperations(Protocol):
         staged: StagedRelease,
     ) -> None: ...
 
+    async def probe_broker_reachability(
+        self,
+        shell: PanelShell,
+        host: str,
+        port: int,
+    ) -> str: ...
+
 
 class _HealthObserver(Protocol):
     async def async_subscribe(self) -> None: ...
@@ -871,6 +918,8 @@ class _InstallState:
     journal_phase: ProvisioningPhase | None = None
     failure_code: str = "invalid_provisioning_dependency"
     failure_stage: str = "provisioning"
+    discard_unactivated_baseline: bool = False
+    pending_retained_cleanup: bool = False
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -893,7 +942,7 @@ class PanelProvisioner:
         journal: _Journal,
         identity_fetcher: Callable[[str], Awaitable[HostIdentity]],
         shell_factory: Callable[[str, str, str], PanelShell],
-        inspector: Callable[[PanelShell, HostIdentity], Awaitable[PanelFacts]],
+        inspector: PanelInspector,
         duplicate_fingerprint: Callable[[str], Awaitable[bool]],
         operations: PanelOperations,
         snapshot_to_stored: Callable[[PanelSnapshot], StoredPanelSnapshot],
@@ -996,11 +1045,18 @@ class PanelProvisioner:
             except PanelOpError as error:
                 code = str(error).partition(":")[0]
                 primary = PanelProvisioningError(
-                    "snapshot_probe_failed"
-                    if state.failure_code == "snapshot_failed" and code == "snapshot_probe_failed"
+                    code
+                    if state.failure_code == "snapshot_failed"
+                    and code in _ACTIONABLE_SNAPSHOT_CODES
                     else state.failure_code
                 )
             except OperationError as error:
+                if (
+                    state.failure_code == "preflight_failed"
+                    and state.journal_phase is not None
+                    and error.code in _BROKER_PREFLIGHT_DISCARD_CODES
+                ):
+                    state.discard_unactivated_baseline = True
                 detail = (
                     ProvisioningFailureDetail.from_operation_error(error)
                     if state.failure_code == "preflight_failed"
@@ -1035,7 +1091,10 @@ class PanelProvisioner:
                 )
                 if (
                     compensation.error is not None
-                    and state.journal_phase is ProvisioningPhase.STAGED
+                    and (
+                        state.journal_phase is ProvisioningPhase.STAGED
+                        or state.pending_retained_cleanup
+                    )
                     and cancellation is None
                     and primary is not None
                 ):
@@ -1229,7 +1288,7 @@ class PanelProvisioner:
         await _report(progress, ProvisioningProgressStage.INSPECTING)
         state.failure_code = "inspection_failed"
         state.failure_stage = "inspection"
-        facts = await self._inspector(state.shell, identity)
+        facts = await self._inspector(state.shell, identity, allow_aarch64=request.allow_aarch64)
         if not isinstance(facts, PanelFacts) or facts.fingerprint != identity.fingerprint:
             raise PanelProvisioningError("inspection_failed")
         if await self._duplicate_fingerprint(identity.fingerprint):
@@ -1301,6 +1360,7 @@ class PanelProvisioner:
         assert state.shell is not None
         assert state.transaction_id is not None
         assert state.setup_id is not None
+        await self._async_require_panel_broker_reachability(state, fleet)
         state.failure_code = "progress_failed"
         state.failure_stage = "progress"
         await _report(progress, ProvisioningProgressStage.SNAPSHOTTING)
@@ -1575,9 +1635,95 @@ class PanelProvisioner:
                 )
             )
         await self._operations.cleanup_staged(state.shell, state.staged)
+        if (
+            state.journal_phase is ProvisioningPhase.STAGED
+            and state.discard_unactivated_baseline
+            and await self._async_try_discard_unactivated_baseline(state)
+        ):
+            return
         if state.journal_phase is ProvisioningPhase.STAGED:
             await self._journal.async_complete_cleanup(state.transaction_id)
             state.journal_phase = None
+
+    async def _async_require_panel_broker_reachability(
+        self,
+        state: _InstallState,
+        fleet: FleetConfig,
+    ) -> None:
+        """Fail before a baseline exists when the panel cannot open the broker.
+
+        The full MQTT preflight has to run the staged candidate, and that candidate
+        is journaled first so a crash can be recovered. A read-only DNS/TCP probe
+        does not mutate the panel, so it runs before the baseline is captured.
+        """
+        assert state.shell is not None
+        state.failure_code = "preflight_failed"
+        state.failure_stage = "preflight"
+        cause = "connect"
+        try:
+            cause = await self._operations.probe_broker_reachability(
+                state.shell,
+                fleet.broker.host,
+                fleet.broker.port,
+            )
+        except PanelOpError:
+            cause = "connect"
+        if cause == "ok":
+            return
+        if cause not in _BROKER_REACHABILITY_CAUSES:
+            cause = "connect"
+        code = "broker_timeout" if cause == "timeout" else "broker_connect_failed"
+        raise OperationError.for_code(OperationStage.FLEET_AUTH, code).with_connect_context(
+            broker_endpoint=format_broker_endpoint(fleet.broker.host, fleet.broker.port),
+            connect_cause=cause,
+        )
+
+    async def _async_try_discard_unactivated_baseline(self, state: _InstallState) -> bool:
+        """Drop an armed pre-activation baseline after a broker preflight failure.
+
+        Proof matches the ownerless unactivated discard, including a fresh live
+        snapshot. Drift leaves the armed baseline in place. A later retained
+        finalize or removal failure stays pending so the original broker error
+        still reports cleanup and a fresh-auth retry can finish it.
+        """
+        if (
+            state.shell is None
+            or state.snapshot is None
+            or state.staged is None
+            or state.transaction_id is None
+        ):
+            return False
+        retained = await self._journal.async_retained(state.transaction_id)
+        if retained is None or not retained.ownerless_unactivated_discard_allowed:
+            return False
+        record = await self._journal.async_load()
+        password = ""
+        if isinstance(record, ProvisioningRecord) and record.transaction_id == state.transaction_id:
+            password = record.panel_request.root_password
+        try:
+            await self._async_prove_unactivated_panel(
+                state.shell,
+                retained,
+                password=password,
+            )
+        except (PanelOpError, PanelProvisioningError, ValueError, TypeError):
+            return False
+        state.pending_retained_cleanup = True
+        await self._journal.async_complete_cleanup(state.transaction_id)
+        state.journal_phase = None
+        retained = await self._journal.async_retained(state.transaction_id)
+        if retained is None or not retained.ownerless_unactivated_discard_allowed:
+            state.pending_retained_cleanup = False
+            return True
+        current = await self._journal.async_begin_ownerless_unactivated_discard(retained)
+        await self._operations.finalize_baseline(
+            state.shell,
+            self._snapshot_from_stored(current.record.prior_snapshot),
+        )
+        await self._journal.async_remove_retained(current.record.transaction_id)
+        await self._repair_reporter.async_clear_rollback_failure(current.record.transaction_id)
+        state.pending_retained_cleanup = False
+        return True
 
     async def _async_reopen_compensate_and_close(
         self,
@@ -1613,22 +1759,26 @@ class PanelProvisioner:
         original_code: str,
         compensation: _Settlement,
     ) -> None:
+        retained_cleanup_pending = state.pending_retained_cleanup
         if (
             compensation.error is None
-            or state.journal_phase
-            not in {
-                ProvisioningPhase.STAGED,
-                ProvisioningPhase.ACTIVATION_PENDING,
-                ProvisioningPhase.ACTIVATED,
-                ProvisioningPhase.VERIFYING,
-                ProvisioningPhase.ROLLBACK_PENDING,
-            }
             or state.transaction_id is None
+            or (
+                state.journal_phase
+                not in {
+                    ProvisioningPhase.STAGED,
+                    ProvisioningPhase.ACTIVATION_PENDING,
+                    ProvisioningPhase.ACTIVATED,
+                    ProvisioningPhase.VERIFYING,
+                    ProvisioningPhase.ROLLBACK_PENDING,
+                }
+                and not retained_cleanup_pending
+            )
         ):
             return
         compensation_code = (
             "cleanup_failed"
-            if state.journal_phase is ProvisioningPhase.STAGED
+            if retained_cleanup_pending or state.journal_phase is ProvisioningPhase.STAGED
             else "rollback_failed"
         )
         await _settle(
@@ -2648,6 +2798,7 @@ def _panel_data(
                     else {}
                 ),
                 CONF_PROVISIONING_TRANSACTION_ID: str(transaction_id),
+                **({CONF_ALLOW_AARCH64: True} if request.allow_aarch64 else {}),
             }
         )
     )

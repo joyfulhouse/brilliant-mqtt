@@ -231,6 +231,7 @@ async def _run_session(
     virtual_slider_controller: VirtualSliderController | None = None
     ambilight_controller: AmbilightController | None = None
     mqtt_connected = False
+    closing = False
     phase_marker_failure_logged = False
     try:
         owned_topics = RetainedTopicLedger(
@@ -326,13 +327,16 @@ async def _run_session(
                 if virtual_slider_controller is not None:
                     await virtual_slider_controller.on_mesh_leadership_acquired()
 
+            async def _on_mesh_lose() -> None:
+                await mesh_bridge_instance.request_mesh_withdraw()
+
             leader = MeshLeader(
                 mqtt,
                 settings.panel,
                 settings.mesh_priority,
                 settings.mesh_heartbeat_seconds,
                 on_acquire=_on_mesh_acquire,
-                on_lose=mesh_bridge_instance.withdraw,
+                on_lose=_on_mesh_lose,
             )
 
         scene_bridge = (
@@ -348,6 +352,10 @@ async def _run_session(
                 # instead of normalized and then dropped by the peripheral-id
                 # filter. Admits the own device (never under-admits an execution).
                 want_device=_is_panel_device,
+                # #113: the session's own QoS-1 acknowledgements and drop
+                # signal attribute a poison frame; details go to diag meta.
+                session_signals=mqtt,
+                diagnostics=diagnostics,
             )
             if settings.scene_bridge_enabled
             else None
@@ -356,8 +364,10 @@ async def _run_session(
         async def _reconcile_after_bus_reconnect() -> None:
             # After a bus reconnect, pushes (and the observer's get_all mirror)
             # may have missed changes — re-reconcile to republish the truth.
+            if closing:
+                return
             await panel_bridge.reconcile_after_reconnect()
-            if mesh_bridge is not None and leader is not None and leader.is_leader:
+            if not closing and mesh_bridge is not None and leader is not None and leader.is_leader:
                 await mesh_bridge.reconcile()
 
         bus.on_reconnect(_CoalescingCallback(_reconcile_after_bus_reconnect))
@@ -422,6 +432,9 @@ async def _run_session(
                         owned_topics=owned_topics,
                         want_device=_is_panel_device,
                         is_mesh_leader=lambda: leader is not None and leader.is_leader,
+                        mesh_native_ready=lambda: (
+                            mesh_bridge is not None and mesh_bridge.mesh_native_ready()
+                        ),
                     )
                     await virtual_slider_controller.start()
             except Exception:
@@ -584,6 +597,14 @@ async def _run_session(
                     continue
                 consecutive_resync_failures = 0
                 next_resync = time.monotonic() + settings.resync_seconds
+            if (
+                virtual_slider_controller is not None
+                and mesh_bridge is not None
+                and leader is not None
+                and leader.is_leader
+                and mesh_bridge.mesh_native_ready()
+            ):
+                await virtual_slider_controller.reconcile_mesh_bindings()
     except RetainedLedgerError:
         # The ownership ledger is deliberately fail-closed: publishing retained
         # data without a durable ownership record would make later cleanup
@@ -619,6 +640,7 @@ async def _run_session(
             log.exception("could not publish retained-ledger degraded diagnostic")
         raise
     finally:
+        closing = True
         # Keep "bus" through teardown: both supervisor backoffs are far shorter
         # than stale_after, and the next attempt writes "pre_bus" at entry.
         # Best-effort teardown; consumers stop before the shared adapters, and

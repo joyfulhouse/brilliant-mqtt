@@ -27,7 +27,7 @@
           "mqtt_password": "Broker password"
         },
         "data_description": {
-          "mqtt_host": "Address reachable by both Home Assistant and every Brilliant panel.",
+          "mqtt_host": "LAN IP address or hostname that every Brilliant panel can resolve. Do not use Home Assistant add-on names such as core-mosquitto, names ending in .local.hass.io, localhost, or a0d7b954- names.",
           "mqtt_port": "Usually 1883 without TLS or 8883 with TLS.",
           "mqtt_username": "Broker account used by the Brilliant fleet.",
           "mqtt_password": "Broker password. It is stored securely and is never shown again."
@@ -110,10 +110,10 @@
           "hue_ca_cert": "diyHue CA certificate (PEM)"
         },
         "data_description": {
-          "voice": "Install a Home Assistant voice satellite on this panel (on-panel wake word + microphone + speaker). Speech-to-text, the conversation agent, and text-to-speech all run in your HA Assist pipeline — nothing voice-specific is configured on the panel.",
+          "voice": "Install a Home Assistant voice satellite on this panel (on-panel wake word + microphone + speaker). Speech-to-text, the conversation agent, and text-to-speech all run in your HA Assist pipeline \u2014 nothing voice-specific is configured on the panel.",
           "voice_wake_word": "The on-panel wake word that activates the satellite.",
           "voice_ha_host": "Only needed if the panel cannot resolve your Home Assistant URL's hostname (e.g. a segmented IoT VLAN). Format: hostname=ip, e.g. homeassistant.example=10.0.0.5. Leave blank to use the panel's own DNS.",
-          "wifi_watchdog": "Auto-recovers lost Wi-Fi (reconnect → restart networking → reboot the panel as a last resort).",
+          "wifi_watchdog": "Auto-recovers lost Wi-Fi (reconnect \u2192 restart networking \u2192 reboot the panel as a last resort).",
           "bus_watchdog": "Installs the on-panel daemon that reboots the panel if the Brilliant bus stays wedged for 30+ minutes.",
           "hue_ca": "Installs a periodic timer that re-injects your diyHue CA certificate into the panel's pinned Hue trust bundle, recovering it after an OTA update wipes /data.",
           "hue_ca_cert": "The diyHue bridge's CA certificate, PEM-encoded. Required to enable Hue CA recovery."
@@ -136,7 +136,7 @@
           "ha_control_label": "Home Assistant label selecting entities for the constrained control manifest.",
           "room_overrides": "A JSON object mapping Home Assistant area names to Brilliant room names, for example: \"Office\" mapped to \"Office Bath\".",
           "ha_control_domains": "Only selected supported domains enter the control manifest.",
-          "max_mirrored_entities": "Safety limit for entities in the control manifest (1–200).",
+          "max_mirrored_entities": "Safety limit for entities in the control manifest (1\u2013200).",
           "scene_panel": "Brilliant panel used when a scene or mode service call omits a panel.",
           "scene_actions": "A JSON object of explicitly allowlisted scene actions keyed by panel and scene ID."
         }
@@ -169,7 +169,7 @@
       "unsupported_discovery_prefix": "The configured MQTT discovery prefix is unsupported. Restore a valid Home Assistant discovery prefix and retry.",
       "invalid_broker_profile": "The broker settings are invalid.",
       "broker_validation_failed": "MQTT validation failed unexpectedly. Verify the broker connection and credentials, then retry.",
-      "broker_connect_failed": "Could not connect to the MQTT broker. Verify host, port, routing, and firewall rules.",
+      "broker_connect_failed": "Could not connect to the MQTT broker at {broker_endpoint} ({connect_cause}). Panels need the Home Assistant host's LAN IP or a hostname they can resolve. Check DNS, routing, and firewall rules, then retry.",
       "broker_tls_verification_failed": "The MQTT broker certificate could not be verified. Check the broker certificate and optional public CA chain.",
       "broker_timeout": "The MQTT broker did not respond in time.",
       "broker_authentication_failed": "The MQTT broker rejected these credentials.",
@@ -184,14 +184,15 @@
       "retained_message_timeout": "Retained-message validation timed out. Verify broker retention behavior and routing.",
       "cleanup_failed": "MQTT validation cleanup did not finish. Review broker connectivity before retrying.",
       "operation_failed": "MQTT validation failed. Review the integration documentation and retry.",
-      "cannot_connect": "SSH connection failed — check the host and the root password.",
+      "cannot_connect": "SSH connection failed \u2014 check the host and the root password.",
       "cannot_read_config": "The agent is installed but its configuration could not be read. Try Reconfigure, or remove and re-add the panel.",
       "cannot_apply": "Connected, but writing the new settings to the panel failed. Check the agent and try Repair.",
       "cannot_install": "Connected, but installing the agent on the panel failed. Check the panel and try again.",
       "cannot_install_voice": "The bridge agent installed, but installing the voice satellite failed (its payload may not be downloadable yet, or the panel rejected it). Untick \"Enable voice satellite\" to finish without it, or try again.",
-      "wrong_panel": "That host already runs a different Brilliant panel's agent. Check the IP — applying here would overwrite and restart the wrong panel.",
+      "wrong_panel": "That host already runs a different Brilliant panel's agent. Check the IP \u2014 applying here would overwrite and restart the wrong panel.",
       "host_key_changed": "The panel's SSH host key changed. For a fleet panel, verify the physical replacement and use Replace physical panel for an explicit identity rebind. For a legacy entry, remove and re-add the verified panel to re-pin it. If the change is unexpected, do not continue; check the address and network for impersonation.",
-      "invalid_cadence": "Enter a whole number of seconds within the documented range."
+      "invalid_cadence": "Enter a whole number of seconds within the documented range.",
+      "broker_host_not_panel_reachable": "Panels on the LAN cannot use this broker host. Home Assistant add-on names such as core-mosquitto, names ending in .local.hass.io, a0d7b954- names, and localhost work only inside Home Assistant. Enter the Home Assistant host's LAN IP address or a hostname the panels can resolve, then retry."
     },
     "abort": {
       "already_configured": "A Brilliant MQTT fleet is already configured.",
@@ -346,6 +347,16 @@
           "data": {
             "confirm_discard": "I confirm removal of this unactivated rollback baseline"
           }
+        },
+        "experimental_aarch64": {
+          "title": "Experimental i350 / aarch64 panel",
+          "description": "This panel reports aarch64 (Brilliant i350 / MediaTek). Official support is still armv7l only. Checking the box admits this one panel as an experimental pilot: the agent and watchdogs may be installed, voice is refused, and the i.MX6 Wi-Fi GPIO reset will not run. Leave the box unchecked to abort. Other panels are unchanged. [Open troubleshooting]({documentation_url})",
+          "data": {
+            "allow_aarch64": "Allow experimental aarch64 / i350 support on this panel"
+          },
+          "data_description": {
+            "allow_aarch64": "Default is off. This does not enable aarch64 for the rest of the fleet."
+          }
         }
       },
       "progress": {
@@ -393,7 +404,7 @@
         "unsupported_discovery_prefix": "The Home Assistant MQTT discovery prefix is unsupported. Restore the `homeassistant` discovery prefix and retry. The panel installation was rolled back.",
         "invalid_broker_profile": "The fleet broker settings are invalid.",
         "panel_settings_invalid": "The staged panel MQTT settings are invalid. Review the fleet broker and TLS settings, then retry. The panel installation was rolled back.",
-        "broker_connect_failed": "The panel could not connect to the MQTT broker.",
+        "broker_connect_failed": "The panel could not connect to the MQTT broker at {broker_endpoint} ({connect_cause}). Use the Home Assistant host's LAN IP or a hostname the panel can resolve, then retry.",
         "broker_tls_verification_failed": "The panel could not verify the MQTT broker certificate.",
         "broker_timeout": "The MQTT broker did not respond to the panel in time.",
         "broker_authentication_failed": "The MQTT broker rejected the panel credentials.",
@@ -432,8 +443,11 @@
         "release_selection_conflict": "Some installed components already match. Update differing components individually to preserve their code selection.",
         "baseline_retained_finalize_first": "This panel retains a canary rollback baseline. After sign-off, explicitly finalize that baseline using its transaction name before updating again. See docs/canary-rollback.md.",
         "snapshot_probe_failed": "The panel service snapshot could not be read safely. Wait for restarting services to settle, check panel connectivity, and retry. No candidate was staged.",
+        "service_crash_looping": "The earlier bridge (or a watchdog) kept restarting during the check (crash-looping), so no safe rollback baseline can be taken. No agent code, unit or configuration was changed. Likely causes: missing or changed broker credentials, or an unreachable broker. Restore the old bridge so it stays up. After recovery is settled and retained baselines are finalized after sign-off, an existing HA panel owner can turn off both watchdog switches and use brilliant_mqtt.uninstall, then re-add. Without an HA panel owner, preserve the installation and collect redacted diagnostics; see docs/TROUBLESHOOTING.md. If it was a one-off restart and the service now stays up, simply retry. If the release needed an explicit override, that override was consumed and a retry needs a fresh approval.",
+        "baseline_capture_interrupted": "Baseline capture was interrupted and a rollback baseline may remain on the panel. Preserve any journal and baseline, and follow docs/canary-rollback.md before retrying.",
         "ownerless_recovery_unavailable": "This retained baseline is owned, still in use, or not verified restored. Preserve the journal and baseline. Finish recovery or use the owning panel's canary actions; do not delete private storage to retry.",
-        "ownerless_finalize_reauthentication_required": "Retained baseline cleanup requires fresh authentication. Start Add Brilliant panel again with the panel address and root password, verify its pinned identity, and explicitly confirm cleanup. Interrupted cleanup remains retained."
+        "ownerless_finalize_reauthentication_required": "Retained baseline cleanup requires fresh authentication. Start Add Brilliant panel again with the panel address and root password, verify its pinned identity, and explicitly confirm cleanup. Interrupted cleanup remains retained.",
+        "aarch64_opt_in_required": "Check the box to continue with this experimental i350 / aarch64 panel, or go back to cancel."
       },
       "abort": {
         "already_configured": "Panel `{panel_name}` is already configured.",
@@ -506,7 +520,7 @@
           "mqtt_password": "Broker password"
         },
         "data_description": {
-          "mqtt_host": "Address reachable by Home Assistant and every Brilliant panel.",
+          "mqtt_host": "LAN IP address or hostname that every Brilliant panel can resolve. Do not use Home Assistant add-on names such as core-mosquitto, names ending in .local.hass.io, localhost, or a0d7b954- names.",
           "mqtt_port": "Usually 1883 without TLS or 8883 with TLS.",
           "mqtt_username": "Dedicated MQTT account used by the Brilliant fleet.",
           "mqtt_password": "Leave the masked value unchanged to keep the stored password, or enter a replacement password."
@@ -597,6 +611,16 @@
       "mesh_priorities": {
         "title": "Mesh priority rollout required",
         "description": "Mesh priority changes alter on-panel agent configuration and are available only through a journaled rollout. Direct mutation is intentionally blocked."
+      },
+      "broker_abort_idle_panel_flow": {
+        "title": "Abort idle Add panel flow",
+        "description": "An Add Brilliant panel flow for this fleet is still open, but it has not started provisioning. Closing the dialog does not remove it, so broker changes stay blocked. Abort that idle flow and save this broker change? A flow that has started provisioning is left alone. [Open troubleshooting]({documentation_url})",
+        "data": {
+          "confirm_abort_idle_panel_flow": "Abort the idle Add panel flow"
+        },
+        "data_description": {
+          "confirm_abort_idle_panel_flow": "Required before the idle Add panel flow is aborted and the broker change is saved."
+        }
       }
     },
     "progress": {
@@ -606,7 +630,7 @@
       "invalid_value": "Enter a valid value in the documented format.",
       "invalid_broker_profile": "The MQTT broker profile is invalid. Review every required field and the MQTT broker setup guide, then retry.",
       "broker_validation_failed": "MQTT validation failed unexpectedly. Check the broker connection, credentials, and Home Assistant MQTT status, then retry.",
-      "broker_connect_failed": "Home Assistant could not connect to the MQTT broker. Check the host, port, routing, DNS, and firewall rules, then retry.",
+      "broker_connect_failed": "Home Assistant could not connect to the MQTT broker at {broker_endpoint} ({connect_cause}). Check the host, port, DNS, routing, and firewall rules, then retry.",
       "panel_settings_invalid": "The staged panel MQTT settings are invalid. Review the broker host, TLS, and fleet settings before retrying.",
       "broker_tls_verification_failed": "The MQTT broker certificate could not be verified. Check its hostname, validity, trust chain, and optional public CA certificate before retrying.",
       "broker_timeout": "The MQTT broker did not respond in time. Check broker availability and network routing, then retry.",
@@ -623,20 +647,23 @@
       "discovery_write_timeout": "The MQTT discovery validation write timed out. Check broker routing, listener health, and ACL behavior, then retry.",
       "retained_message_invalid": "The broker did not preserve the validation message correctly. Check that retained messages are enabled and not rewritten, then retry.",
       "retained_message_timeout": "Retained-message validation timed out. Check broker persistence, routing, and ACL behavior, then retry.",
-      "cleanup_failed": "MQTT validation cleanup could not be confirmed. Check broker availability and ACLs before retrying."
+      "cleanup_failed": "MQTT validation cleanup could not be confirmed. Check broker availability and ACLs before retrying.",
+      "broker_host_not_panel_reachable": "Panels on the LAN cannot use this broker host. Home Assistant add-on names such as core-mosquitto, names ending in .local.hass.io, a0d7b954- names, and localhost work only inside Home Assistant. Enter the Home Assistant host's LAN IP address or a hostname the panels can resolve, then retry."
     },
     "abort": {
       "invalid_parent": "The Brilliant MQTT fleet is unavailable or no longer valid. Reload the integration and open its settings again.",
       "invalid_flow_state": "The settings flow lost its validated state. Open Brilliant MQTT settings and retry.",
       "parent_changed": "Fleet settings changed while this form was open. Nothing was saved; open the relevant settings page again.",
       "broker_change_requires_guided_flow": "Installed panels still depend on the current MQTT transport. Nothing was changed. Open the MQTT broker rollout guide before moving the fleet to a different host, port, credentials, or TLS profile.",
-      "broker_change_blocked_by_panel_onboarding": "A panel onboarding or recovery transaction is active or could not be read safely. Nothing was changed. Finish or recover Add Brilliant panel, then retry the broker update.",
       "reconfigure_successful": "The Brilliant MQTT fleet settings were updated successfully.",
       "ha_control_change_requires_agent_rollout": "Changing whether Home Assistant control is enabled also changes on-panel agent configuration. Nothing was changed. Check the guided agent rollout documentation.",
       "fleet_hue_ca_change_requires_agent_rollout": "A panel with Hue CA recovery enabled uses the fleet diyHue CA certificate. Nothing was changed. Disable Hue CA recovery on the affected panels, change the fleet certificate, then enable it again.",
       "no_panels_configured": "Add at least one Brilliant panel before choosing a default scene panel.",
       "mesh_priority_change_requires_agent_rollout": "Changing mesh priorities requires a journaled on-panel agent rollout. Nothing was changed. Check the advanced rollout documentation.",
-      "migration_in_progress": "A Brilliant legacy-to-fleet migration is running or awaiting recovery. Try again once it has finished (see the Brilliant MQTT repair issues)."
+      "migration_in_progress": "A Brilliant legacy-to-fleet migration is running or awaiting recovery. Try again once it has finished (see the Brilliant MQTT repair issues).",
+      "broker_change_blocked_by_active_journal": "A panel provisioning journal is still open. Nothing was changed. Finish or recover Add Brilliant panel, then retry the broker update.",
+      "broker_change_blocked_by_journal_read_error": "Home Assistant could not read the panel provisioning journal. Nothing was changed. Check storage health, then retry the broker update.",
+      "broker_change_blocked_by_add_panel_flow": "An Add panel flow has started provisioning or is not verifiably idle. Nothing was changed. Finish that flow, then retry the broker update. Do not change the broker while provisioning is in progress."
     }
   },
   "services": {

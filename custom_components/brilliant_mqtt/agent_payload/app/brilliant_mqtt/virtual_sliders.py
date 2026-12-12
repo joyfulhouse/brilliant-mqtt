@@ -35,15 +35,15 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import atomic_write_json
 from brilliant_mqtt.discovery import availability_topic, device_block, state_topic
-from brilliant_mqtt.model import BrilliantDevice
+from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance
 from brilliant_mqtt.protocols import (
     BusClient,
     MqttClient,
@@ -57,7 +57,7 @@ from brilliant_mqtt.slider_config import (
 from brilliant_mqtt.slider_config import (
     encode_slider_config as encode_slider_config,
 )
-from brilliant_mqtt.write_admission import Superseded
+from brilliant_mqtt.write_admission import AdmissionTicket, Superseded, WriteCancelled, WriteResult
 
 logger = logging.getLogger(__name__)
 
@@ -304,6 +304,7 @@ class VirtualSliderState:
     event_seq: int = 0
     original_slider_config: str | None = None
     binding_ready: bool = False
+    mesh_deferred: bool = False
 
 
 @dataclass(frozen=True)
@@ -315,6 +316,7 @@ class OrphanedSliderBinding:
     config_var_name: str
     original_slider_config: str
     slider_id: str | None
+    mesh_deferred: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -484,6 +486,11 @@ def _validate_spec_ownership(specs: list[VirtualSliderSpec]) -> None:
         raise ValueError("Virtual sliders must have unique IDs and physical targets")
 
 
+@runtime_checkable
+class _MeshSliderReadback(Protocol):
+    async def get_slider_readback(self, peripheral_id: str) -> BrilliantDevice | None: ...
+
+
 class VirtualSliderController:
     """Manages virtual peripherals, slider bindings, gesture classification, and MQTT entities."""
 
@@ -502,6 +509,7 @@ class VirtualSliderController:
         owned_topics: RetainedTopicLedger | None = None,
         want_device: Callable[[str], bool] | None = None,
         is_mesh_leader: Callable[[], bool] = lambda: True,
+        mesh_native_ready: Callable[[], bool] = lambda: True,
     ) -> None:
         self._bus = bus
         self._mqtt = mqtt
@@ -516,6 +524,7 @@ class VirtualSliderController:
         self._owned_topics = owned_topics
         self._want_device = want_device
         self._is_mesh_leader = is_mesh_leader
+        self._mesh_native_ready = mesh_native_ready
 
         self._states: dict[str, VirtualSliderState] = {}
         self._orphaned_bindings: dict[str, OrphanedSliderBinding] = {}
@@ -673,24 +682,63 @@ class VirtualSliderController:
                 self._last_exec_scene_ts = exec_dev.variables["last_executed_scene_id"].timestamp_ms
                 return
 
-    async def _restore_orphaned_bindings(self) -> None:
+    async def _read_back_binding(
+        self, device_id: str, peripheral_id: str
+    ) -> BrilliantDevice | None:
+        if device_id == "ble_mesh" and isinstance(self._bus, _MeshSliderReadback):
+            return await self._bus.get_slider_readback(peripheral_id)
+        return await self._bus.get_peripheral(device_id, peripheral_id)
+
+    async def _write_binding(
+        self, device_id: str, peripheral_id: str, setting: VarSet
+    ) -> WriteResult | None:
+        """Return None only when mesh admission refused the write before issue."""
+        if device_id != "ble_mesh":
+            return await self._bus.set_variables(device_id, peripheral_id, [setting])
+        ticket = AdmissionTicket()
+        issued = False
+
+        def on_issued(_: CaptureProvenance) -> None:
+            nonlocal issued
+            issued = True
+
+        ticket.set_issue_callback(on_issued)
+        try:
+            return await self._bus.set_variables(device_id, peripheral_id, [setting], ticket=ticket)
+        except WriteCancelled:
+            if issued:
+                raise
+            return None
+
+    async def _restore_orphaned_bindings(self, *, deferred_only: bool = False) -> None:
         """Restore original ``CapTouchSliderConfig`` for sliders removed from config."""
         for sid, orphan in list(self._orphaned_bindings.items()):
+            if deferred_only and (
+                orphan.config_device_id != "ble_mesh" or not orphan.mesh_deferred
+            ):
+                continue
             if orphan.config_device_id == "ble_mesh" and not self._is_mesh_leader():
                 continue
+            if orphan.mesh_deferred:
+                self._orphaned_bindings[sid] = replace(orphan, mesh_deferred=False)
             try:
-                result = await self._bus.set_variables(
+                result = await self._write_binding(
                     orphan.config_device_id,
                     orphan.config_peripheral_id,
-                    [VarSet(orphan.config_var_name, orphan.original_slider_config)],
+                    VarSet(orphan.config_var_name, orphan.original_slider_config),
                 )
+            except WriteCancelled:
+                continue
             except Exception:
                 logger.exception("Failed to restore orphaned slider binding for %s", sid)
+                continue
+            if result is None:
+                self._orphaned_bindings[sid] = replace(orphan, mesh_deferred=True)
                 continue
             if isinstance(result, Superseded):
                 continue
             try:
-                verify_dev = await self._bus.get_peripheral(
+                verify_dev = await self._read_back_binding(
                     orphan.config_device_id, orphan.config_peripheral_id
                 )
             except Exception:
@@ -764,7 +812,7 @@ class VirtualSliderController:
                 await host.start()
                 self._hosts[sid] = host
 
-                st.binding_ready = await self._apply_slider_binding(spec, st.mode)
+                st.binding_ready = bool(await self._apply_slider_binding(spec, st.mode))
                 self._save_state_if_changed()
 
                 await self._publish_discovery(spec)
@@ -781,7 +829,20 @@ class VirtualSliderController:
             st = self._states[sid]
             if spec.config_device_id != "ble_mesh" and st.binding_ready:
                 continue
-            st.binding_ready = await self._apply_slider_binding(spec, st.mode)
+            st.binding_ready = bool(await self._apply_slider_binding(spec, st.mode))
+            await self._publish_state(sid)
+        self._save_state_if_changed()
+
+    async def reconcile_mesh_bindings(self) -> None:
+        """Finish deferred mesh bindings on an existing ready shared pass."""
+        if not self._is_mesh_leader():
+            return
+        await self._restore_orphaned_bindings(deferred_only=True)
+        for sid, spec in self._specs.items():
+            st = self._states[sid]
+            if spec.config_device_id != "ble_mesh" or st.binding_ready or not st.mesh_deferred:
+                continue
+            st.binding_ready = bool(await self._apply_slider_binding(spec, st.mode))
             await self._publish_state(sid)
         self._save_state_if_changed()
 
@@ -801,16 +862,28 @@ class VirtualSliderController:
     # Bus & MQTT Routing
     # ------------------------------------------------------------------
 
-    async def _apply_slider_binding(self, spec: VirtualSliderSpec, mode: SliderMode) -> bool:
-        """Write ``CapTouchSliderConfig`` to the target peripheral after backing up original."""
+    async def _apply_slider_binding(
+        self, spec: VirtualSliderSpec, mode: SliderMode, *, interactive: bool = False
+    ) -> bool | None:
+        """Back up and verify the binding. None means an interactive write was refused."""
         st = self._states[spec.slider_id]
-        if any(
-            orphan.slider_id == spec.slider_id
-            or (orphan.slider_id is None and st.original_slider_config is None)
-            or (orphan.config_device_id, orphan.config_peripheral_id, orphan.config_var_name)
-            == (spec.config_device_id, spec.config_peripheral_id, spec.config_var_name)
+        # Only a standing binding owns a retry, even for a same-mode request.
+        if not interactive:
+            st.mesh_deferred = False
+        blockers = [
+            orphan
             for orphan in self._orphaned_bindings.values()
-        ):
+            if (
+                orphan.slider_id == spec.slider_id
+                or (orphan.slider_id is None and st.original_slider_config is None)
+                or (orphan.config_device_id, orphan.config_peripheral_id, orphan.config_var_name)
+                == (spec.config_device_id, spec.config_peripheral_id, spec.config_var_name)
+            )
+        ]
+        if blockers:
+            # Finish the binding on the same pass that restores its original.
+            if not interactive and spec.config_device_id == "ble_mesh":
+                st.mesh_deferred = all(orphan.mesh_deferred for orphan in blockers)
             logger.warning("Deferring slider binding until pending originals are restored")
             return False
         if spec.config_device_id == "ble_mesh" and not self._is_mesh_leader():
@@ -818,7 +891,7 @@ class VirtualSliderController:
                 "Deferring ble_mesh slider_config binding for %s until mesh leader",
                 spec.slider_id,
             )
-            return False
+            return None if interactive else False
 
         current_b64: str | None = None
         try:
@@ -827,6 +900,19 @@ class VirtualSliderController:
             )
         except Exception:
             current_dev = None
+        else:
+            # During recovery the adapter can withhold the original before
+            # we even reach write admission. Retry the configured backup only.
+            if (
+                current_dev is None
+                and st.original_slider_config is None
+                and not interactive
+                and mode is st.mode
+                and spec.config_device_id == "ble_mesh"
+                and not self._mesh_native_ready()
+            ):
+                st.mesh_deferred = True
+                return False
 
         if current_dev is not None and spec.config_var_name in current_dev.variables:
             current_b64 = current_dev.variables[spec.config_var_name].value
@@ -893,11 +979,13 @@ class VirtualSliderController:
             return True
 
         try:
-            result = await self._bus.set_variables(
+            result = await self._write_binding(
                 spec.config_device_id,
                 spec.config_peripheral_id,
-                [VarSet(spec.config_var_name, target_b64)],
+                VarSet(spec.config_var_name, target_b64),
             )
+        except WriteCancelled:
+            return False
         except Exception:
             logger.exception(
                 "Failed to write %s on %s/%s for slider %s",
@@ -908,6 +996,11 @@ class VirtualSliderController:
             )
             return False
 
+        if result is None:
+            if interactive:
+                return None
+            st.mesh_deferred = True
+            return False
         if isinstance(result, Superseded):
             logger.warning(
                 "slider_config write superseded on %s/%s for slider %s",
@@ -918,7 +1011,7 @@ class VirtualSliderController:
             return False
 
         try:
-            verify_dev = await self._bus.get_peripheral(
+            verify_dev = await self._read_back_binding(
                 spec.config_device_id, spec.config_peripheral_id
             )
         except Exception:
@@ -992,11 +1085,14 @@ class VirtualSliderController:
         new_mode = SliderMode(mode_str)
         st = self._states[slider_id]
         spec = self._specs[slider_id]
-        if not await self._apply_slider_binding(spec, new_mode):
-            st.binding_ready = False
+        applied = await self._apply_slider_binding(spec, new_mode, interactive=True)
+        if not applied:
+            if applied is False:
+                st.binding_ready = False
             await self._publish_state(slider_id)
             return
         st.binding_ready = True
+        st.mesh_deferred = False
         st.mode = new_mode
         self._save_state_if_changed()
         await self._publish_state(slider_id, event=None)
@@ -1438,6 +1534,9 @@ async def restore_all_persisted_slider_bindings(
                     cfg_periph,
                     [VarSet(cfg_var, orig_cfg)],
                 )
+            except WriteCancelled:
+                all_restored = False
+                continue
             except Exception:
                 logger.exception("Failed to restore slider binding for %s", sid)
                 all_restored = False

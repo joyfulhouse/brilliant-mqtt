@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -36,6 +37,7 @@ from custom_components.brilliant_mqtt.const import (
     COMPONENT_HUE_CA,
     COMPONENT_VOICE,
     COMPONENT_WIFI_WATCHDOG,
+    CONF_ALLOW_AARCH64,
     CONF_BROKER_KIND,
     CONF_COMPONENTS,
     CONF_ENTRY_KIND,
@@ -102,6 +104,7 @@ from custom_components.brilliant_mqtt.flow.schemas import (
     BROKER_MENU_OPTIONS,
     SECRET_UNCHANGED,
 )
+from custom_components.brilliant_mqtt.flow.support import PROVISIONING_STARTED_CONTEXT
 from custom_components.brilliant_mqtt.manager import PanelManager
 from custom_components.brilliant_mqtt.panel_health import PanelHealthEvidence
 from custom_components.brilliant_mqtt.panel_inspection import (
@@ -164,6 +167,22 @@ _PANEL_INPUT = {
     CONF_HOST: "office.iot.example",
     CONF_ROOT_PASSWORD: _ROOT_PASSWORD,
 }
+
+
+@pytest.fixture(autouse=True)
+def _close_leftover_subentry_flows(hass: HomeAssistant) -> Iterator[None]:
+    """Drop Add panel flows so idle-timeout timers do not outlive a test."""
+    yield
+    from homeassistant.data_entry_flow import UnknownFlow
+
+    for item in list(hass.config_entries.subentries.async_progress(include_uninitialized=True)):
+        flow_id = item.get("flow_id")
+        if not isinstance(flow_id, str):
+            continue
+        try:
+            hass.config_entries.subentries.async_abort(flow_id)
+        except UnknownFlow:
+            continue
 
 
 @pytest.fixture(autouse=True)
@@ -798,6 +817,41 @@ async def test_user_menu_offers_recommended_and_existing_brokers_equally(
     assert tuple(cast(Iterable[str], result["menu_options"])) == BROKER_MENU_OPTIONS
 
 
+async def test_setup_and_options_reject_addon_internal_broker_host(
+    hass: HomeAssistant,
+) -> None:
+    """Panels cannot resolve Home Assistant's internal add-on DNS name."""
+    setup = await _start_broker_form(hass, BrokerKind.EXISTING_BROKER)
+    rejected = await hass.config_entries.flow.async_configure(
+        setup["flow_id"],
+        {**_BROKER_INPUT, CONF_MQTT_HOST: "core-mosquitto"},
+    )
+
+    assert rejected["type"] is FlowResultType.FORM
+    assert rejected["step_id"] == "broker"
+    assert rejected["errors"] == {CONF_MQTT_HOST: "broker_host_not_panel_reachable"}
+    placeholders = rejected["description_placeholders"]
+    assert placeholders is not None
+    description = placeholders["documentation_url"]
+    assert isinstance(description, str) and description
+
+    entry = _fleet_entry(hass)
+    options = await _start_fleet_broker_options(hass, entry)
+    options_rejected = await hass.config_entries.options.async_configure(
+        options["flow_id"],
+        {
+            **_BROKER_INPUT,
+            CONF_MQTT_HOST: "127.0.0.1",
+            CONF_MQTT_PASSWORD: SECRET_UNCHANGED,
+        },
+    )
+
+    assert options_rejected["type"] is FlowResultType.FORM
+    assert options_rejected["step_id"] == "broker_profile"
+    assert options_rejected["errors"] == {CONF_MQTT_HOST: "broker_host_not_panel_reachable"}
+    assert entry.data[CONF_MQTT_HOST] == "mqtt.iot.example"
+
+
 async def test_official_broker_prefills_editable_local_host_and_port(
     hass: HomeAssistant,
 ) -> None:
@@ -1003,6 +1057,37 @@ async def test_broker_field_error_clears_stale_validation_failure_help(
     }
 
 
+@pytest.mark.parametrize("kind", list(BrokerKind))
+@pytest.mark.parametrize("options", [False, True], ids=["setup", "options"])
+async def test_immediate_mqtt_failure_does_not_replay_broker_submission(
+    hass: HomeAssistant,
+    kind: BrokerKind,
+    options: bool,
+) -> None:
+    """Missing HA MQTT fails before the validator's first suspension."""
+    if options:
+        form = await _start_fleet_broker_options(hass, _fleet_entry(hass), kind)
+    else:
+        form = await _start_broker_form(hass, kind)
+    manager = hass.config_entries.options if options else hass.config_entries.flow
+
+    # Stop a synchronous retry before it can starve even an asyncio timeout.
+    with patch.object(
+        flow_gateway,
+        "_broker_validator",
+        side_effect=[flow_gateway._broker_validator(hass), AssertionError("broker form replayed")],
+    ) as factory:
+        progress = await manager.async_configure(form["flow_id"], _BROKER_INPUT)
+        assert progress["type"] is FlowResultType.SHOW_PROGRESS
+        result = await _drain_progress(manager, form["flow_id"])
+
+    factory.assert_called_once_with(hass)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == form["step_id"]
+    assert result["errors"] == {"base": "ha_mqtt_unavailable"}
+    assert _BROKER_PASSWORD not in repr(result)
+
+
 async def test_broker_progress_task_cannot_be_double_submitted(
     hass: HomeAssistant,
 ) -> None:
@@ -1021,9 +1106,9 @@ async def test_broker_progress_task_cannot_be_double_submitted(
 
     assert first["type"] is FlowResultType.SHOW_PROGRESS
     assert second["type"] is FlowResultType.SHOW_PROGRESS
-    assert len(validator.calls) == 1
     gate.set()
     result = await _drain_progress(hass.config_entries.flow, broker["flow_id"])
+    assert len(validator.calls) == 1
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "fleet_features"
     result = cast(
@@ -1311,8 +1396,14 @@ async def test_panel_connect_fetches_identity_before_password_authentication(
         events.append("authenticated_shell")
         return shell
 
-    async def inspect(candidate_shell: Any, identity: HostIdentity) -> PanelFacts:
+    async def inspect(
+        candidate_shell: Any,
+        identity: HostIdentity,
+        *,
+        allow_aarch64: bool = False,
+    ) -> PanelFacts:
         assert candidate_shell is shell
+        assert allow_aarch64 is False
         assert identity == _identity()
         events.append("inspection")
         return _facts(identity)
@@ -2951,10 +3042,18 @@ async def test_empty_fleet_broker_update_rejects_active_pre_journal_add_flow(
     ) as load_journal:
         result = await hass.config_entries.options.async_configure(options_flow_id)
 
-    assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "broker_change_blocked_by_panel_onboarding"
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "broker_abort_idle_panel_flow"
     assert entry.data == original_data
     load_journal.assert_awaited_once()
+    declined = await hass.config_entries.options.async_configure(
+        options_flow_id,
+        {"confirm_abort_idle_panel_flow": False},
+    )
+    assert declined["type"] is FlowResultType.ABORT
+    assert declined["reason"] == "broker_change_blocked_by_add_panel_flow"
+    assert entry.data == original_data
+    assert hass.config_entries.subentries.async_progress(include_uninitialized=True)
 
 
 async def test_empty_fleet_broker_update_rejects_journal_without_subentry(
@@ -2972,7 +3071,7 @@ async def test_empty_fleet_broker_update_rejects_journal_without_subentry(
         result = await hass.config_entries.options.async_configure(options_flow_id)
 
     assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "broker_change_blocked_by_panel_onboarding"
+    assert result["reason"] == "broker_change_blocked_by_active_journal"
     assert entry.data == original_data
     assert not entry.subentries
 
@@ -2992,7 +3091,7 @@ async def test_empty_fleet_broker_update_fails_closed_when_journal_is_unreadable
         result = await hass.config_entries.options.async_configure(options_flow_id)
 
     assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "broker_change_blocked_by_panel_onboarding"
+    assert result["reason"] == "broker_change_blocked_by_journal_read_error"
     assert entry.data == original_data
 
 
@@ -3028,9 +3127,493 @@ async def test_empty_fleet_broker_update_rechecks_add_flow_after_journal_read(
             finish_journal_read.set()
             result = await asyncio.wait_for(commit_task, timeout=1)
 
-    assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "broker_change_blocked_by_panel_onboarding"
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "broker_abort_idle_panel_flow"
     assert entry.data == original_data
+
+
+async def test_idle_add_panel_flow_can_be_aborted_before_broker_update(
+    hass: HomeAssistant,
+) -> None:
+    entry = _fleet_entry(hass)
+    options_flow_id = await _prepare_fleet_broker_commit(hass, entry)
+    add_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_TYPE_PANEL),
+        context={"source": "user"},
+    )
+    assert add_flow["step_id"] == "panel_connect"
+    with patch.object(ProvisioningJournal, "async_load", AsyncMock(return_value=None)):
+        offered = await hass.config_entries.options.async_configure(options_flow_id)
+        assert offered["step_id"] == "broker_abort_idle_panel_flow"
+        result = await hass.config_entries.options.async_configure(
+            options_flow_id,
+            {"confirm_abort_idle_panel_flow": True},
+        )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_MQTT_HOST] == "replacement-broker.iot.example"
+    assert not hass.config_entries.subentries.async_progress(include_uninitialized=True)
+
+
+@pytest.mark.parametrize("replace_first", [False, True])
+async def test_idle_panel_abort_consent_reprompts_for_added_or_replacement_flow(
+    hass: HomeAssistant,
+    replace_first: bool,
+) -> None:
+    """Consent for the offered flow cannot discard a different user's later form."""
+    entry = _fleet_entry(hass)
+    original_data = dict(entry.data)
+    options_flow_id = await _prepare_fleet_broker_commit(hass, entry)
+    manager = hass.config_entries.subentries
+    first = await manager.async_init(
+        (entry.entry_id, SUBENTRY_TYPE_PANEL), context={"source": "user"}
+    )
+    with patch.object(ProvisioningJournal, "async_load", AsyncMock(return_value=None)):
+        offered = await hass.config_entries.options.async_configure(options_flow_id)
+        assert offered["step_id"] == "broker_abort_idle_panel_flow"
+        if replace_first:
+            manager.async_abort(first["flow_id"])
+        second = await manager.async_init(
+            (entry.entry_id, SUBENTRY_TYPE_PANEL), context={"source": "user"}
+        )
+        result = await hass.config_entries.options.async_configure(
+            options_flow_id, {"confirm_abort_idle_panel_flow": True}
+        )
+
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "broker_abort_idle_panel_flow"
+        assert entry.data == original_data
+        assert second["flow_id"] in manager._progress
+        assert (first["flow_id"] in manager._progress) is (not replace_first)
+
+        confirmed = await hass.config_entries.options.async_configure(
+            options_flow_id, {"confirm_abort_idle_panel_flow": True}
+        )
+
+    assert confirmed["type"] is FlowResultType.ABORT
+    assert confirmed["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_MQTT_HOST] == "replacement-broker.iot.example"
+    assert not manager.async_progress(include_uninitialized=True)
+
+
+@pytest.mark.parametrize(
+    ("blocker", "reason"),
+    [
+        ("busy", "broker_change_blocked_by_add_panel_flow"),
+        ("journal", "broker_change_blocked_by_active_journal"),
+        ("unreadable", "broker_change_blocked_by_journal_read_error"),
+    ],
+)
+async def test_idle_panel_abort_confirmation_rechecks_provisioning_guards(
+    hass: HomeAssistant,
+    blocker: str,
+    reason: str,
+) -> None:
+    entry = _fleet_entry(hass)
+    original_data = dict(entry.data)
+    options_flow_id = await _prepare_fleet_broker_commit(hass, entry)
+    manager = hass.config_entries.subentries
+    add_flow = await manager.async_init(
+        (entry.entry_id, SUBENTRY_TYPE_PANEL), context={"source": "user"}
+    )
+    with patch.object(
+        ProvisioningJournal, "async_load", AsyncMock(return_value=None)
+    ) as load_journal:
+        offered = await hass.config_entries.options.async_configure(options_flow_id)
+        assert offered["step_id"] == "broker_abort_idle_panel_flow"
+        if blocker == "busy":
+            handler = manager._progress[add_flow["flow_id"]]
+            cast(dict[str, Any], handler.context)[PROVISIONING_STARTED_CONTEXT] = True
+        elif blocker == "journal":
+            load_journal.return_value = object()
+        else:
+            load_journal.side_effect = RuntimeError("journal storage unavailable")
+        result = await hass.config_entries.options.async_configure(
+            options_flow_id, {"confirm_abort_idle_panel_flow": True}
+        )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == reason
+    assert entry.data == original_data
+    assert add_flow["flow_id"] in manager._progress
+
+
+async def test_started_add_panel_flow_cannot_be_aborted_for_broker_update(
+    hass: HomeAssistant,
+) -> None:
+    entry = _fleet_entry(hass)
+    original_data = dict(entry.data)
+    options_flow_id = await _prepare_fleet_broker_commit(hass, entry)
+    add_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_TYPE_PANEL),
+        context={"source": "user"},
+    )
+    handler = hass.config_entries.subentries._progress[add_flow["flow_id"]]
+    cast(dict[str, Any], handler.context)[PROVISIONING_STARTED_CONTEXT] = True
+    with patch.object(ProvisioningJournal, "async_load", AsyncMock(return_value=None)):
+        result = await hass.config_entries.options.async_configure(options_flow_id)
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "broker_change_blocked_by_add_panel_flow"
+    assert entry.data == original_data
+    assert hass.config_entries.subentries.async_progress(include_uninitialized=True)
+
+
+async def test_idle_add_panel_flow_expires_before_provisioning(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    monkeypatch.setattr(
+        "custom_components.brilliant_mqtt.flow.onboarding.PANEL_ADD_IDLE_TIMEOUT_SECONDS",
+        30,
+    )
+    entry = _fleet_entry(hass)
+    add_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_TYPE_PANEL),
+        context={"source": "user"},
+    )
+    assert add_flow["step_id"] == "panel_connect"
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+    await hass.async_block_till_done()
+    assert not hass.config_entries.subentries.async_progress(include_uninitialized=True)
+
+
+async def test_idle_add_panel_expiry_callback_runs_on_the_event_loop(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HA must schedule the idle abort on the loop, not its executor."""
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    monkeypatch.setattr(
+        "custom_components.brilliant_mqtt.flow.onboarding.PANEL_ADD_IDLE_TIMEOUT_SECONDS",
+        30,
+    )
+    entry = _fleet_entry(hass)
+    add_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_TYPE_PANEL),
+        context={"source": "user"},
+    )
+    assert add_flow["step_id"] == "panel_connect"
+    loop_thread = threading.get_ident()
+    seen: list[int] = []
+    original = hass.config_entries.subentries.async_abort
+
+    def spy(flow_id: str) -> None:
+        seen.append(threading.get_ident())
+        original(flow_id)
+
+    monkeypatch.setattr(hass.config_entries.subentries, "async_abort", spy)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+    await hass.async_block_till_done()
+
+    assert seen == [loop_thread]
+    assert not hass.config_entries.subentries.async_progress(include_uninitialized=True)
+
+
+async def test_submitted_panel_confirm_stays_busy_while_persistence_is_held(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Broker edits must not abort a confirm that is waiting on parent storage."""
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    monkeypatch.setattr(
+        "custom_components.brilliant_mqtt.flow.onboarding.PANEL_ADD_IDLE_TIMEOUT_SECONDS",
+        30,
+    )
+    entry = _fleet_entry(hass)
+    original_host = entry.data[CONF_MQTT_HOST]
+    confirm = await _start_subentry_confirm(hass, entry)
+    options_flow_id = await _prepare_fleet_broker_commit(hass, entry)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold(
+        _hass: HomeAssistant,
+        _entry: object,
+        *,
+        subentry_id: str | None = None,
+    ) -> None:
+        del subentry_id
+        entered.set()
+        await release.wait()
+
+    provisioner = _FakeProvisioner(_identity(other=True), gate=asyncio.Event())
+    monkeypatch.setattr(flow_gateway, "_async_wait_config_entry_persisted", hold)
+    with patch.object(flow_gateway, "_get_panel_provisioner", return_value=provisioner):
+        configure = asyncio.create_task(
+            hass.config_entries.subentries.async_configure(
+                confirm["flow_id"],
+                {CONF_NAME: "Office"},
+            )
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            handler = hass.config_entries.subentries._progress[confirm["flow_id"]]
+            assert handler.context.get(PROVISIONING_STARTED_CONTEXT) is True
+            async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+            await hass.async_block_till_done()
+            assert confirm["flow_id"] in hass.config_entries.subentries._progress
+            with patch.object(ProvisioningJournal, "async_load", AsyncMock(return_value=None)):
+                blocked = await hass.config_entries.options.async_configure(options_flow_id)
+            assert blocked["type"] is FlowResultType.ABORT
+            assert blocked["reason"] == "broker_change_blocked_by_add_panel_flow"
+            assert entry.data[CONF_MQTT_HOST] == original_host
+        finally:
+            release.set()
+        result = await asyncio.wait_for(configure, timeout=2)
+    assert result["type"] is FlowResultType.SHOW_PROGRESS
+    assert len(provisioner.install_calls) == 1
+    assert entry.data[CONF_MQTT_HOST] == original_host
+    hass.config_entries.subentries.async_abort(confirm["flow_id"])
+    assert provisioner.gate is not None
+    provisioner.gate.set()
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("interaction", ["read", "invalid", "valid"])
+async def test_panel_confirm_refresh_preserves_submission_ownership(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    interaction: str,
+) -> None:
+    """A second client cannot cancel or replace a confirm waiting for storage."""
+    entry = _fleet_entry(hass)
+    manager = hass.config_entries.subentries
+    form = await _start_subentry_confirm(hass, entry)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(*_args: object, **_kwargs: object) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(flow_gateway, "_async_wait_config_entry_persisted", hold)
+    provisioner = _FakeProvisioner(_identity(other=True), gate=asyncio.Event())
+    competing_input = {
+        "read": None,
+        "invalid": {CONF_NAME: ""},
+        "valid": {CONF_NAME: "Other Room"},
+    }[interaction]
+    with patch.object(flow_gateway, "_get_panel_provisioner", return_value=provisioner):
+        submission = asyncio.create_task(
+            manager.async_configure(form["flow_id"], {CONF_NAME: "Office"})
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            competing = asyncio.create_task(
+                manager.async_configure(form["flow_id"], competing_input)
+            )
+            refreshed = await asyncio.wait_for(competing, timeout=1)
+            assert refreshed["type"] is FlowResultType.FORM
+            assert refreshed["step_id"] == "panel_confirm"
+        finally:
+            release.set()
+            result = await asyncio.wait_for(submission, timeout=2)
+            if form["flow_id"] in manager._progress:
+                manager.async_abort(form["flow_id"])
+            assert provisioner.gate is not None
+            provisioner.gate.set()
+            await hass.async_block_till_done()
+        assert result["type"] is FlowResultType.SHOW_PROGRESS
+        assert len(provisioner.install_calls) == 1
+        assert provisioner.install_calls[0][0].display_name == "Office"
+
+
+@pytest.mark.parametrize("storage_failure", [False, True])
+async def test_panel_confirm_unsuccessful_submission_returns_to_idle(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    storage_failure: bool,
+) -> None:
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    monkeypatch.setattr(
+        "custom_components.brilliant_mqtt.flow.onboarding.PANEL_ADD_IDLE_TIMEOUT_SECONDS", 30
+    )
+    entry = _fleet_entry(hass)
+    form = await _start_subentry_confirm(hass, entry)
+    with (
+        patch.object(
+            flow_gateway, "_async_wait_config_entry_persisted", side_effect=OSError("unavailable")
+        ) as persisted,
+        patch.object(flow_gateway, "_get_panel_provisioner") as provisioner,
+    ):
+        result = await hass.config_entries.subentries.async_configure(
+            form["flow_id"], {CONF_NAME: "Office" if storage_failure else ""}
+        )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"]
+    assert persisted.call_count == int(storage_failure)
+    provisioner.assert_not_called()
+    handler = cast(
+        config_flow.PanelSubentryFlow,
+        hass.config_entries.subentries._progress[form["flow_id"]],
+    )
+    assert not handler._provisioning_started()
+    assert handler._idle_unsub is not None
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+    await hass.async_block_till_done()
+    assert form["flow_id"] not in hass.config_entries.subentries._progress
+
+
+@pytest.mark.parametrize("interaction", ["read", "invalid", "valid"])
+@pytest.mark.parametrize("kind", ["discard", "finalize", "recover"])
+async def test_recovery_confirmation_is_busy_before_its_panel_call(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    kind: str,
+    interaction: str,
+) -> None:
+    """Recovery confirmations are not idle while their first panel call is in flight."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold(*_args: object, **_kwargs: object) -> None:
+        entered.set()
+        await release.wait()
+        if kind == "recover":
+            restored = await _restored_ownerless_record(hass)
+            monkeypatch.setattr(ProvisioningJournal, "async_load", AsyncMock(return_value=None))
+            monkeypatch.setattr(
+                ProvisioningJournal, "async_retained_records", AsyncMock(return_value=(restored,))
+            )
+
+    if kind == "discard":
+        retained = replace(
+            await _restored_ownerless_record(hass),
+            state="armed",
+            recovery_deployment_id=None,
+        )
+        monkeypatch.setattr(
+            ProvisioningJournal,
+            "async_retained_records",
+            AsyncMock(return_value=(retained,)),
+        )
+        confirmation = {"confirm_discard": True}
+        method = "async_discard_unactivated_ownerless_baseline"
+    elif kind == "finalize":
+        retained = await _restored_ownerless_record(hass)
+        monkeypatch.setattr(
+            ProvisioningJournal,
+            "async_retained_records",
+            AsyncMock(return_value=(retained,)),
+        )
+        confirmation = {"confirm_finalize": True}
+        method = "async_finalize_ownerless_restored"
+    else:
+        await _stuck_ownerless_journal(hass, tmp_path, monkeypatch)
+        confirmation = {"confirm_recover": True}
+        method = "async_recover_ownerless_journal"
+    entry = _fleet_entry(hass)
+    original_host = entry.data[CONF_MQTT_HOST]
+    form = await _start_subentry_confirm(hass, entry, identity=_identity())
+    handler = cast(
+        config_flow.PanelSubentryFlow,
+        hass.config_entries.subentries._progress[form["flow_id"]],
+    )
+    options_flow_id = await _prepare_fleet_broker_commit(hass, entry)
+    provisioner = SimpleNamespace(
+        async_discard_unactivated_ownerless_baseline=AsyncMock(),
+        async_finalize_ownerless_restored=AsyncMock(),
+        async_recover_ownerless_journal=AsyncMock(),
+    )
+    operation = AsyncMock(side_effect=hold)
+    setattr(provisioner, method, operation)
+    with patch.object(flow_gateway, "_get_panel_provisioner", return_value=provisioner):
+        configure = asyncio.create_task(
+            hass.config_entries.subentries.async_configure(form["flow_id"], confirmation)
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            assert handler.context.get(PROVISIONING_STARTED_CONTEXT) is True
+            with patch.object(ProvisioningJournal, "async_load", AsyncMock(return_value=None)):
+                blocked = await hass.config_entries.options.async_configure(options_flow_id)
+            assert blocked["type"] is FlowResultType.ABORT
+            assert blocked["reason"] == "broker_change_blocked_by_add_panel_flow"
+            assert entry.data[CONF_MQTT_HOST] == original_host
+            competing_input = (
+                None
+                if interaction == "read"
+                else dict.fromkeys(confirmation, interaction == "valid")
+            )
+            refreshed = await asyncio.wait_for(
+                hass.config_entries.subentries.async_configure(form["flow_id"], competing_input),
+                timeout=1,
+            )
+            assert refreshed["type"] is FlowResultType.FORM
+            assert refreshed["step_id"] == form["step_id"]
+            assert handler.context.get(PROVISIONING_STARTED_CONTEXT) is True
+        finally:
+            release.set()
+            try:
+                result = await asyncio.wait_for(configure, timeout=2)
+                idle_rearmed = handler._idle_unsub is not None
+            finally:
+                handler._cancel_idle_timeout()
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == (
+        "panel_finalize_retained" if kind == "recover" else "panel_confirm"
+    )
+    assert not handler._provisioning_started()
+    assert idle_rearmed
+    operation.assert_awaited_once()
+
+
+async def test_aborted_panel_confirm_does_not_install_after_persistence(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A flow removed while storage is flushing must not start provisioning."""
+    entry = _fleet_entry(hass)
+    confirm = await _start_subentry_confirm(hass, entry)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold(
+        _hass: HomeAssistant,
+        _entry: object,
+        *,
+        subentry_id: str | None = None,
+    ) -> None:
+        del subentry_id
+        entered.set()
+        await release.wait()
+
+    provisioner = _FakeProvisioner(_identity(other=True))
+    monkeypatch.setattr(flow_gateway, "_async_wait_config_entry_persisted", hold)
+    configure = asyncio.create_task(
+        hass.config_entries.subentries.async_configure(
+            confirm["flow_id"],
+            {CONF_NAME: "Office"},
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    with patch.object(flow_gateway, "_get_panel_provisioner", return_value=provisioner):
+        hass.config_entries.subentries.async_abort(confirm["flow_id"])
+        release.set()
+        try:
+            await asyncio.wait_for(configure, timeout=2)
+        except Exception:
+            pass
+        await hass.async_block_till_done()
+    assert provisioner.install_calls == []
 
 
 async def test_empty_fleet_broker_update_rechecks_snapshot_after_journal_read(
@@ -3624,12 +4207,130 @@ async def test_panel_address_authenticates_only_after_existing_identity_matches(
         "replacement-office.iot.example",
         original[CONF_ROOT_PASSWORD],
         identity,
+        allow_aarch64=False,
     )
     assert stored.data == {
         **original,
         CONF_HOST: "replacement-office.iot.example",
     }
     assert stored.unique_id == panel.unique_id
+
+
+@pytest.mark.parametrize("step", ["address", "repair_credentials"])
+@pytest.mark.parametrize("consent", [None, False, True], ids=["missing", "off", "on"])
+async def test_aarch64_panel_repair_uses_only_persisted_consent(
+    hass: HomeAssistant, step: str, consent: bool | None
+) -> None:
+    panel = _subentry()
+    entry = _fleet_entry(hass, panel)
+    stored = entry.subentries[panel.subentry_id]
+    if consent is not None:
+        hass.config_entries.async_update_subentry(
+            entry, stored, data={**stored.data, CONF_ALLOW_AARCH64: consent}
+        )
+    original = dict(stored.data)
+    identity = _identity()
+    form = await _start_panel_reconfigure_step(hass, entry, stored, step)
+    user_input = {CONF_HOST: "moved-office.iot.example"}
+    if step == "repair_credentials":
+        user_input[CONF_ROOT_PASSWORD] = "SECRET-repaired-password"
+
+    async def inspect(*_args: object, allow_aarch64: bool = False) -> PanelFacts:
+        if not allow_aarch64:
+            raise PanelCompatibilityError("unsupported_architecture", architecture="aarch64")
+        return replace(_facts(identity), model="i350", architecture="aarch64")
+
+    probe = AsyncMock(side_effect=inspect)
+    with (
+        patch.object(flow_gateway, "async_fetch_host_identity", return_value=identity),
+        patch.object(flow_gateway, "_async_inspect_candidate", probe),
+    ):
+        result = await hass.config_entries.subentries.async_configure(form["flow_id"], user_input)
+
+    if consent is True:
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == "reconfigure_successful"
+        assert stored.data == {**original, **user_input}
+        probe.assert_awaited_once_with(
+            hass,
+            user_input[CONF_HOST],
+            user_input.get(CONF_ROOT_PASSWORD, original[CONF_ROOT_PASSWORD]),
+            identity,
+            allow_aarch64=True,
+        )
+    else:
+        assert result["step_id"] == step
+        assert result["errors"] == {"base": "unsupported_architecture"}
+        assert stored.data == original
+        assert probe.await_count == 1
+        assert probe.await_args is not None
+        assert probe.await_args.kwargs.get("allow_aarch64", False) is False
+    assert "SECRET-repaired-password" not in repr(result)
+
+
+@pytest.mark.parametrize("step", ["address", "repair_credentials"])
+async def test_aarch64_panel_repair_rejects_replacement_before_consent_or_password(
+    hass: HomeAssistant, step: str
+) -> None:
+    panel = _subentry()
+    entry = _fleet_entry(hass, panel)
+    stored = entry.subentries[panel.subentry_id]
+    hass.config_entries.async_update_subentry(
+        entry, stored, data={**stored.data, CONF_ALLOW_AARCH64: True}
+    )
+    original = dict(stored.data)
+    identity = _identity(other=True)
+    form = await _start_panel_reconfigure_step(hass, entry, stored, step)
+    user_input = {CONF_HOST: "replacement-office.iot.example"}
+    if step == "repair_credentials":
+        user_input[CONF_ROOT_PASSWORD] = "SECRET-replacement-password"
+    probe = AsyncMock()
+    with (
+        patch.object(flow_gateway, "async_fetch_host_identity", return_value=identity),
+        patch.object(flow_gateway, "_async_inspect_candidate", probe),
+    ):
+        result = await hass.config_entries.subentries.async_configure(form["flow_id"], user_input)
+    assert result["step_id"] == step
+    assert result["errors"] == {"base": "panel_identity_mismatch"}
+    probe.assert_not_awaited()
+    assert stored.data == original
+
+
+async def test_aarch64_rebind_does_not_inherit_incumbent_consent(
+    hass: HomeAssistant,
+) -> None:
+    panel = _subentry()
+    entry = _fleet_entry(hass, panel)
+    stored = entry.subentries[panel.subentry_id]
+    hass.config_entries.async_update_subentry(
+        entry, stored, data={**stored.data, CONF_ALLOW_AARCH64: True}
+    )
+    original = dict(stored.data)
+    runtime = FleetManager(hass, entry)
+    entry.runtime_data = runtime
+    candidate = _identity(other=True)
+    form = await _start_panel_reconfigure_step(hass, entry, stored, "rebind")
+
+    async def inspect(*_args: object, allow_aarch64: bool = False) -> PanelFacts:
+        if not allow_aarch64:
+            raise PanelCompatibilityError("unsupported_architecture", architecture="aarch64")
+        return replace(_facts(candidate), model="i350", architecture="aarch64")
+
+    probe = AsyncMock(side_effect=inspect)
+    with (
+        patch.object(flow_gateway, "async_fetch_host_identity", return_value=candidate),
+        patch.object(flow_gateway, "_async_inspect_candidate", probe),
+        patch.object(runtime, "async_rebind_panel", AsyncMock()) as rebind,
+    ):
+        result = await hass.config_entries.subentries.async_configure(
+            form["flow_id"],
+            {CONF_HOST: "replacement-panel.iot.example", CONF_ROOT_PASSWORD: _ROOT_PASSWORD},
+        )
+    assert result["step_id"] == "rebind"
+    assert result["errors"] == {"base": "unsupported_architecture"}
+    probe.assert_awaited_once_with(hass, "replacement-panel.iot.example", _ROOT_PASSWORD, candidate)
+    rebind.assert_not_awaited()
+    assert stored.data == original
 
 
 async def test_panel_credential_repair_rechecks_identity_and_never_redisplays_secret(
@@ -3669,6 +4370,7 @@ async def test_panel_credential_repair_rechecks_identity_and_never_redisplays_se
         original[CONF_HOST],
         replacement_password,
         identity,
+        allow_aarch64=False,
     )
     assert stored.data == {
         **original,
@@ -5351,6 +6053,7 @@ async def test_panel_credential_repair_updates_address_and_password_atomically(
         "moved-office.iot.example",
         replacement_password,
         identity,
+        allow_aarch64=False,
     )
     assert stored.data == {
         **original,
@@ -5374,7 +6077,7 @@ async def test_combined_credential_repair_preserves_configuration_on_failure(
     identity = _identity()
     expected = original
 
-    async def inspect(*_args: object) -> PanelFacts:
+    async def inspect(*_args: object, **_kwargs: object) -> PanelFacts:
         nonlocal expected
         if failure == "authentication":
             raise asyncssh.PermissionDenied("SECRET rejected password")
@@ -5427,6 +6130,127 @@ async def _restored_ownerless_record(hass: HomeAssistant) -> RetainedRollback:
     from custom_components.brilliant_mqtt.provisioning_journal import RetainedRollback
 
     return RetainedRollback(record, "restored", "a" * 32)
+
+
+@pytest.mark.parametrize("candidate_kind", ["journal", "restored", "unactivated"])
+async def test_aarch64_ownerless_recovery_preserves_candidate_and_requires_both_consents(
+    hass: HomeAssistant,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    candidate_kind: str,
+) -> None:
+    retained = await _restored_ownerless_record(hass)
+    record = retained.record
+    if candidate_kind == "journal":
+        record = await _stuck_ownerless_journal(hass, tmp_path, monkeypatch)
+    else:
+        if candidate_kind == "unactivated":
+            retained = replace(retained, state="armed", recovery_deployment_id=None)
+        monkeypatch.setattr(
+            ProvisioningJournal, "async_retained_records", AsyncMock(return_value=(retained,))
+        )
+    step, confirmation, operation = {
+        "journal": ("panel_recover_journal", "confirm_recover", "async_recover_ownerless_journal"),
+        "restored": (
+            "panel_finalize_retained",
+            "confirm_finalize",
+            "async_finalize_ownerless_restored",
+        ),
+        "unactivated": (
+            "panel_discard_unactivated",
+            "confirm_discard",
+            "async_discard_unactivated_ownerless_baseline",
+        ),
+    }[candidate_kind]
+    identity = _identity()
+    entry = _fleet_entry(hass)
+    form = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_TYPE_PANEL), context={"source": "user"}
+    )
+
+    async def inspect(*_args: object, allow_aarch64: bool = False) -> PanelFacts:
+        if not allow_aarch64:
+            raise PanelCompatibilityError("unsupported_architecture", architecture="aarch64")
+        return replace(_facts(identity), model="i350", architecture="aarch64")
+
+    async def recover(*_args: object) -> None:
+        monkeypatch.setattr(ProvisioningJournal, "async_load", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            ProvisioningJournal, "async_retained_records", AsyncMock(return_value=(retained,))
+        )
+
+    recover_journal = AsyncMock(side_effect=recover)
+    finalize = AsyncMock()
+    discard = AsyncMock()
+    provisioner = SimpleNamespace(
+        async_recover_ownerless_journal=recover_journal,
+        async_finalize_ownerless_restored=finalize,
+        async_discard_unactivated_ownerless_baseline=discard,
+    )
+    probe = AsyncMock(side_effect=inspect)
+    with (
+        patch.object(flow_gateway, "async_fetch_host_identity", return_value=identity),
+        patch.object(flow_gateway, "_async_inspect_candidate", probe),
+        patch.object(flow_gateway, "_get_panel_provisioner", return_value=provisioner) as factory,
+    ):
+        opt_in = await hass.config_entries.subentries.async_configure(form["flow_id"], _PANEL_INPUT)
+        assert opt_in["step_id"] == "experimental_aarch64"
+        assert _schema_defaults(opt_in)[CONF_ALLOW_AARCH64] is False
+        unchecked = await hass.config_entries.subentries.async_configure(
+            form["flow_id"], {CONF_ALLOW_AARCH64: False}
+        )
+        assert unchecked["step_id"] == "experimental_aarch64"
+        assert unchecked["errors"] == {CONF_ALLOW_AARCH64: "aarch64_opt_in_required"}
+        assert probe.await_count == 1
+        factory.assert_not_called()
+
+        recovery = await hass.config_entries.subentries.async_configure(
+            form["flow_id"], {CONF_ALLOW_AARCH64: True}
+        )
+        assert recovery["step_id"] == step
+        assert str(record.transaction_id) in repr(recovery["description_placeholders"])
+        assert _ROOT_PASSWORD not in repr(recovery)
+        factory.assert_not_called()
+        probe.assert_awaited_with(
+            hass, _PANEL_INPUT[CONF_HOST], _ROOT_PASSWORD, identity, allow_aarch64=True
+        )
+        unchecked = await hass.config_entries.subentries.async_configure(
+            form["flow_id"], {confirmation: False}
+        )
+        assert unchecked["step_id"] == step
+        assert unchecked["errors"] == {"base": "confirmation_required"}
+        factory.assert_not_called()
+        confirmed = await hass.config_entries.subentries.async_configure(
+            form["flow_id"], {confirmation: True}
+        )
+        getattr(provisioner, operation).assert_awaited_once_with(
+            record if candidate_kind == "journal" else retained,
+            _PANEL_INPUT[CONF_HOST],
+            _ROOT_PASSWORD,
+            identity,
+        )
+        factory.assert_called_with(hass, expected_identity=identity)
+        if candidate_kind == "journal":
+            assert confirmed["step_id"] == "panel_finalize_retained"
+            unchecked = await hass.config_entries.subentries.async_configure(
+                form["flow_id"], {"confirm_finalize": False}
+            )
+            assert unchecked["step_id"] == "panel_finalize_retained"
+            finalize.assert_not_awaited()
+            confirmed = await hass.config_entries.subentries.async_configure(
+                form["flow_id"], {"confirm_finalize": True}
+            )
+            finalize.assert_awaited_once_with(
+                retained, _PANEL_INPUT[CONF_HOST], _ROOT_PASSWORD, identity
+            )
+        assert confirmed["step_id"] == "panel_confirm"
+        assert _ROOT_PASSWORD not in repr(confirmed)
+        if candidate_kind != "journal":
+            recover_journal.assert_not_awaited()
+        if candidate_kind != "unactivated":
+            discard.assert_not_awaited()
+        else:
+            finalize.assert_not_awaited()
 
 
 async def test_ownerless_restore_requires_explicit_finalize_confirmation(
