@@ -10,15 +10,22 @@ from tests.test_mesh_capacity_removal import _Rig
 from tests.test_mesh_capacity_removal import capacity_rig as capacity_rig
 
 
-@pytest.mark.parametrize("case", ["unknown", "incoming", "changed_type", "load", "wrong_id"])
+@pytest.mark.parametrize(
+    "case", ["unknown", "incoming", "changed_type", "motion", "admitted_motion", "load", "wrong_id"]
+)
 async def test_healthy_read_withholds_unqualified_slider_snapshots(
     capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     rig = capacity_rig
     assert rig.raw.peripherals is not None
     pid = "switch_config:abc"
-    if case == "changed_type":
+    if case in ("changed_type", "motion"):
         await _install_config(rig)
+    elif case == "admitted_motion":
+        config = _config()
+        config.peripheral_type = 20
+        rig.raw.peripherals[pid] = config
+        await rig.bridge.reconcile()
     elif case == "incoming":
         rig.raw.peripherals[pid] = _config()
     elif case == "load":
@@ -33,7 +40,7 @@ async def test_healthy_read_withholds_unqualified_slider_snapshots(
 
     class Candidate:
         name = "Scoped configuration"
-        peripheral_type = 27 if case == "changed_type" else 20
+        peripheral_type = {"changed_type": 27, "motion": 20}.get(case, 72)
 
         @property
         def variables(self) -> dict[str, _RawVariable]:
@@ -44,6 +51,7 @@ async def test_healthy_read_withholds_unqualified_slider_snapshots(
         return Candidate()
 
     monkeypatch.setattr(rig.harness.observers[0], "get_peripheral", read, raising=False)
+    assert await rig.adapter.get_slider_readback(pid) is None
     devices = await rig.adapter.get_all()
     tracked = rig.bridge._tracked_mesh_ids()
     assert await rig.adapter.get_peripheral("ble_mesh", pid) is None

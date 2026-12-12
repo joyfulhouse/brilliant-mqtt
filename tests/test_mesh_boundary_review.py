@@ -51,7 +51,7 @@ def _request(writer: str) -> tuple[str, list[VarSet], WriteClass]:
 
 def _config() -> _RawPeripheral:
     raw = _load()
-    raw.peripheral_type = 20
+    raw.peripheral_type = 72
     raw.variables = {"slider_config": _RawVariable(encode_slider_config("ble_mesh", "abc"))}
     return raw
 

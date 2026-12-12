@@ -34,7 +34,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -357,19 +357,35 @@ class _SliderClassifier:
         self._sleep = sleep
 
         self._tap_count = 0
+        self._tasks: set[asyncio.Task[None]] = set()
         self._tap_timer: asyncio.Task[None] | None = None
         self._intensity_timer: asyncio.Task[None] | None = None
         self._last_Tap_ts: float = 0.0
         self._last_intensity_ts = float("-inf")
         self._baseline_raw: int = state.raw_intensity
 
-    def cancel(self) -> None:
+    def _start_timer(self, timer: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        task = asyncio.create_task(timer)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def shutdown(self) -> None:
+        """Stop pending timers and any notifications still being published."""
+        tasks = tuple(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def cancel(self, *, preserve_contact: bool = False) -> None:
         """Cancel any pending tap-window or intensity settle timer."""
         if self._tap_timer is not None and not self._tap_timer.done():
             self._tap_timer.cancel()
         self._tap_timer = None
         self._tap_count = 0
-        self._last_intensity_ts = float("-inf")
+        if not preserve_contact:
+            self._last_intensity_ts = float("-inf")
         self.cancel_intensity(self._state.raw_intensity)
 
     def cancel_intensity(self, new_raw: int | None = None) -> None:
@@ -433,13 +449,14 @@ class _SliderClassifier:
 
         if self._tap_timer is not None and not self._tap_timer.done():
             self._tap_timer.cancel()
-        self._tap_timer = asyncio.create_task(self._finalize_tap())
+        self._tap_timer = self._start_timer(self._finalize_tap())
 
     async def _finalize_tap(self) -> None:
         try:
             await self._sleep(self._spec.tap_window_s)
         except asyncio.CancelledError:
             return
+        self._tap_timer = None
         count = self._tap_count
         self._tap_count = 0
         if count <= 0:
@@ -463,7 +480,7 @@ class _SliderClassifier:
         if settle <= 0:
             await self._emit_locked_intensity(raw_val)
         else:
-            self._intensity_timer = asyncio.create_task(self._finalize_intensity(raw_val, settle))
+            self._intensity_timer = self._start_timer(self._finalize_intensity(raw_val, settle))
 
     async def _finalize_intensity(self, raw_val: int, settle: float) -> None:
         try:
@@ -497,6 +514,8 @@ class _SliderClassifier:
             elif abs(delta) >= self._spec.step_delta_threshold:
                 event = f"step_{st.step}"
                 self._baseline_raw = raw_val
+        if self._intensity_timer is asyncio.current_task():
+            self._intensity_timer = None
         st.last_event = event
         st.event_seq += 1
         await self._on_classified(event)
@@ -851,7 +870,7 @@ class VirtualSliderController:
                     var_name: str, val: Any, _clf: _SliderClassifier = classifier, _sid: str = sid
                 ) -> None:
                     # Firmware can replay cached values during host.start().
-                    if _sid in self._hosts:
+                    if _sid in self._hosts and self._classifiers.get(_sid) is _clf:
                         await _clf.handle_virtual_var_set(var_name, val)
 
                 host = self._host_factory(vspec, _on_ext_set)
@@ -897,9 +916,10 @@ class VirtualSliderController:
 
     async def shutdown(self) -> None:
         """Cancel timers and shut down hosted virtual peripherals."""
-        for clf in self._classifiers.values():
-            clf.cancel()
+        classifiers = tuple(self._classifiers.values())
         self._classifiers.clear()
+        for clf in classifiers:
+            await clf.shutdown()
         for host in self._hosts.values():
             try:
                 await host.shutdown()
@@ -1096,7 +1116,9 @@ class VirtualSliderController:
         var = device.variables.get("last_executed_scene_id")
         if var is None or not var.value:
             return
-        if var.timestamp_ms is None or var.timestamp_ms == self._last_exec_scene_ts:
+        if var.timestamp_ms is None or (
+            self._last_exec_scene_ts is not None and var.timestamp_ms <= self._last_exec_scene_ts
+        ):
             return
         self._last_exec_scene_ts = var.timestamp_ms
 
@@ -1104,7 +1126,7 @@ class VirtualSliderController:
         for sid, spec in self._specs.items():
             if scene_id in (spec.scene_single_tap, spec.scene_double_tap) and scene_id:
                 clf = self._classifiers.get(sid)
-                if clf is not None:
+                if clf is not None and sid in self._hosts:
                     await clf.handle_scene_executed(scene_id)
 
     async def on_mqtt_command(self, topic: str, payload: str) -> None:
@@ -1140,13 +1162,17 @@ class VirtualSliderController:
                 st.binding_ready = False
             await self._publish_state(slider_id)
             return
+        if st.binding_ready and st.mode is new_mode:
+            await self._publish_state(slider_id)
+            return
+        preserve_contact = SliderMode.PASSTHROUGH not in (st.mode, new_mode)
         st.binding_ready = True
         st.mesh_deferred = False
         st.mode = new_mode
         st.set_position(spec, st.raw_intensity)
         classifier = self._classifiers.get(slider_id)
         if classifier is not None:
-            classifier.cancel()
+            classifier.cancel(preserve_contact=preserve_contact)
         host = self._hosts.get(slider_id)
         if host is not None and new_mode is not SliderMode.PASSTHROUGH:
             await host.set_variable("on", 1)

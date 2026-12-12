@@ -36,7 +36,7 @@ async def _run_slider_session(
     members = {"load": load}
     if mesh_config is not None:
         config = _RawPeripheral(mesh_config, "slider_config")
-        config.peripheral_type = 20
+        config.peripheral_type = 72
         members["switch_config:abc"] = config
     raw = _RawDevice("ble_mesh", members)
 

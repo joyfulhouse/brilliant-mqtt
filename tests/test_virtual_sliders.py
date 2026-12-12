@@ -694,6 +694,20 @@ class TestVirtualSliderController:
                 kind=DeviceKind.UNKNOWN,
                 variables={
                     "last_executed_scene_id": Variable(
+                        "last_executed_scene_id", "scene-2tap", timestamp_ms=499
+                    )
+                },
+            )
+        )
+        await ctrl.on_bus_device_change(exec_dev_initial)
+        await ctrl.on_bus_device_change(
+            BrilliantDevice(
+                device_id=PANEL_DEV_ID,
+                peripheral_id="execution_peripheral",
+                name="Execution",
+                kind=DeviceKind.UNKNOWN,
+                variables={
+                    "last_executed_scene_id": Variable(
                         "last_executed_scene_id", "scene-1tap", timestamp_ms=None
                     )
                 },
@@ -1539,6 +1553,94 @@ class _InputRig(_RecoveryRig):
 
 
 _INPUT_TOPIC = "brilliant/test/virtual_slider/fan/"
+
+
+async def test_same_mode_feedback_keeps_taps_and_pending_gesture(tmp_path: Path) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("gesture_50")
+    await rig.host.simulate_bus_write("on", 0)
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_mode", "gesture_50")
+    await rig.host.simulate_bus_write("on", 1)
+    await rig.sleep.release_all()
+    await rig.host.simulate_bus_write("intensity", 900)
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_mode", "gesture_50")
+    await rig.sleep.release_all()
+    assert [event["event_type"] for event in rig.events()] == ["double_tap", "swipe_up"]
+    assert rig.host.variables["intensity"] == 500
+    await ctrl.shutdown()
+
+
+async def test_virtual_mode_change_preserves_bottom_contact_guard(tmp_path: Path) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("gesture_50")
+    await rig.host.simulate_bus_write("intensity", 190)
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_mode", "stepped")
+    await rig.host.simulate_bus_write("on", 0)
+    await rig.host.simulate_bus_write("on", 1)
+    await rig.sleep.release_all()
+    assert [event["event_type"] for event in rig.events()] == ["step_1"]
+    assert rig.host.variables["intensity"] == 100
+    assert ctrl.state_for("fan").is_on
+    await ctrl.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("variable", "first", "second", "expected"),
+    [
+        ("on", 0, 1, ["single_tap", "single_tap"]),
+        ("intensity", 110, 910, ["swipe_down", "swipe_up"]),
+    ],
+)
+async def test_new_input_does_not_cancel_classified_event_in_flight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    first: int,
+    second: int,
+    expected: list[str],
+) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("gesture_50")
+    release = asyncio.Event()
+    publish = rig.mqtt.publish
+
+    async def block_first(topic: str, payload: str, retain: bool = False) -> None:
+        await publish(topic, payload, retain)
+        if retain and json.loads(payload)["event_seq"] == 1:
+            await release.wait()
+
+    monkeypatch.setattr(rig.mqtt, "publish", block_first)
+    await rig.host.simulate_bus_write(variable, first)
+    await rig.sleep.release_all()
+    assert ctrl.state_for("fan").event_seq == 1 and not rig.events()
+    rig.clock.advance(1)
+    await rig.host.simulate_bus_write(variable, second)
+    release.set()
+    await rig.sleep.release_all()
+    assert [event["event_type"] for event in rig.events()] == expected
+    assert [event["seq"] for event in rig.events()] == [1, 2]
+    await ctrl.shutdown()
+
+
+async def test_shutdown_joins_in_flight_spring_back_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("gesture_50")
+    stopped = asyncio.Event()
+
+    async def block(topic: str, payload: str, retain: bool = False) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(rig.mqtt, "publish", block)
+    await rig.host.simulate_bus_write("intensity", 880)
+    await rig.sleep.release_all()
+    assert rig.host.variables["intensity"] == 500
+    await ctrl.shutdown()
+    assert stopped.is_set()
 
 
 async def test_live_modes_migrate_legacy_cancel_timers_and_restore(tmp_path: Path) -> None:
