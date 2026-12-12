@@ -104,7 +104,9 @@ class MeshPending:
         republish: Callable[[str, bool], Awaitable[None]],
         echo: Callable[[str, list[VarSet]], Awaitable[None]],
         before_feedback_change: Callable[[str], None],
+        source_generation: Callable[[], int | None] = lambda: None,
     ) -> None:
+        self._source_generation = source_generation
         self._clock = clock
         self._wall_clock = wall_clock
         self._sleep = sleep
@@ -470,8 +472,16 @@ class MeshPending:
             self.release_confirm_task(peripheral_id)
             return
         del self._pending[peripheral_id]
+        # The adapter advances synchronously, before resubscribe or reconcile.
+        generation = self._source_generation()
+        capture = pending.last_capture
         if (
             pending.last_observed_at is None
+            or (
+                generation is not None
+                and capture is not None
+                and capture.source_generation != generation
+            )
             or (self._clock() - pending.last_observed_at) > MESH_CONFIRM_MAX_OBSERVATION_AGE_S
         ):
             logger.warning(

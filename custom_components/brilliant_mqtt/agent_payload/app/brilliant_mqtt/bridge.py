@@ -281,6 +281,7 @@ class Bridge:
             ),
             echo=lambda peripheral_id, sets: self._echo_state(peripheral_id, sets),
             before_feedback_change=self._revoke_mesh_publications,
+            source_generation=lambda: getattr(self._bus, "capture_generation", None),
         )
         # Only the feedback publications, NOT the confirm timers.
         self._mesh_feedback_tasks: dict[asyncio.Task[None], str] = {}
@@ -575,11 +576,14 @@ class Bridge:
                     continue
                 device = current
             else:
-                if self._stale_mesh_capture(device):
-                    continue
-                observed = self._derived(device)
-                device = self._remember_native_observation(observed)
-                self._mesh.observe(device)
+                if not self._stale_mesh_capture(device):
+                    observed = self._derived(device)
+                    device = self._remember_native_observation(observed)
+                    self._mesh.observe(device)
+                else:
+                    # A push can win during availability. It does not repair discovery.
+                    device = self._devices[device.peripheral_id]
+                    descriptors = entities_for(device, self._panel)
                 for descriptor in descriptors:
                     await self._async_publish_retained(
                         config_topic(descriptor),
@@ -588,6 +592,12 @@ class Bridge:
                     if not self._feedback_alive(lifecycle):
                         return
 
+            if self._panel == _MESH_PANEL:
+                # Discovery awaited the broker. Publish only the latest owned snapshot.
+                latest = self._devices.get(device.peripheral_id)
+                if latest is None or not self._mesh.feedback_enabled:
+                    continue
+                device = latest
             n_devices += 1
             n_entities += len(descriptors)
 
@@ -1517,6 +1527,12 @@ class Bridge:
         )
         if pending is None:
             return
+        if pending.accepted_at is not None:
+            # A push may have arrived after native acceptance but before the
+            # waiter resumed. observe checks the native capture boundary.
+            latest = self._devices.get(peripheral_id)
+            if latest is not None and latest.capture_provenance is not None:
+                self._mesh.observe(latest)
         if rpc_unresolved and carrier.ticket is not None:
             ticket = carrier.ticket
             ticket.set_settle_callback(

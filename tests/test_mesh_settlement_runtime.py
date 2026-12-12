@@ -13,7 +13,9 @@ from brilliant_mqtt import bus as bus_mod
 from brilliant_mqtt import mesh_pending
 from brilliant_mqtt.bridge import Bridge
 from brilliant_mqtt.bus import RpcBusAdapter
+from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.model import BrilliantDevice
+from brilliant_mqtt.write_admission import AdmissionTicket, WriteClass, WriteResult
 from tests.fakes import FakeClock, FakeSleeper, _GatedRpcObserver, _RawDevice, _RawPeripheral
 from tests.test_bridge import (
     MESH_PID,
@@ -553,3 +555,76 @@ async def test_old_source_capture_cannot_contradict_new_acceptance(rig: _Rig) ->
     await rig.sleeper.release_all()
     await _turns(20)
     assert _latest_state(rig)["state"] == "OFF"
+
+
+@pytest.mark.parametrize("discovery", [True, False])
+async def test_reconcile_repairs_routes_from_current_mesh_state(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, discovery: bool
+) -> None:
+    await _accept_native(rig)
+    if not discovery:
+        await rig.bridge.withdraw()
+    _set_on(rig, "0")
+    publish = rig.mqtt.publish
+    pushed = False
+
+    async def interleave(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
+        nonlocal pushed
+        if not pushed and (topic.endswith("/config") if discovery else payload == "online"):
+            pushed = True
+            await _push_on(rig, "1")
+        await publish(topic, payload, retain, qos)
+
+    monkeypatch.setattr(rig.mqtt, "publish", interleave)
+    await rig.bridge.reconcile()
+    assert pushed
+    assert MESH_SET_TOPIC in rig.mqtt.subscriptions
+    assert _latest_state(rig)["state"] == "ON"
+    if discovery:
+        assert _latest_state(rig)["mesh_write_status"] == "contradicted"
+
+
+async def test_reconnect_during_resubscribe_invalidates_match(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _accept_native(rig)
+    rig.clock.advance(75)
+    await _push_on(rig, "0")
+    _set_on(rig, "1")
+    gate = asyncio.Event()
+    monkeypatch.setattr(rig.adapter, "_resubscribe", gate.wait)
+    rig.adapter.on_reconnect(rig.bridge.reconcile)
+    rig.adapter._on_proc_reconnect()
+    try:
+        rig.clock.advance(5)
+        await rig.sleeper.release_all()
+        await _turns(20)
+        assert _latest_state(rig)["state"] is None
+        assert _latest_state(rig)["mesh_write_status"] == "unconfirmed"
+    finally:
+        gate.set()
+        await _turns(20)
+
+
+async def test_timely_success_reduces_post_return_push_before_arming(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _accept_native(rig)
+    monkeypatch.setattr(bus_mod, "_WRITE_DEADLINE_S", 1)
+    write = rig.adapter.set_variables
+
+    async def interleave(
+        device_id: str,
+        peripheral_id: str,
+        sets: list[VarSet],
+        *,
+        write_class: WriteClass = WriteClass.INTERACTIVE_FIFO,
+        ticket: AdmissionTicket | None = None,
+    ) -> WriteResult:
+        result = await write(device_id, peripheral_id, sets, write_class=write_class, ticket=ticket)
+        await _push_on(rig, "1")
+        return result
+
+    monkeypatch.setattr(rig.adapter, "set_variables", interleave)
+    await rig.mqtt.inject(MESH_SET_TOPIC, '{"state":"OFF"}')
+    assert _latest_state(rig)["mesh_write_status"] == "contradicted"
