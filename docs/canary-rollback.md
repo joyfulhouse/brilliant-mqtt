@@ -419,6 +419,11 @@ and digests, and compares the read-only probe to admission. MQTT availability
 cannot commit a deployment. The observer requires matching panel, version and
 fresh deployment ID, and a generation check must still succeed before commit.
 
+On a legacy entry with automatic host-key trust enabled, a successful re-pin
+saves the rotated key and ends the pending update with `update_owner_changed`.
+Verify the physical panel, address and new fingerprint independently before
+requesting another update. The new request must bind to the new pin.
+
 The private per-owner HA file under `.storage/brilliant_mqtt.update.*` records the
 request, candidate, audit ID, consumed attempts, deadline and stage. A verified
 write precedes dispatch. Restart never restores permission to send an update.
@@ -433,6 +438,29 @@ release records and any retained baseline. There is no automatic audit reset.
 For `update_state_failed`, resolve HA storage integrity first. Runtime panel
 diagnostics report stage, attempt, scheduled retry and classified failure.
 
+### Reconciling a publishing record
+
+1. Suspend deployment automation, stop HA and back up its private storage.
+   Locate the exact `brilliant_mqtt.update.<sha256 of owner>` file by matching
+   both `owner` and `panel` inside it. Record the request ID, audit ID and
+   candidate identities. Leave other owners' files untouched.
+2. Verify the panel identity and establish that writers and pending service
+   jobs have settled. Check the provisioning journal, retained baseline and
+   installed identities. Resolve any outstanding recovery first. In
+   `/var/brilliant-mqtt/.release-identities/`, inspect
+   `override-<audit>.json` or `auto-admit-<audit>.json`. Compare the
+   transaction, panel, components and candidate digests against the request.
+   Admission alone cannot confirm deployment. Preserve the panel record.
+3. If the record is missing, require independent evidence that publication
+   failed before dispatch or that no delayed writer can still publish and
+   the incumbent is unchanged. If evidence conflicts or settlement, ownership
+   or the installed state is uncertain, keep the block and investigate.
+4. After an operator records the reconciled outcome, with HA still stopped,
+   move only the matching HA intent file into a private archive outside
+   `.storage` under its request ID. Retain the evidence and resolution
+   together. Leave the journal and baseline intact. Start HA and request a
+   fresh update with a new transaction and any required new approval.
+
 ### Panel exclusion
 
 Both SSH adapters run each command and external SFTP server under the same
@@ -441,15 +469,26 @@ Linux `flock` for at most five seconds of acquisition time. The descriptor
 remains held while the child runs, including through a lost channel. A new
 session observes the current generation under lock. Each dispatch must match it
 under that same lock and publishes BUSY before launching a child in a separate
-session. Only a settled child can publish its randomly chosen successor. A stale
-or delayed dispatch fails before the child runs. The local sender consumes its
+session. The supervisor alone holds the lock. It acts as a Linux child subreaper
+and waits for the shell and all descendants, including background jobs, before
+publishing the next generation. A stale or delayed dispatch fails before the
+child runs. The local sender consumes its
 token even on timeout. Recovery can only advance after acquiring the same lock
 and matching the current generation. A timeout never authorizes lock-breaking.
 
-If the supervisor dies or the child is signalled, BUSY can survive until a panel
-restart. Preserve all evidence, investigate outstanding service jobs and seek
-operator recovery. Never delete or replace the lock directory. The panel's
-volatile run directory resets at boot, with the kernel boot ID as the initial
+SIGHUP and closed session pipes allow the command to finish. The supervisor
+drains stdout and stderr in bounded chunks even after a write to SSH fails.
+An explicit SIGTERM delivered to the supervisor requests termination of the
+child process group. A surviving descendant still blocks recovery. After an
+interruption or shell status of 128 or higher, the supervisor publishes a fresh
+generation unknown to the interrupted session. Its queued rollback cannot run.
+A new session must observe the generation and follow journal recovery.
+
+If the supervisor dies before settlement, BUSY can survive until a panel
+restart. HA reports a refused reboot as failed. Preserve all evidence, check
+outstanding jobs and arrange a supervised manual restart outside HA if needed.
+Never delete or replace the lock directory. The panel's volatile run directory
+resets at boot, with the kernel boot ID as the initial
 generation. HA still requires journal reconciliation. A session close alone
 does not establish settlement. Older integrations, direct administrative shell
 commands and independently queued systemd jobs are outside this protocol.
@@ -457,12 +496,15 @@ Do not mix writers during a rollout.
 
 ### Validation boundary
 
-Off-device tests exercise a real delayed swap, a live-session timeout model,
-SIGHUP, a stale dispatch after restore, interrupted publication, persistence
-failure, and cancellation. No live pilot evidence is recorded here. Before
-rollout, qualify the external SFTP server path and session teardown, Python and
-flock support, CPU, peak memory, free space, command latency, pending systemd
-jobs and reboot recovery on the designated pilot. Exercise intermittent SSH at
+Off-device tests exercise a real delayed swap, closed pipes with SIGHUP,
+SIGTERM, orphaned descendants, stale dispatch after restore, interrupted
+publication, persistence failure and cancellation. An AsyncSSH socket-pair
+test exercises a minimal SFTP v3 handshake. No live pilot evidence is recorded
+here. Before rollout, qualify the panel sshd's signal delivery, external SFTP
+server path and session teardown, volatile `/run`, Python threading and
+`ctypes`, Linux `PR_SET_CHILD_SUBREAPER` and flock support, CPU, peak memory,
+free space, command latency, pending systemd jobs and reboot recovery on the
+designated pilot. Exercise intermittent SSH at
 capture, transfer, restart and health verification. Record the pilot evidence
 separately, including the journal and verified restoration outcome. Network
 root-cause investigation remains independent.

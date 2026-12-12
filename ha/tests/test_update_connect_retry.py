@@ -25,6 +25,7 @@ from custom_components.brilliant_mqtt import manager as manager_module
 from custom_components.brilliant_mqtt import panel_ops
 from custom_components.brilliant_mqtt.const import (
     CONF_HOST,
+    DATA_SSH_HOST_KEY,
     DOMAIN,
     OPT_TRUST_HOST_KEY_CHANGES,
 )
@@ -320,6 +321,27 @@ async def test_host_key_mismatch_is_not_retried(
     assert shells.connects == [1]
     assert clock.sleeps == []
     assert spies.admissions == 0
+
+
+async def test_opt_in_repin_requires_new_update_before_any_panel_command(
+    hass: HomeAssistant,
+    payload_dir: Path,
+    clock: _Clock,
+    spies: _Spies,
+    shells: _Shells,
+) -> None:
+    shells.scripted.extend(
+        [
+            FakeShell(connect_error=asyncssh.HostKeyNotVerifiable("changed")),
+            FakeShell(pinned="ssh-ed25519 ROTATED"),
+        ]
+    )
+    manager = _manager(hass, options={OPT_TRUST_HOST_KEY_CHANGES: True})
+    with pytest.raises(HomeAssistantError) as raised:
+        await manager.async_update_agent()
+    assert "update_owner_changed" in str(raised.value.translation_placeholders)
+    assert manager.store.data[DATA_SSH_HOST_KEY] == "ssh-ed25519 ROTATED"
+    assert not shells.mutated and not clock.sleeps and not spies.admissions
 
 
 async def test_transient_failure_during_opt_in_repin_is_not_retried(

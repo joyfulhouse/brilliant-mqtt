@@ -704,6 +704,7 @@ def test_fleet_hue_ca_default_rejects_anything_but_a_public_chain(value: object)
         ({CONF_HUE_CA_CERT: 7}, _HUE_CA, _HUE_CA),
         ({}, "", ""),
     ],
+    ids=["missing", "empty", "whitespace", "override", "panel-only", "invalid", "neither"],
 )
 def test_effective_hue_ca_prefers_explicit_panel_override_then_fleet_default(
     overrides: dict[str, object],

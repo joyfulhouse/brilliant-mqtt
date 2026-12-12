@@ -103,6 +103,7 @@ from .entry_data import (
     effective_hue_ca_cert,
 )
 from .mqtt_payload import decode_mqtt_payload
+from .mutation_fence import PanelWriterError
 from .panel_ops import PanelOpError
 from .provisioning_journal import ProvisioningJournal, ProvisioningJournalError
 from .shell import (
@@ -184,6 +185,8 @@ _connect_retry_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
 def _classify_transient_connect_failure(error: BaseException) -> str | None:
     """Return a fixed retry reason for a transient connect failure, else None."""
+    if isinstance(error, PanelWriterError) and error.__cause__ is not None:
+        error = error.__cause__
     if isinstance(error, socket.gaierror):
         return "dns_temporary_failure" if error.errno == socket.EAI_AGAIN else None
     if isinstance(error, TimeoutError):

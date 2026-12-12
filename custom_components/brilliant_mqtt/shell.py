@@ -20,7 +20,7 @@ from typing import Protocol, cast
 import asyncssh
 from asyncssh import SFTPAttrs
 
-from .mutation_fence import MutationFence
+from .mutation_fence import MutationFence, command_status
 
 _CONNECT_TIMEOUT = 15
 _LOGIN_TIMEOUT = 15
@@ -554,7 +554,9 @@ class _AsyncsshPanelProcess:
             exit_status = self._raw.returncode
         if exit_status is None:
             raise PanelProcessError("process_wait_failed")
-        return RunResult(exit_status=exit_status, stdout=stdout, stderr=stderr)
+        return RunResult(
+            exit_status=command_status(exit_status, stderr), stdout=stdout, stderr=stderr
+        )
 
 
 class _AuthProgressClient(asyncssh.SSHClient):
@@ -659,7 +661,7 @@ class _ShellOperations:
             timeout=_OPERATION_TIMEOUT,
         )
         return RunResult(
-            exit_status=result.exit_status if result.exit_status is not None else -1,
+            exit_status=command_status(result.exit_status, str(result.stderr or "")),
             stdout=str(result.stdout or ""),
             stderr=str(result.stderr or ""),
         )

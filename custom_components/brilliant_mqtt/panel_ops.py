@@ -76,6 +76,7 @@ from .const import (
     VOICE_SERVICE_NAME,
     WIFI_WATCHDOG_SERVICE_NAME,
 )
+from .mutation_fence import PanelWriterError
 from .release_identity import (
     ReleaseIdentity,
     RollbackBaseline,
@@ -3136,23 +3137,18 @@ _DIAGNOSTICS_PARSE_LIMIT = 64 * 1024
 
 
 async def reboot(shell: PanelShell) -> None:
-    """Reboot the panel, treating the inevitable mid-command disconnect as success.
-
-    A tolerant sibling of `_checked`: `reboot` tears down sshd as the panel goes down,
-    so `run()` routinely ends in a dropped connection / EOF (and, defensively, could
-    hang with no exit status). Every one of those means the command took, so we bound
-    the wait and swallow the transport error / timeout rather than raise. A clean return
-    (systemd accepted the reboot and answered before dropping) is success too. Only the
-    caller's connect step can meaningfully fail — once `reboot` is in flight, the box
-    going down IS the expected outcome.
-    """
+    """Tolerate sshd dropping mid-reboot, but surface refusal or a failed command."""
     try:
         async with asyncio.timeout(_REBOOT_ISSUE_TIMEOUT_SECONDS):
-            await shell.run(REBOOT_COMMAND)
+            result = await shell.run(REBOOT_COMMAND)
+    except PanelWriterError:
+        raise
     except (OSError, asyncssh.Error):
         # Expected: sshd went down with the panel (disconnect/EOF), or the channel
         # never returned before the box did (TimeoutError, itself an OSError subclass).
         return
+    if result.exit_status != 0:
+        raise PanelOpError("reboot_failed", exit_status=result.exit_status)
 
 
 def _diagnostics_probes(lines: int) -> tuple[tuple[str, str], ...]:

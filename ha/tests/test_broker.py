@@ -679,6 +679,7 @@ async def test_plaintext_client_uses_exact_credentials_mqtt_311_and_no_lwt() -> 
         (None, {}),
         (CA_PEM, {"cadata": CA_PEM}),
     ],
+    ids=["system-ca", "custom-ca"],
 )
 async def test_tls_uses_default_or_direct_custom_ca_with_strict_verification(
     ca_pem: str | None,
