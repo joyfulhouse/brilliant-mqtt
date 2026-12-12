@@ -1,0 +1,22 @@
+[Unit]
+Description=Independent Brilliant kiosk rescue (unqualified template)
+StartLimitIntervalSec=60
+StartLimitBurst=2
+
+[Service]
+Type=simple
+ExecStart=/var/lib/brilliant-plugin-recovery/system/kiosk-rescue watch
+RuntimeDirectory=brilliant-kiosk-recovery
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=1
+TimeoutStopSec=5
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/brilliant-plugin-recovery /run/brilliant-kiosk-recovery
+ReadOnlyPaths=/var/lib/brilliant-plugin-recovery/system /var/lib/brilliant-plugin-recovery/helper-runtime /var/lib/brilliant-plugin-recovery/rescue-runtime
