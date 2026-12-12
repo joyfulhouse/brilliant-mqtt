@@ -57,7 +57,8 @@ uv run --frozen python -m tools.build_kiosk_client /tmp/kiosk-candidate
 ```
 
 The result is `brilliant-ha-kiosk-client-0.1.0.tar.gz` and a JSON inventory
-for review. Only the launcher and client modules ship in this candidate.
+for review. These are separate release assets, not part of the HACS ZIP or
+panel agent. Only the launcher and client modules ship in this candidate.
 Manifest, digest, inventory, firmware profile and exact physical panel must
 be reviewed independently before enrollment. The downloaded receipt alone
 is not trust. Tests stage the real bundle through the HA registry using

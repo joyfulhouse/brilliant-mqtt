@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from tools.build_kiosk_client import bundle
+from tools.build_kiosk_client import NAME, bundle
 from tools.kiosk_renderer import INPUT, Assignment, Renderer, bounded, frame
 
 
@@ -104,6 +104,19 @@ def test_bundle_reproducible_without_cache_or_unreviewed_files(tmp_path: Path) -
     assert first == bundle(client)[0]
     assert inventory["size_bytes"] == len(first)
     assert [item["mode"] for item in inventory["files"]] == [0o755, 0o644, 0o644]
+
+
+def test_release_preview_is_separate_from_hacs_and_agent() -> None:
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/release.yml").read_text()
+    assert "uv run --frozen python -m tools.build_kiosk_client kiosk-preview" in workflow
+    assert "fail_on_unmatched_files: true" in workflow
+    assert NAME == "brilliant-ha-kiosk-client-0.1.0"
+    for suffix in ("tar.gz", "json"):
+        assert f"kiosk-preview/brilliant-ha-kiosk-client-*.{suffix}" in workflow
+    component = root / "custom_components/brilliant_mqtt"
+    assert not list(component.rglob("brilliant_kiosk_client"))
+    assert not list(component.rglob("brilliant-ha-kiosk-client-*"))
 
 
 def test_blocked_browser_call_closes_stream_and_abandons() -> None:
