@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-12
+
+Integration and panel agent 0.17.2 use ordinal 14. Voice remains 0.1.1.
+
+### Fixed
+
+- A new update cannot replace an interrupted recovery or repeat a completed
+  capture after a lost reply. An uncertain watchdog write stops the update
+  instead of replaying the command. See [recovery](docs/canary-rollback.md).
+- A retained rollback now blocks even an otherwise unchanged update, redeploy
+  or rehearsal before connecting. A single matching healthy soak returns
+  `baseline_retained_finalize_first` without raising a new Repair. Keep it
+  until sign-off and finalize only the verified named record before updating.
+
+### Added
+
+- The [offline room preview](docs/design/room-renderer.md) exercises a
+  supervised renderer, relay and simulated display with local return. No
+  panel is approved for takeover and no stock UI launcher is distributed.
+
 ## [0.17.1] - 2026-12-12
 
 Integration and panel agent 0.17.1 use ordinal 13. Voice remains 0.1.1.
