@@ -22,7 +22,9 @@ from urllib.parse import urlsplit
 
 INPUT = struct.Struct("!4sQBHH")
 SIZE = (720, 1280)
-PATH = re.compile(r"/(?:lovelace|[a-z0-9_]+(?:-[a-z0-9_]+)+)(?:/[a-zA-Z0-9_-]+)?")
+PATH = re.compile(
+    r"/(?:lovelace|[a-z0-9][a-z0-9_]*(?:-[a-z0-9_]+)+)(?:/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63})?"
+)
 # Built-in Home Assistant panels whose names also satisfy the dashboard pattern.
 RESERVED = frozenset({"developer-tools", "media-browser", "shopping-list"})
 # The sync CDP call has no timeout and waits for a page that may never yield.
@@ -71,8 +73,9 @@ class Assignment:
             raise ValueError("invalid panel")
         if (
             not isinstance(path, str)
-            or len(path) > 256
+            or len(path) > 130
             or not PATH.fullmatch(path)
+            or len(path.split("/")[1]) > 64
             or path.split("/")[1] in RESERVED
         ):
             raise ValueError("invalid view")

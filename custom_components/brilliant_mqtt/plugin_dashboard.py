@@ -16,6 +16,8 @@ from .shell import HostIdentity, PanelIdentityError
 
 ASSIGNMENTS = "dashboard_assignments"
 _SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_DASHBOARD = re.compile(r"lovelace|[a-z0-9][a-z0-9_]*(?:-[a-z0-9_]+)+")
+_RESERVED = frozenset({"developer-tools", "media-browser", "shopping-list"})
 
 
 def dashboard_path(value: object) -> str:
@@ -24,7 +26,8 @@ def dashboard_path(value: object) -> str:
         parts = value[1:].split("/")
         if (
             len(parts) in (1, 2)
-            and (parts[0] == "lovelace" or "-" in parts[0])
+            and parts[0] not in _RESERVED
+            and _DASHBOARD.fullmatch(parts[0])
             and all(_SEGMENT.fullmatch(part) for part in parts)
         ):
             return value

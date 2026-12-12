@@ -2,9 +2,7 @@
 
 import asyncio
 import hashlib
-import io
 import json
-import tarfile
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -46,11 +44,19 @@ from tests.test_plugin_catalog import catalog_document
 from tests.test_plugin_flow import plugin_form
 from tests.test_plugin_manifest import encoded, manifest_document, policy
 from tests.test_provisioning_journal import _install_real_store
+from tools.build_kiosk_client import bundle
+from tools.kiosk_renderer import Assignment
 
 
 @pytest.mark.parametrize("path", ["/lovelace", "/lovelace/0", "/dashboard-wall/main_floor"])
 def test_dashboard_path(path: str) -> None:
     assert dashboard_path(path) == path
+    assert (
+        Assignment.parse(
+            dict(panel="hall", path=path, css_width=360, css_height=640, device_scale_factor=2)
+        ).path
+        == path
+    )
 
 
 @pytest.mark.parametrize(
@@ -63,6 +69,11 @@ def test_dashboard_path(path: str) -> None:
         "/",
         "dashboard-wall/0",
         "/api/states",
+        "/developer-tools/action",
+        "/media-browser",
+        "/shopping-list",
+        "/lovelace/-view",
+        "/dash--room/1",
         "/auth/authorize",
         "https://host/dashboard-wall/0",
         "//host/dashboard-wall",
@@ -206,33 +217,17 @@ async def test_invalid_stored_plan_not_exported(
 
 @pytest.fixture
 def kiosk_bundle(monkeypatch: pytest.MonkeyPatch) -> tuple[PluginCatalog, bytes, dict[str, Any]]:
-    stream = io.BytesIO()
-    members = []
     entrypoint = "bin/ha-kiosk-client"
-    with tarfile.open(fileobj=stream, mode="w:gz", format=tarfile.USTAR_FORMAT) as archive:
-        for path, mode in ((entrypoint, 0o755), ("brilliant_kiosk_client/__init__.py", 0o644)):
-            content = path.encode()
-            member = tarfile.TarInfo(path)
-            member.size = len(content)
-            member.mode = mode
-            archive.addfile(member, io.BytesIO(content))
-            members.append(
-                {
-                    "path": path,
-                    "mode": mode,
-                    "size_bytes": len(content),
-                    "sha256": hashlib.sha256(content).hexdigest(),
-                }
-            )
-    blob = stream.getvalue()
+    blob, receipt = bundle(Path(__file__).resolve().parents[2] / "src/brilliant_kiosk_client")
     sha = hashlib.sha256(blob).hexdigest()
-    receipt = {"files": members, "size_bytes": len(blob), "sha256": sha}
     target = Replacement("stock_touchscreen", "systemd", "switch_ui_app.service", "stock_ui_v1")
     document = manifest_document()
     document.update(id="ha_kiosk", version="0.1.0", replaces=[asdict(target)])
     document["artifact"].update(
         sha256=sha,
         size_bytes=len(blob),
+        unpacked_bytes_max=sum(item["size_bytes"] for item in receipt["files"]),
+        files_max=len(receipt["files"]),
         url="https://example.invalid/brilliant-ha-kiosk-client-0.1.0.tar.gz",
     )
     document["runtime"].update(adapter="ha_kiosk", entrypoint=entrypoint)

@@ -4,6 +4,7 @@
 cards. The example uses two dimmable lights, two switches and three scenes.
 It works independently of the [optional kiosk](../design/kiosk_lifecycle.md).
 Loading this dashboard in HA leaves the panel's stock UI in place.
+For an offline touch and display check, see the [renderer preview](../design/room-renderer.md).
 
 ![Office example with two dimmers, fan, speakers and scenes](room-dashboard.png)
 
