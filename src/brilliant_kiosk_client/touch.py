@@ -35,6 +35,9 @@ class Touch:
         self.multi = mode == "mt"
         self.slot = 0
         self.contacts: dict[int, Contact] = {}
+        # Linux drops unchanged ABS_MT values per slot, even for a new tracking
+        # ID, so a reused slot starts from that slot's last reported position.
+        self.positions: dict[int, tuple[int | None, int | None]] = {}
         self.single = Contact(0)
         self.reported: Point | None = None
         self.return_at: float | None = None
@@ -80,7 +83,9 @@ class Touch:
                     if self.contacts or self.reported is not None:
                         self.blocked = True
                         self.return_at = None
-                    self.contacts[self.slot] = Contact(value)
+                    self.contacts[self.slot] = Contact(
+                        value, *self.positions.get(self.slot, (None, None))
+                    )
                 else:
                     raise ClientError("invalid_tracking")
             contact = self.contacts.get(self.slot)
@@ -96,6 +101,8 @@ class Touch:
             contact.vertical = value
         else:
             raise ClientError("invalid_coordinate")
+        if self.multi:
+            self.positions[self.slot] = contact.horizontal, contact.vertical
         if value >= CORNER:
             self.return_at = None
 
