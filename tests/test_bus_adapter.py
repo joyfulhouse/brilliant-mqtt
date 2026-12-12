@@ -650,6 +650,7 @@ class TestInteractiveScheduling:
         bridge._mesh_availability = "online"
         device.capture_provenance = CaptureProvenance(harness.adapter.capture_generation, 0)
         bridge._by_cmd_topic[topic] = ("slider", None)
+        bridge._subscribed.add(topic)
 
         async def handle(message: _InboundMessage) -> None:
             await bridge._on_command(message.topic, message.payload)
@@ -767,7 +768,12 @@ class TestInteractiveScheduling:
             if auxiliary
             else None
         )
+        if device_id == "ble_mesh" and auxiliary:
+            # Use a snapshot that actually exposes this synthetic number route.
+            device.kind = DeviceKind.HARDWARE
+            device.variables["screen_brightness"] = Variable("screen_brightness", "0")
         bridge._by_cmd_topic[topic] = ("slider", descriptor)
+        bridge._subscribed.add(topic)
 
         async def handle(message: _InboundMessage) -> None:
             await bridge._on_command(message.topic, message.payload)
