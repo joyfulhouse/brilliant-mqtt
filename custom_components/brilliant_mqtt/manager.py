@@ -219,7 +219,8 @@ _SAFE_PANEL_OP_DETAILS = {
     ),
     "service_crash_looping": (
         "service_crash_looping: the installed bridge or a watchdog kept restarting, so no "
-        "safe rollback baseline was taken and nothing was changed; fix it so it stays up "
+        "safe rollback baseline was taken. An incumbent rehearsal may already have restarted "
+        "the bridge and changed its deployment ID. Fix it so it stays up "
         "(check broker credentials and reachability) or uninstall and re-add; "
         "see docs/TROUBLESHOOTING.md"
     ),
