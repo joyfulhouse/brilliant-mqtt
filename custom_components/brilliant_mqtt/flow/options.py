@@ -983,7 +983,10 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
                 or operation.target not in kiosk_clients(catalog, panel)
             ):
                 return self.async_abort(reason="parent_changed")
-        if user_input == {"confirm": True} and user_input["confirm"] is True:
+        required = {"confirm": True}
+        if dashboard:
+            required["share_room"] = True
+        if user_input == required and all(value is True for value in user_input.values()):
             manager = getattr(entry, "runtime_data", None)
             if not isinstance(manager, FleetManager):
                 return self.async_abort(reason="invalid_parent")
@@ -991,7 +994,11 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
             async def apply() -> str:
                 try:
                     result = await manager.async_manage_plugin(
-                        panel_id, panel, operation, dashboard=dashboard
+                        panel_id,
+                        panel,
+                        operation,
+                        dashboard=dashboard,
+                        room_consent=dashboard is not None,
                     )
                 except PluginError:
                     return "plugin_failed"
@@ -1026,7 +1033,7 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
                 details += "\n" + json.dumps(dashboard.renderer_config(), indent=2)
         return self.async_show_form(
             step_id="plugin_confirm",
-            data_schema=vol.Schema({vol.Required("confirm", default=False): bool}),
+            data_schema=vol.Schema({vol.Required(key, default=False): bool for key in required}),
             description_placeholders={
                 "panel": panel.panel,
                 "action": operation.action,

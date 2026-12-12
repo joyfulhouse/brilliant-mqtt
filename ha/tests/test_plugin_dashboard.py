@@ -30,6 +30,7 @@ from custom_components.brilliant_mqtt.plugin_dashboard import (
 )
 from custom_components.brilliant_mqtt.plugin_lifecycle import PluginError, PluginJournal, choices
 from custom_components.brilliant_mqtt.plugin_manifest import Replacement, UnitTopology
+from custom_components.brilliant_mqtt.room_relay import RoomBinding, RoomStream
 from tests import test_kiosk_end_to_end as mailbox
 from tests.test_config_flow import (
     _FINGERPRINT,
@@ -44,8 +45,9 @@ from tests.test_plugin_catalog import catalog_document
 from tests.test_plugin_flow import plugin_form
 from tests.test_plugin_manifest import encoded, manifest_document, policy
 from tests.test_provisioning_journal import _install_real_store
+from tests.test_room_relay import Peer, receive
 from tools.build_kiosk_client import bundle
-from tools.kiosk_renderer import Assignment
+from tools.kiosk_renderer import INPUT, Assignment, frame
 
 
 @pytest.mark.parametrize(
@@ -300,13 +302,24 @@ def test_client_receipt_and_panel_must_match(
     assert not plugin_registry.kiosk_clients(catalog, panel)
 
 
-@pytest.mark.parametrize("rescue", [True, False])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "disconnect",
+        "revoke",
+        "restore_denied",
+        "no_channels",
+        "mismatch",
+        "withdrawn",
+        "early_revoke",
+    ],
+)
 async def test_dashboard_distribution_requires_confirmed_pin_and_independent_restore(
     hass: HomeAssistant,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     kiosk_bundle: tuple[PluginCatalog, bytes, dict[str, Any]],
-    rescue: bool,
+    scenario: str,
 ) -> None:
     _install_real_store(hass, monkeypatch, tmp_path)
     catalog, blob, _ = kiosk_bundle
@@ -315,7 +328,7 @@ async def test_dashboard_distribution_requires_confirmed_pin_and_independent_res
     monkeypatch.setattr(mailbox, "_FILES", plugin_bundled.kiosk_inventory(release))
     service = await asyncio.to_thread(mailbox.make_service, tmp_path, monkeypatch, catalog)
     firmware = service.helper.fw
-    firmware.rescue = rescue
+    firmware.rescue = scenario != "restore_denied"
     review = kiosk_adapter._REVIEWS["pilot"]
     monkeypatch.setitem(kiosk_adapter._REVIEWS, "pilot", replace(review, fingerprint=_FINGERPRINT))
     subentry = _subentry(slug="pilot", subentry_id="pilot-id")
@@ -323,6 +336,39 @@ async def test_dashboard_distribution_requires_confirmed_pin_and_independent_res
     entry = _fleet_entry(hass, subentry)
     configure = hass.config_entries.options.async_configure
     panel_input = {"plugins_enabled": True, "panel": panel_id}
+    host, screen = Peer(), Peer()
+    rendered = frame(1, b"\0\0\0\xff" * (720 * 1280))
+    loop = asyncio.get_running_loop()
+    owned = asyncio.Event()
+    restored = asyncio.Event()
+    start = firmware.start
+
+    def signal_start(release: object, generation: int) -> None:
+        start(release, generation)
+        loop.call_soon_threadsafe(owned.set)
+
+    monkeypatch.setattr(firmware, "start", signal_start)
+
+    async def panel_open(grant: RoomBinding) -> RoomStream:
+        await owned.wait()
+        assert firmware.rescue and firmware.generation == grant.generation
+        if scenario == "early_revoke":
+            manager.revoke_room(panel_id)
+        if scenario == "mismatch":
+            grant = replace(grant, path="/lovelace/another")
+        return await screen.open(grant)
+
+    async def acknowledge() -> None:
+        await host.ready.wait()
+        host.peer.sendall(rendered)
+        assert await receive(screen, len(rendered)) == rendered
+        ack = INPUT.pack(b"BIN1", 1, 0, 0, 0)
+        screen.peer.sendall(ack)
+        assert await receive(host, len(ack)) == ack
+
+    success = scenario in {"disconnect", "revoke", "withdrawn"}
+    streams = None if scenario == "no_channels" else (host.open, panel_open)
+    ack_task = None
     with (
         patch.object(
             fleet_manager, "AsyncsshShell", return_value=mailbox.MailboxShell(service)
@@ -341,8 +387,15 @@ async def test_dashboard_distribution_requires_confirmed_pin_and_independent_res
         assert saved["type"] is FlowResultType.CREATE_ENTRY
         plan = assignment_for(entry, panel_id)
         assert plan and plan.manifest_sha256 == pin
-        manager = FleetManager(hass, entry)
+        manager = FleetManager(hass, entry, room_streams=streams)
         entry.runtime_data = manager
+        restore = manager._async_restore_plugin
+
+        async def signal_restore(*args: Any) -> None:
+            await restore(*args)
+            restored.set()
+
+        monkeypatch.setattr(manager, "_async_restore_plugin", signal_restore)
         with patch.object(manager, "_async_setup_manager", return_value=True):
             await manager.async_setup()
         try:
@@ -354,6 +407,7 @@ async def test_dashboard_distribution_requires_confirmed_pin_and_independent_res
                     PanelConfig.from_subentry(subentry),
                     install,
                     dashboard=replace(plan, path="/lovelace/other"),
+                    room_consent=True,
                 )
             flow = await plugin_form(hass, entry)
             await configure(flow, panel_input)
@@ -363,20 +417,65 @@ async def test_dashboard_distribution_requires_confirmed_pin_and_independent_res
             shell.assert_not_called()
             fetch.assert_not_called()
             assert not firmware.events
-            await configure(flow, {"confirm": True})
+            denied = await configure(flow, {"confirm": True})
+            assert denied["errors"] and not shell.called and not host.started
+            if success:
+                ack_task = asyncio.create_task(acknowledge())
+            await configure(flow, {"confirm": True, "share_room": True})
             result = await _drain_progress(hass.config_entries.options, flow)
+            if scenario == "no_channels":
+                assert result["reason"] == "plugin_failed"
+                shell.assert_not_called()
+                fetch.assert_not_called()
+                assert not (await journal.load()).blocks_core
+                return
             fetch.assert_awaited_once_with(hass, release)
             assert "prove_restore" in firmware.events
-            assert firmware.running == rescue
-            assert (await journal.load()).active == rescue
-            if rescue:
+            if success:
+                assert ack_task is not None
+                await ack_task
                 assert result["reason"] == "plugin_complete"
+                committed = await journal.load()
+                assert committed.active and firmware.running
+                assert (
+                    host.expected
+                    == screen.expected
+                    == RoomBinding(
+                        "pilot",
+                        _FINGERPRINT,
+                        plan.path,
+                        pin,
+                        committed.generation,
+                        committed.transaction_id,
+                        committed.boot_id,
+                    )
+                )
                 edit = await dashboard_form(hass, entry, panel_id)
                 denied = await configure(edit, {"path": "/lovelace/0", "client": pin})
                 assert denied["reason"] == "dashboard_disable_first"
                 assert assignment_for(entry, panel_id) == plan
+                if scenario == "disconnect":
+                    host.peer.close()
+                elif scenario == "withdrawn":
+                    monkeypatch.setattr(plugin_bundled, "KIOSK_INVENTORIES", {})
+                else:
+                    manager.revoke_room(panel_id)
             else:
                 assert result["reason"] == "plugin_failed"
-                assert "stop_stock" not in firmware.events and firmware.stock_ready()
+                assert not host.started and not screen.started
+                if scenario == "restore_denied":
+                    assert "stop_stock" not in firmware.events
+                    await asyncio.wait_for(restored.wait(), 3)
+                    assert (await journal.load()).pending == "recover"
+                    assert firmware.stock_ready() and not manager._rooms
+                    return
+            await asyncio.wait_for(restored.wait(), 3)
+            state = await journal.load()
+            assert not state.active and not state.pending
+            assert firmware.stock_ready() and not firmware.running
+            assert state.recovered
+            assert not manager._rooms
         finally:
             await manager.async_shutdown()
+            host.close()
+            screen.close()

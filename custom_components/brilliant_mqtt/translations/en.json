@@ -671,7 +671,10 @@
       "plugin_confirm": {
         "title": "Confirm {action}: {plugin} on {panel}",
         "description": "Review the exact release, resource profile, stock handoff and privacy changes. Only approve the listed access for this panel. A failed handoff returns ownership to stock. Manifest pin: {pin}.\n\n{details}",
-        "data": {"confirm": "I approve this operation and the declared permissions for this panel"}
+        "data": {
+          "confirm": "I approve this operation and the declared permissions for this panel",
+          "share_room": "Share this view and accept touch input for this session only. A disconnect returns control to stock."
+        }
       },
       "mesh_priorities": {
         "title": "Mesh priority rollout required",

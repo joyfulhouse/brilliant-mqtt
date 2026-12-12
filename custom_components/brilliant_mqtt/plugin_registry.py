@@ -23,6 +23,7 @@ from .plugin_lifecycle import (
     PluginJournal,
     PluginOperation,
     PluginState,
+    RoomHandoff,
     _adapter_name,
     async_rollout,
     release_for,
@@ -178,6 +179,7 @@ async def apply_plugin(
     operation: PluginOperation,
     catalog: PluginCatalog | None,
     authorized: Callable[[], bool],
+    handoff: RoomHandoff | None = None,
 ) -> PluginState:
     before = operation.before
     release = release_for(catalog, operation.target)
@@ -185,6 +187,8 @@ async def apply_plugin(
     if operation.target:
         if not catalog or not release:
             raise PluginError("plugin_not_reviewed")
+        if release.id == "ha_kiosk" and handoff is None:
+            raise PluginError("room_unavailable")
         await accept_catalog(hass, catalog)
         inventory = (
             plugin_bundled.kiosk_inventory(release)
@@ -207,6 +211,7 @@ async def apply_plugin(
             partial(fetch_artifact, hass),
             authorized,
             fingerprint=fingerprint,
+            handoff=handoff,
         )
 
 
