@@ -236,16 +236,16 @@ hide the fault.
 An Update-entity install (or `redeploy`) retries a transient SSH connect failure
 before it changes anything on the panel: host or network unreachable, connection
 refused or reset, connect timeout, a temporary DNS failure, or an SSH connection
-lost during connect. A failure is retried only if the connection never reached
-SSH authentication, so the password was never sent on that attempt. A timeout or
-dropped connection after authentication began is not retried.
+lost during connect. HA retries a failed connection only if it never reached
+SSH authentication, so the password was never sent on that attempt. After a
+successful pinned connection, HA can also retry a transient failure while
+reading release identities.
 
 The update makes up to 5 attempts with capped, jittered exponential backoff (at
-most 5, 10, 20 and 30 seconds). The 2-minute retry budget starts when the first
+most 5, 10, 20 and 30 seconds). The 2-minute connect limit starts when the first
 attempt gets the integration's SSH slot, so waiting behind other panels' updates
-does not use it up. No retry starts after the budget ends, and a retry that cannot
-get the SSH slot in time gives up. The retries therefore end within about 2
-minutes plus one connect timeout of the first attempt. While it waits, the
+does not use it up. This limit includes subsequent waits for the SSH slot and
+the identity probe. During connect backoff, the
 progress bar stays at 10% and each retry is logged at warning level, for example
 `office: agent update connect attempt 1/5 failed (host_unreachable); retrying in 4.2 s`.
 Connect-failure logs name the errno (for example `OSError 113 EHOSTUNREACH`),
@@ -267,10 +267,13 @@ MQTT shows the panel online but SSH from Home Assistant is unreachable, suspect 
 stale neighbor (ARP) entry on the Home Assistant host's route to the panel.
 Traffic from the panel toward Home Assistant usually clears it.
 
-Only the connect is retried. A connection lost after admission, baseline
-capture, transfer or activation has started is not retried automatically; the
-existing journal and rollback recovery applies (see
-[canary-rollback.md](canary-rollback.md)).
+If the bridge archive upload times out or loses its connection before the swap,
+HA can use one of the five attempts to resend that archive once. The SSH slot
+stays reserved during this retry. Backoff, reconnect, verification and upload
+must fit within 5 minutes of the first SSH slot acquisition, including time
+already spent connecting, preparing the panel and uploading. HA never repeats
+admission, baseline capture or activation. See
+[canary-rollback.md](canary-rollback.md) for recovery details.
 
 ### Commands from HA don't drive the load
 

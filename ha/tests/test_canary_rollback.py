@@ -2549,7 +2549,18 @@ async def test_rollback_verification_refuses_crash_looping_restored_bridge(
 
 @pytest.mark.parametrize(
     "fault",
-    ["partial", "lost_ack", "twice", "stale", "candidate", "denied", "expired", "cancel", "state"],
+    [
+        "partial",
+        "lost_ack",
+        "twice",
+        "stale",
+        "candidate",
+        "denied",
+        "expired",
+        "expired_during_verify",
+        "cancel",
+        "state",
+    ],
 )
 async def test_interrupted_archive_recovery(
     hass: HomeAssistant,
@@ -2565,7 +2576,7 @@ async def test_interrupted_archive_recovery(
     from custom_components.brilliant_mqtt import manager as manager_module
     from custom_components.brilliant_mqtt.const import CONF_SSH_HOST_KEY
     from custom_components.brilliant_mqtt.mutation_fence import PanelWriterError
-    from custom_components.brilliant_mqtt.shell import RunResult
+    from custom_components.brilliant_mqtt.shell import _OPERATION_TIMEOUT, RunResult
     from tests.test_manager import _fleet_panel_manager
     from tests.test_panel_provisioner import _FakeObserver, _health
 
@@ -2586,8 +2597,18 @@ async def test_interrupted_archive_recovery(
     transfers: list[tuple[str, bytes]] = []
     progress: list[int] = []
     waits: list[float] = []
+    now = 1000.0
+
+    def report_progress(percent: int) -> None:
+        nonlocal now
+        progress.append(percent)
+        if percent == 40:
+            # Admission, baseline rehearsal (up to 90 s for health) and CA staging.
+            now += 180.0 if fault == "expired" else 120.0
 
     async def backoff(delay: float) -> None:
+        nonlocal now
+        now += delay
         waits.append(delay)
         assert manager._ssh_lock.locked() and manager._repairing
         assert manager.update_status["next_attempt"] == 2
@@ -2603,33 +2624,39 @@ async def test_interrupted_archive_recovery(
             monkeypatch.setattr(UpdateIntent, "_persist", Mock(side_effect=OSError("private")))
 
     async def fenced(command: str) -> RunResult:
-        if shell.connect_count == 2 and command == "true" and fault == "stale":
-            raise PanelWriterError("panel_writer_unsettled")
+        nonlocal now
+        if shell.connect_count == 2 and command == "true":
+            if fault == "stale":
+                raise PanelWriterError("panel_writer_unsettled")
+            if fault == "expired_during_verify":
+                now += 60.0
         return await run(command)
 
     async def interrupt(data: bytes, path: str, mode: int) -> None:
+        nonlocal now
         if path == panel_ops._STAGING_TARBALL:
             active = await journal.async_load()
             assert active is not None and active.prior_snapshot.baseline is not None
             transfers.append((active.transaction_id.hex, data))
             if fault == "denied":
                 raise asyncssh.SFTPPermissionDenied("private")
-            if fault == "expired":
-                monkeypatch.setattr(manager_module, "_connect_retry_clock", lambda: float("inf"))
             if len(transfers) == 1 or fault == "twice":
-                await original(data if fault == "lost_ack" else data[:20], path, mode)
-                if fault == "lost_ack":
+                if fault in {"lost_ack", "expired", "expired_during_verify"}:
+                    await original(data, path, mode)
+                    now += _OPERATION_TIMEOUT
                     raise TimeoutError
+                await original(data[:20], path, mode)
                 raise asyncssh.SFTPConnectionLost("private")
         await original(data, path, mode)
 
+    monkeypatch.setattr(manager_module, "_connect_retry_clock", lambda: now)
     monkeypatch.setattr(manager_module, "_connect_retry_sleep", backoff)
     monkeypatch.setattr(shell, "run", fenced)
     monkeypatch.setattr(shell, "put_bytes", interrupt)
     try:
         if fault == "cancel":
             with pytest.raises(asyncio.CancelledError):
-                await manager.async_update_agent(progress=progress.append)
+                await manager.async_update_agent(progress=report_progress)
             assert manager.update_status["error"] == "cancelled"
             assert shell.connect_count == len(transfers) == 1
             assert not manager._ssh_lock.locked() and not manager._repairing
@@ -2637,10 +2664,11 @@ async def test_interrupted_archive_recovery(
             return
         if fault not in {"partial", "lost_ack"}:
             with pytest.raises(HomeAssistantError) as raised:
-                await manager.async_update_agent(progress=progress.append)
+                await manager.async_update_agent(progress=report_progress)
             assert "private" not in str(raised.value.translation_placeholders)
             assert len(waits) == (0 if fault in {"denied", "expired"} else 1)
-            assert shell.connect_count == (2 if fault in {"stale", "twice"} else 1)
+            reconnected = fault in {"stale", "twice", "expired_during_verify"}
+            assert shell.connect_count == (2 if reconnected else 1)
             assert len(transfers) == (2 if fault == "twice" else 1)
             assert panel_ops._swap_command() not in shell.commands
             assert 100 not in progress
@@ -2656,7 +2684,7 @@ async def test_interrupted_archive_recovery(
             if fault == "state":
                 assert manager.update_status["error"] == "update_state_failed"
             return
-        await manager.async_update_agent(progress=progress.append)
+        await manager.async_update_agent(progress=report_progress)
         assert shell.connect_count == 2
         assert len(waits) == 1
         assert len(transfers) == 2 and transfers[0] == transfers[1]

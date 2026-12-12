@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -15,6 +16,13 @@ from brilliant_mqtt.model import BrilliantDevice, DeviceKind
 from brilliant_mqtt.slider_config import encode_slider_config
 from tests.test_bridge import MESH_PID, MESH_SET_TOPIC, _mesh_bridge, _mesh_states
 from tests.test_bus_normalize import _var
+
+_UID = f"brilliant_mesh_{MESH_PID}"
+_PRIMARY_CONFIGS = {
+    f"homeassistant/light/{_UID}/config",
+    f"homeassistant/switch/{_UID}/config",
+    f"homeassistant/sensor/{_UID}_mesh_write_status/config",
+}
 
 
 def _load(
@@ -143,6 +151,7 @@ async def test_loss_of_writable_on_blocks_existing_mesh_command(
     try:
         await bridge.reconcile()
         assert MESH_SET_TOPIC in mqtt.subscriptions
+        auxiliaries = set(mqtt.subscriptions) - {MESH_SET_TOPIC}
         load = _load(
             peripheral_type,
             on={"missing": None, "read_only": "1", "invalid": "unknown"}[lost],
@@ -151,7 +160,13 @@ async def test_loss_of_writable_on_blocks_existing_mesh_command(
         )
         assert len(entities_for(load, "mesh")) == 5
         assert not translate_command(load, {"state": "ON", "brightness": 128})
+        await bus.emit(load)
+        assert MESH_SET_TOPIC in mqtt.subscriptions
+        assert not any(not payload for _, payload, _ in mqtt.published)
         await bus.emit_full(load)
+        assert {t for t, p, r in mqtt.published if r and not p} == _PRIMARY_CONFIGS
+        assert set(mqtt.subscriptions) == auxiliaries
+        assert MESH_SET_TOPIC not in bridge._by_cmd_topic
         await mqtt.inject(MESH_SET_TOPIC, '{"state": "ON", "brightness": 128}')
         assert not bus.commands
         state = json.loads(_mesh_states(mqtt)[-1][1])
@@ -159,6 +174,59 @@ async def test_loss_of_writable_on_blocks_existing_mesh_command(
         assert state["mesh_load"]["on"] == lost
     finally:
         await bridge.withdraw()
+
+
+@pytest.mark.parametrize("first_sight", [True, False])
+async def test_mesh_cleanup_without_aux_entities_is_bounded(first_sight: bool) -> None:
+    monitor = replace(_load(27, on=None), variables={})
+    bus, mqtt, bridge, _, _ = _mesh_bridge([monitor if first_sight else _load(27)])
+    try:
+        await bridge.reconcile()
+        bus.set_devices([monitor])
+        await bridge.poll_once()
+        await bridge.reconcile()
+        assert sorted(t for t, p, r in mqtt.published if r and not p) == sorted(_PRIMARY_CONFIGS)
+        assert MESH_SET_TOPIC not in mqtt.subscriptions
+        bus.set_devices([_load(27)])
+        await bridge.reconcile()
+        assert mqtt.subscriptions.count(MESH_SET_TOPIC) == 1
+        await mqtt.inject(MESH_SET_TOPIC, '{"state":"ON"}')
+        assert bus.commands == [("ble_mesh", MESH_PID, [VarSet("on", "1")])]
+        mqtt.published.clear()
+        bus.set_devices([monitor])
+        await bridge.reconcile()
+        assert {t for t, p, r in mqtt.published if r and not p} == _PRIMARY_CONFIGS
+    finally:
+        await bridge.withdraw()
+
+
+async def test_mesh_cleanup_stops_at_withdrawal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monitor = _load(45, writable=False)
+    bus, mqtt, bridge, _, _ = _mesh_bridge([_load(45)])
+    await bridge.reconcile()
+    entered = asyncio.Event()
+    publish = mqtt.publish
+
+    async def stall(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
+        if not payload and not entered.is_set():
+            entered.set()
+            await asyncio.Event().wait()
+        await publish(topic, payload, retain, qos)
+
+    monkeypatch.setattr(mqtt, "publish", stall)
+    push = asyncio.create_task(bus.emit_full(monitor))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await bridge.withdraw()
+        await push
+        assert not any(not payload for _, payload, _ in mqtt.published)
+        assert not mqtt.subscriptions
+        bus.set_devices([monitor])
+        await bridge.reconcile()
+        assert {t for t, p, r in mqtt.published if r and not p} == _PRIMARY_CONFIGS
+    finally:
+        await bridge.withdraw()
+        await asyncio.gather(push, return_exceptions=True)
 
 
 @pytest.mark.parametrize("flag", [False, None, "false", "0", 2])

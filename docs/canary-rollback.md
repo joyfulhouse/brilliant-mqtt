@@ -402,10 +402,15 @@ shell that cannot be built for an invalid or reassigned address reports
 ## Interrupted update and writer ownership (#219, #285)
 
 An explicit update owns one panel while it waits. The first fleet-lock acquisition
-starts a shared five-attempt, 120-second retry budget. Classified transient failures
-before authentication or during a non-enrolling identity probe can back off.
-During transfer, one interrupted upload of the bridge staging archive may also
-retry within that same budget. The retry requires the same pinned writer,
+starts one 300-second retry window with at most five attempts. Connect and the
+non-enrolling identity probe must finish within the first 120 seconds. Classified
+transient failures before authentication or during that probe can back off.
+
+Admission, baseline rehearsal and the original upload all count toward the
+300 seconds. For example, 120 seconds of preparation followed by a 120-second
+upload timeout leaves 60 seconds for backoff, reconnect, verification and one
+replay of the bridge staging archive. The deadline limits retries only. It
+does not interrupt normal deployment or rollback. The retry requires the same pinned writer,
 armed baseline, active journal, incumbent identities and exact candidate.
 It resends the same archive before the swap. It never repeats admission,
 activation or a companion upload. An authentication failure, pin change, expired deadline,
@@ -495,8 +500,19 @@ Do not mix writers during a rollout.
 Off-device tests exercise a real delayed swap, closed pipes with SIGHUP,
 SIGTERM, orphaned descendants, stale dispatch after restore, interrupted
 publication, persistence failure and cancellation. An AsyncSSH socket-pair
-test exercises a minimal SFTP v3 handshake. No live pilot evidence is recorded
-here. Before rollout, qualify the panel sshd's signal delivery, external SFTP
+test exercises a minimal SFTP v3 handshake.
+
+On 2026-12-12 the ARMv7 pilot exercised the supervisor and external SFTP
+server in disposable storage. Recovery waited 2.86 seconds for an in-flight
+writer, rejected a stale dispatch and preserved restored bytes after channel
+loss and SIGTERM. In two more trials the client disconnected after 1,024
+bytes and after all 90,112 bytes, before closing the upload. A pinned reconnect
+using the original writer generation completed a byte-verified replay in
+2.76 and 2.87 seconds respectively. Both trials removed their scratch data.
+These trials tested transport settlement. They did not interrupt production
+activation, reboot the panel or exercise every recovery stage.
+
+For a new panel family, qualify the panel sshd's signal delivery, external SFTP
 server path and session teardown, volatile `/run`, Python threading and
 `ctypes`, Linux `PR_SET_CHILD_SUBREAPER` and flock support, CPU, peak memory,
 free space, command latency, pending systemd jobs and reboot recovery on the

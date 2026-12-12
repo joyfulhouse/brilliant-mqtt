@@ -141,17 +141,11 @@ _BUS_LIB_DRIFT_SIGNATURE = re.compile(
 _UNREACHABLE_RECHECK_SECONDS = 300.0
 _LEGACY_RETIRE_TIMEOUT_SECONDS = 30.0
 _SHELL_CLOSE_TIMEOUT_SECONDS = 5.0
-# Shared update budget for SSH connection attempts and at most one replay of
-# the fenced, pre-swap staging archive (#219). Transient
-# reachability faults (a stale neighbor entry on HA's VLAN leg, a panel Wi-Fi blip)
-# clear by waiting. Backoff before retry n is min(cap, base * 2**(n-1)) scaled by a
-# jitter factor in [0.5, 1.0]. The deadline starts when the FIRST attempt acquires
-# the fleet SSH lock, so time queued behind other panels' operations never consumes
-# the budget. After that: no retry is scheduled whose backoff would end past the
-# deadline, a retry's wait for the fleet lock is cut off at the deadline, and a retry
-# that gets the lock after the deadline does not connect. Total time after the first
-# lock acquisition is therefore at most the deadline plus one connect attempt (the
-# shell's connect timeout; two for an opt-in legacy re-pin, which is never retried).
+# One retry budget starts at first fleet SSH lock acquisition (#219). Connect
+# and identity probes have a shorter limit. Baseline rehearsal and the original
+# 120 s upload count against the overall deadline, leaving only the remainder
+# for one fenced replay, including backoff, reconnect and verification.
+_UPDATE_RETRY_DEADLINE_S = 300.0
 _CONNECT_RETRY_MAX_ATTEMPTS = 5
 _CONNECT_RETRY_BASE_DELAY_S = 5.0
 _CONNECT_RETRY_MAX_DELAY_S = 30.0
@@ -801,19 +795,20 @@ class PanelManager:
         every lock acquisition and after every backoff and stops without connecting.
         The deadline runs from the first lock acquisition (see the constants).
         """
-        deadline: float | None = None
+        connect_deadline: float | None = None
         attempt = 0
         failure: OSError | asyncssh.Error | None = None
         try:
             while True:
                 attempt += 1
                 trace = _ConnectTrace(authorize=intent.authorize)
-                if deadline is None:
+                if connect_deadline is None:
                     await self._ssh_lock.acquire()
-                    deadline = _connect_retry_clock() + _CONNECT_RETRY_DEADLINE_S
-                    intent.deadline = deadline
+                    started = _connect_retry_clock()
+                    intent.deadline = started + _UPDATE_RETRY_DEADLINE_S
+                    connect_deadline = started + _CONNECT_RETRY_DEADLINE_S
                 else:
-                    remaining = deadline - _connect_retry_clock()
+                    remaining = connect_deadline - _connect_retry_clock()
                     if remaining <= 0:
                         raise _PanelConnectFailed(failure, attempt - 1) from None
                     try:
@@ -824,19 +819,19 @@ class PanelManager:
                 try:
                     if self._shutting_down:
                         raise _PanelConnectFailed(failure, attempt - 1, shutdown=True)
-                    if attempt > 1 and _connect_retry_clock() > deadline:
+                    if attempt > 1 and _connect_retry_clock() > connect_deadline:
                         raise _PanelConnectFailed(failure, attempt - 1)
                     self.update_status = {"stage": "connect", "attempt": attempt}
                     await intent.checkpoint(
                         "connect",
                         attempt=attempt,
                         max_attempts=_CONNECT_RETRY_MAX_ATTEMPTS,
-                        deadline=time.time() + deadline - _connect_retry_clock(),
+                        deadline=time.time() + intent.deadline - _connect_retry_clock(),
                     )
                     await intent.check_candidate(str(_payload_dir()))
                     shell: PanelShell | None = None
                     try:
-                        remaining = deadline - _connect_retry_clock()
+                        remaining = connect_deadline - _connect_retry_clock()
                         if remaining <= 0:
                             raise _PanelConnectFailed(failure, attempt - 1)
                         async with asyncio.timeout(remaining):
@@ -849,7 +844,7 @@ class PanelManager:
                                 shell, probe=True
                             )
                             await intent.check_candidate(str(_payload_dir()))
-                            if _connect_retry_clock() >= deadline:
+                            if _connect_retry_clock() >= connect_deadline:
                                 raise _PanelConnectFailed(None, attempt)
                     except (OSError, asyncssh.Error) as error:
                         if shell is not None:
@@ -887,7 +882,7 @@ class PanelManager:
                 if self._shutting_down:
                     raise _PanelConnectFailed(failure, attempt, shutdown=True) from None
                 delay = _connect_retry_delay(attempt)
-                if _connect_retry_clock() + delay > deadline:
+                if _connect_retry_clock() + delay > connect_deadline:
                     raise _PanelConnectFailed(failure, attempt) from None
                 _LOGGER.warning(
                     "%s: agent update connect attempt %d/%d failed (%s); retrying in %.1f s",

@@ -753,7 +753,7 @@
       "fields": {
         "node": {
           "name": "Kiosk MQTT node",
-          "description": "Copy the node from brilliant_kiosk/<node>/kiosk_state. Use brilliant_ followed by the first 12 characters of the Brilliant device ID."
+          "description": "Copy the node name between brilliant_kiosk/ and /kiosk_state in the MQTT topic. Use brilliant_ followed by the first 12 characters of the Brilliant device ID."
         }
       }
     },
