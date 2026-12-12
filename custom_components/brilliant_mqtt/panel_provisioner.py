@@ -2971,6 +2971,8 @@ class PanelProvisioner:
         async def run() -> None:
             nonlocal active, expected, guarded
             async with asyncio.timeout(RECOVERY_TIMEOUT_SECONDS):
+                # A cached journal read may complete without yielding to an expired deadline.
+                await asyncio.sleep(0)
                 if operation == "rollback":
                     active = await self._journal.async_load()
                     if active is not None and not retained.matches_manual_restore(active):
