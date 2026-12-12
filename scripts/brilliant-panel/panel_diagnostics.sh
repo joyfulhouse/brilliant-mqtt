@@ -200,14 +200,18 @@ if [ -n "$SP" ] && [ -d "$SP/lib" ]; then
         elf_sample=$(printf '%s\n' "${sample#"$SP"/}" | first_line)
         # Require the full ELF32/64 header and little-endian ET_DYN before
         # decoding e_machine at offsets 18-19. A missing high byte is not zero.
+        # Any byte read that contradicts the magic proves not_elf, even if short.
         header=$(od -An -v -t u1 -N 64 "$sample" </dev/null 2>/dev/null | awk '
             { for (idx = 1; idx <= NF; idx++) byte[count++] = $idx }
             END {
-                if (count < 4) exit
-                if (byte[0] != 127 || byte[1] != 69 || byte[2] != 76 || byte[3] != 70) {
-                    print "not_elf"
-                    exit
+                split("127 69 76 70", magic, " ")
+                for (idx = 0; idx < 4 && idx < count; idx++) {
+                    if (byte[idx] != magic[idx + 1]) {
+                        print "not_elf"
+                        exit
+                    }
                 }
+                if (count < 4) exit
                 if (byte[4] != 1 && byte[4] != 2) exit
                 if (count < (byte[4] == 1 ? 52 : 64)) exit
                 if (byte[5] != 1 || byte[6] != 1 || byte[16] != 3 || byte[17] != 0) exit

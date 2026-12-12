@@ -409,6 +409,20 @@ def test_non_elf_sample_is_not_elf(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("header", "arch"),
+    ((b"abc", "not_elf"), (b"\x7fEX", "not_elf"), (b"\x7fEL", "unknown")),
+    ids=("short-non-elf", "short-bad-magic", "short-magic-prefix"),
+)
+def test_short_sample_is_not_elf_only_when_magic_disagrees(
+    tmp_path: Path, header: bytes, arch: str
+) -> None:
+    values, _root, _logs = _run(tmp_path, Panel(bus_api_elf=header))
+    assert values["bus_library_elf_arch"] == arch
+    assert values["bus_library_elf_class"] == "unknown"
+    assert values["bus_library_elf_machine"] == "unknown"
+
+
+@pytest.mark.parametrize(
     "header",
     (
         _elf_header(2, 183)[:19],
