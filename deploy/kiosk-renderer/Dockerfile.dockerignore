@@ -1,0 +1,6 @@
+**
+!tools/__init__.py
+!tools/kiosk_preview.py
+!tools/kiosk_renderer.py
+!tools/kiosk_demo.html
+!src/brilliant_kiosk_client/*.py
