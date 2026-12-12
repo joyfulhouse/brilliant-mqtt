@@ -93,6 +93,7 @@ from .shell import (
     RunResult,
     recovery_connect_failure_code,
 )
+from .update_intent import AuthorizedShell
 
 _LOGGER = logging.getLogger(__name__)
 _PROOF_REASON_LIMIT = 180
@@ -361,7 +362,7 @@ class _GuardedShell:
         self._check = check
         # Helpers translate errors and attempt cleanup; a refused grant stays revoked.
         self.refusal_code: str | None = None
-        if isinstance(shell, AsyncsshShell):
+        if isinstance(shell, (AsyncsshShell, AuthorizedShell)):
             shell.guard_uploads(self._admit)
 
     async def _admit(self) -> None:
@@ -860,6 +861,9 @@ class _Journal(Protocol):
         phase: ProvisioningPhase,
         *,
         last_error: StoredJournalError | None = None,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord: ...
 
     async def async_record_error(
@@ -1347,14 +1351,52 @@ class PanelProvisioner:
             self._clock(),
             None,
         )
+
+        armed = RetainedRollback(record)
+        pending: ProvisioningRecord | None = None
+        committing = False
+
+        def authorize() -> None:
+            if isinstance(shell, AuthorizedShell):
+                shell.authorize_owner()
+
+        async def advance(phase: ProvisioningPhase) -> None:
+            nonlocal record, pending
+            pending = replace(record, phase=phase)
+            record = await self._journal.async_transition(
+                transaction, phase, expected=armed, expected_active=record, authorize=authorize
+            )
+            pending = None
+
+        async def compensate() -> None:
+            current = await self._journal.async_load()
+            if current is None or current.phase is ProvisioningPhase.COMMITTED:
+                return
+            if current != record and current != pending:
+                raise PanelProvisioningError("provisioning_recovery_required")
+            retained = await self._journal.async_retained(transaction)
+            if retained != armed and not (committing and retained == replace(armed, state="soak")):
+                raise PanelProvisioningError("provisioning_recovery_required")
+            assert retained is not None
+            guard = _RecoveryGuard(self._journal, current, retained, authorize)
+            staged = self._staged_release_factory(version, transaction, request.selected_components)
+            await self._async_recovery_rollback(
+                current,
+                _GuardedShell(shell, guard.check),
+                snapshot,
+                staged,
+                original_code="health_failed",
+                guard=guard,
+            )
+
         await self._journal.async_create(record)
-        record = await self._journal.async_transition(
-            transaction, ProvisioningPhase.ACTIVATION_PENDING
-        )
+        await advance(ProvisioningPhase.ACTIVATION_PENDING)
         observer = self._health_observer_factory(request.slug)
         try:
             await observer.async_subscribe()
             observer.mark_activation_started(version, transaction.hex)
+            if isinstance(shell, AuthorizedShell):
+                await shell.bind_update(record)
             yield transaction
             evidence = await observer.async_wait(version, min(self._health_timeout, 90.0))
             if (
@@ -1370,26 +1412,32 @@ class PanelProvisioner:
                 ProvisioningPhase.VERIFYING,
                 ProvisioningPhase.PENDING_CONFIG_COMMIT,
             ):
-                await self._journal.async_transition(transaction, phase)
+                await advance(phase)
             if validate is not None:
                 await validate()
-            await self._journal.async_complete_commit(transaction, subentry_id=subentry_id)
-        except BaseException:
-            current = await self._journal.async_load()
-            if current is not None and current.phase is not ProvisioningPhase.COMMITTED:
-                staged = self._staged_release_factory(
-                    version, transaction, request.selected_components
-                )
-                outcome = await _settle(
-                    self._async_recovery_rollback(
-                        current, shell, snapshot, staged, original_code="health_failed"
-                    )
-                )
-                if outcome.error is not None:
-                    raise PanelProvisioningError("rollback_failed") from None
+            committing = True
+            await self._journal.async_complete_commit(
+                transaction,
+                subentry_id=subentry_id,
+                expected=armed,
+                expected_active=record,
+                authorize=authorize,
+            )
+        except BaseException as primary:
+            outcome = await _settle(compensate())
+            if outcome.cancellation is not None:
+                raise outcome.cancellation from None
+            if isinstance(primary, asyncio.CancelledError):
+                raise
+            if isinstance(outcome.error, (PanelProvisioningError, PanelOpError)):
+                raise outcome.error from None
+            if outcome.error is not None:
+                raise PanelProvisioningError("rollback_failed") from None
             raise
         finally:
-            await _settle_close(observer.async_close)
+            closed = await _settle_close(observer.async_close)
+            if closed.cancellation is not None:
+                raise closed.cancellation from None
 
     async def _async_install_body(
         self,
@@ -3409,7 +3457,8 @@ async def _settle_action_step(
 
     task = asyncio.create_task(invoke())
     try:
-        await asyncio.shield(task)
+        await asyncio.wait({task})
+        task.result()
     except asyncio.CancelledError:
         # Initiate termination once, then let the helper fence its process before unlock.
         task.cancel()
@@ -3420,21 +3469,12 @@ async def _settle_action_step(
 async def _settle(operation: Awaitable[Any]) -> _Settlement:
     """Settle cleanup despite caller cancellation and retain no raw detail."""
     task = asyncio.ensure_future(operation)
-    owner = asyncio.current_task()
-    observed_cancellations = owner.cancelling() if owner is not None else 0
     cancellation: asyncio.CancelledError | None = None
     while not task.done():
         try:
-            await asyncio.shield(task)
+            await asyncio.wait({task})
         except asyncio.CancelledError as error:
-            current_cancellations = owner.cancelling() if owner is not None else 0
-            if current_cancellations > observed_cancellations:
-                cancellation = error
-                observed_cancellations = current_cancellations
-            if task.done():
-                break
-        except BaseException:
-            break
+            cancellation = error
     failure: BaseException | None = None
     try:
         task.result()

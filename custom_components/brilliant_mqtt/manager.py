@@ -1918,7 +1918,7 @@ class PanelManager:
             await shell.reconnect_for_transfer(pin)
             if _connect_retry_clock() >= intent.deadline:
                 raise TimeoutError
-            await shell.put_bytes(archive, panel_ops._STAGING_TARBALL, 0o600)
+            await shell.replay_archive(archive)
             self.update_status.pop("error", None)
 
     async def async_update_agent(

@@ -55,7 +55,10 @@ admission audit can already exist. Leave any existing retained baseline intact.
 
 If the check fails, candidate staging stops. The new ID may remain on disk.
 A missing acknowledgement can mean the restart ran. HA attempts a bounded
-service start after a failed or unacknowledged restart. Check the incumbent
+service start after a failed or unacknowledged restart, or if the restart was
+acknowledged but fresh health failed or was cancelled. The start uses the same
+fenced session, never a second restart. Acknowledgement of a start is not
+proof of health and does not let the update proceed. Check the incumbent
 service, MQTT health and live configuration before retrying, especially after
 a disconnect or cancellation. Never copy an old environment over a newer edit.
 A timed-out remote operation may still be in flight.
@@ -419,6 +422,22 @@ credential, component selection and pin, compares the requested version, ordinal
 and digests, and compares the read-only probe to admission. MQTT availability
 cannot commit a deployment. The observer requires matching panel, version and
 fresh deployment ID, and a generation check must still succeed before commit.
+
+For a pilot update the reconnect compares the original probe against the
+admission and the exact captured deployment ID, including the pilot's authorized
+rotation. An unrelated identity change still blocks replay. HA checks the
+original active and retained records together, including during replay, and
+refuses to adopt replacement evidence even under the same transaction ID.
+The durable update request must still match its last checkpoint.
+
+Cancellation stops forward progress. Once activation is pending, HA settles
+same-session compensation before releasing the operation lock, including on
+repeated cancellation. If compensation fails, preserve the failed rollback
+and its retained baseline. A restart may restore the predecessor; that is not
+a successful update. Verify restoration and resolve the retained transaction
+before requesting a fresh update. If the records disagree, stop and reconcile
+them rather than starting a second writer or clearing storage. No automatic
+retry of a capture with a lost publication reply is authorized.
 
 On a legacy entry with automatic host-key trust enabled, a successful re-pin
 saves the rotated key and ends the pending update with `update_owner_changed`.
