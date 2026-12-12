@@ -46,7 +46,7 @@ _PIN = "SHA256:" + "a" * 43
         ("probe_refused", "rehearsal_snapshot_failed"),
         ("wrong_version", "rehearsal_health_mismatch"),
         ("stale_deployment", "rehearsal_health_timeout"),
-        ("drift", "rehearsal_correlation_failed"),
+        ("drift", "release_identity_changed"),
         ("slow_refresh", None),
     ],
 )

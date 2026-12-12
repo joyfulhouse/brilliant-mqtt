@@ -42,6 +42,10 @@ class RehearsalStage(StrEnum):
     CLOSE = "close"
 
 
+# Actionable panel evidence keeps its own code: a bridge that crash-loops after
+# fresh health, or changed release bytes, must not read as a generic stage failure.
+_PASSTHROUGH_CODES = frozenset({"service_crash_looping", "release_identity_changed"})
+
 REHEARSAL_ERRORS = frozenset(
     f"rehearsal_{stage}_{reason}" for stage in RehearsalStage for reason in ("timeout", "failed")
 ) | {"rehearsal_health_mismatch", "rehearsal_snapshot_changed"}
@@ -113,11 +117,17 @@ BRILLIANT_REHEARSE"""
 async def _bounded[T](operation: Awaitable[T], seconds: float, stage: RehearsalStage) -> T:
     """Bound even a transport that ignores cancellation during teardown."""
     reason = "failed"
+    passthrough: str | None = None
 
     async def capture() -> tuple[T] | None:
-        nonlocal reason
+        nonlocal reason, passthrough
         try:
             return (await operation,)
+        except PanelOpError as error:
+            code = str(error).partition(":")[0]
+            if code in _PASSTHROUGH_CODES:
+                passthrough = code
+            return None
         except TimeoutError:
             reason = "timeout"
             return None
@@ -135,6 +145,8 @@ async def _bounded[T](operation: Awaitable[T], seconds: float, stage: RehearsalS
         done, _ = await asyncio.wait({task}, timeout=seconds)
         if done and not task.cancelled() and (result := task.result()) is not None:
             return result[0]
+        if done and passthrough is not None:
+            raise PanelOpError(passthrough)
         raise PanelOpError(f"rehearsal_{stage}_{reason if done else 'timeout'}")
     finally:
         if not task.done():

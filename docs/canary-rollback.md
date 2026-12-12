@@ -108,7 +108,10 @@ concerns fresh MQTT proof; `health_mismatch` means the observed identity did
 not match. A `snapshot`, `correlation` or `close` error occurs after health
 was observed, before baseline capture. `rehearsal_snapshot_changed` means
 that a completed resample did not match the expected state. Do not infer an
-unhealthy bridge or repeat a restart from those codes. A rotated deployment
+unhealthy bridge or repeat a restart from those codes. Actionable panel
+evidence keeps its own code instead: `service_crash_looping` means the
+restarted bridge or a watchdog kept restarting after fresh health, and
+`release_identity_changed` means installed release bytes changed. A rotated deployment
 ID can invalidate a previous override; verify current identity afresh.
 
 Before considering wider use, record the pilot build and layout, restart
