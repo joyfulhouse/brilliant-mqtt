@@ -27,6 +27,7 @@ class MeshInventory:
     provenance: CaptureProvenance
     peripheral_ids: frozenset[str] | None
     count: int = 0
+    supported_ids: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)

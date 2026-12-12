@@ -342,10 +342,21 @@ async def test_oversized_push_counts_before_copying_masks_or_fields(
             raise AssertionError("overflow must preflight before field extraction")
 
     inspected = 0
+    field_reads = 0
+
+    class ReportedField:
+        def __init__(self, index: int) -> None:
+            self.index = index
+
+        @property
+        def variable_name(self) -> str:
+            nonlocal field_reads
+            field_reads += 1
+            return f"field-{self.index}"
 
     class PositiveMask:
         deleted = False
-        modified_variables: tuple[()] = ()
+        modified_variables = tuple(ReportedField(i) for i in range(30))
         deleted_variables: tuple[()] = ()
 
         def __init__(self, pid: str) -> None:
@@ -390,6 +401,7 @@ async def test_oversized_push_counts_before_copying_masks_or_fields(
     def before_disable(boundary: CaptureProvenance) -> None:
         nonlocal disable_calls
         disable_calls += 1
+        assert field_reads == 0
         assert not created and not new_routes
         assert registry_before.owners == owners_before
         assert rig.bridge._mesh_route_owners == routes_before
@@ -418,6 +430,7 @@ async def test_oversized_push_counts_before_copying_masks_or_fields(
     assert rig.adapter.mesh_admission_open
     assert not rig.adapter.consume_mesh_fatal()
     assert inspected == 257
+    assert field_reads == 0
     assert not rig.harness.write_starts
     assert disable_calls == 1 and not created and not new_routes
 

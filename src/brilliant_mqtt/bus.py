@@ -28,6 +28,7 @@ from typing import Any, NamedTuple
 
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.diagnostics import ResponseDiagnostics, WriteOutcome
+from brilliant_mqtt.mapping import AUX_SPECS
 from brilliant_mqtt.mesh_ingress import (
     MESH_RECORD_LIMIT,
     MeshCapture,
@@ -295,7 +296,6 @@ class _PeripheralMask:
     peripheral_id: str
     reported: frozenset[str] = frozenset()
     removed: frozenset[str] = frozenset()
-    deleted: bool = False
     reliable: bool = True
 
 
@@ -303,59 +303,86 @@ class _PeripheralMask:
 class _NotificationDevice:
     id: str
     peripherals: Any
-    masks: tuple[_PeripheralMask, ...] | None
+    modified_peripherals: Any
     deleted: bool
 
 
-def _notification_masks(
-    notification: Any, *, limit: int | None = None
-) -> tuple[_PeripheralMask, ...] | None:
+def _mesh_reports(modified: Any, peripherals: Any) -> tuple[int, Iterable[tuple[str, Any]]]:
+    """Bound positive membership before touching field names or allocating owners.
+
+    The raw deltas never leave synchronous dispatch. Stream fitting batches
+    in wire order so even a long run of removals needs no deletion buffer.
+    """
+    if isinstance(modified, (list, tuple)):
+        reports: dict[str, Any] = {}
+        deletions = False
+        ambiguous = False
+        for entry in modified:
+            if getattr(entry, "deleted", False) is True:
+                deletions = True
+                continue
+            pid = getattr(entry, "peripheral_id", None)
+            if not isinstance(pid, str) or not pid or pid in reports:
+                ambiguous = True
+                continue
+            if pid not in peripherals:
+                continue
+            if not isinstance(getattr(entry, "modified_variables", None), (list, tuple)):
+                continue
+            if not isinstance(getattr(entry, "deleted_variables", ()), (list, tuple)):
+                continue
+            reports[pid] = entry
+            if len(reports) > MESH_RECORD_LIMIT:
+                return len(reports), ()
+        if deletions:
+            # Ambiguous reports cannot create bindings, but explicit removals
+            # backed by mirror absence still revoke them.
+            if ambiguous:
+                reports.clear()
+            return len(reports), _ordered_mesh_reports(modified, reports, peripherals)
+        if not ambiguous:
+            return len(reports), reports.items()
+    # Missing or ambiguous deltas allow only bounded, evidence-neutral metadata.
+    if len(peripherals) > MESH_RECORD_LIMIT:
+        return 0, ()
+    return 0, ((pid, None) for pid in peripherals)
+
+
+def _ordered_mesh_reports(
+    modified: Iterable[Any], reports: dict[str, Any], peripherals: Any
+) -> Iterable[tuple[str, Any]]:
+    for entry in modified:
+        pid = getattr(entry, "peripheral_id", None)
+        if not isinstance(pid, str) or not pid:
+            continue
+        if getattr(entry, "deleted", False) is True:
+            if pid not in peripherals:
+                yield pid, entry
+        elif reports.get(pid) is entry:
+            yield pid, entry
+
+
+def _notification_mask(pid: str, entry: Any) -> _PeripheralMask:
     """Copy only names/deletion flags, never unvalidated delta values."""
-    modified = getattr(notification, "modified_peripherals", None)
-    if not isinstance(modified, (list, tuple)):
-        return None
-    result: list[_PeripheralMask] = []
-    seen: set[str] = set()
-    for peripheral in modified:
-        # One extra explicit PID is sufficient to prove capacity overflow.
-        if limit is not None and len(result) > limit:
+    reported: set[str] = set()
+    removed: set[str] = set()
+    reliable = True
+    for variable in entry.modified_variables:
+        name = getattr(variable, "variable_name", None)
+        if not isinstance(name, str) or not name or name in reported or name in removed:
+            reliable = False
             break
-        pid = getattr(peripheral, "peripheral_id", None)
-        if not isinstance(pid, str) or not pid or pid in seen:
-            return None
-        seen.add(pid)
-        if getattr(peripheral, "deleted", False) is True:
-            result.append(_PeripheralMask(pid, deleted=True))
-            continue
-        variables = getattr(peripheral, "modified_variables", None)
-        deleted_variables = getattr(peripheral, "deleted_variables", ())
-        if not isinstance(variables, (list, tuple)) or not isinstance(
-            deleted_variables, (list, tuple)
-        ):
-            result.append(_PeripheralMask(pid, reliable=False))
-            continue
-        reported: set[str] = set()
-        removed: set[str] = set()
-        reliable = True
-        for variable in variables:
-            name = getattr(variable, "variable_name", None)
-            if not isinstance(name, str) or not name or name in reported or name in removed:
-                reliable = False
-                break
-            if getattr(variable, "deletion", False) is True:
-                removed.add(name)
-            else:
-                reported.add(name)
-        for variable in deleted_variables:
-            name = getattr(variable, "variable_name", None)
-            if not isinstance(name, str) or not name or name in reported:
-                reliable = False
-                break
+        if getattr(variable, "deletion", False) is True:
             removed.add(name)
-        result.append(
-            _PeripheralMask(pid, frozenset(reported), frozenset(removed), reliable=reliable)
-        )
-    return tuple(result)
+        else:
+            reported.add(name)
+    for variable in getattr(entry, "deleted_variables", ()):
+        name = getattr(variable, "variable_name", None)
+        if not isinstance(name, str) or not name or name in reported:
+            reliable = False
+            break
+        removed.add(name)
+    return _PeripheralMask(pid, frozenset(reported), frozenset(removed), reliable=reliable)
 
 
 class _PendingPeripheral:
@@ -565,10 +592,7 @@ def _make_observer_class(base: Any) -> Any:
                     _NotificationDevice(
                         updated.id,
                         peripherals,
-                        _notification_masks(
-                            notification,
-                            limit=MESH_RECORD_LIMIT if updated.id == "ble_mesh" else None,
-                        ),
+                        getattr(notification, "modified_peripherals", None),
                         getattr(notification, "deleted", False) is True,
                     )
                 )
@@ -1466,41 +1490,25 @@ class RpcBusAdapter:
                 self._mesh_deliver(MeshInventory(push_boundary(), frozenset()), sinks)
             return
         peripherals = getattr(raw_device, "peripherals", None)
-        masks: tuple[_PeripheralMask, ...] | None = getattr(raw_device, "masks", None)
         if peripherals is None:
             return
-        count = (
-            sum(
-                not mask.deleted and mask.reliable and mask.peripheral_id in peripherals
-                for mask in masks
-            )
-            if masks is not None
-            else 0
-        )
+        modified = getattr(raw_device, "modified_peripherals", None)
+        count, candidates = _mesh_reports(modified, peripherals)
         if count > MESH_RECORD_LIMIT:
             self._mesh_control(MeshInventory(push_boundary(), None, count))
             return
-        # An oversized copied mirror has no inventory authority. Explicit
-        # bounded deltas remain useful without enumerating unrelated entries.
-        if masks is None and len(peripherals) > MESH_RECORD_LIMIT:
-            return
-        candidates = (
-            tuple((mask.peripheral_id, mask) for mask in masks)
-            if masks is not None
-            else tuple((pid, None) for pid in peripherals)
-        )
         holders: list[_PendingPeripheral] = []
         legacy_variables = any(cb not in self._mesh_metadata_cbs for cb, _ in admitted)
-        for pid, mask in candidates:
-            if mask is not None and mask.deleted:
-                if pid not in peripherals:
-                    sinks = self._mesh_control_sinks()
-                    if sinks:
-                        self._mesh_deliver(MeshPeripheralAbsent(push_boundary(), pid), sinks)
+        for pid, entry in candidates:
+            if getattr(entry, "deleted", False) is True:
+                sinks = self._mesh_control_sinks()
+                if sinks:
+                    self._mesh_deliver(MeshPeripheralAbsent(push_boundary(), pid), sinks)
                 continue
             scopes = self._mesh_fields(pid)
-            if not scopes or pid not in peripherals:
+            if not scopes:
                 continue
+            mask = _notification_mask(pid, entry) if entry is not None else None
             capture_boundary = push_boundary()
             fields = frozenset().union(*(names for _, names in scopes))
             snapshot = _snapshot_peripheral(
@@ -1764,7 +1772,19 @@ class RpcBusAdapter:
             if device_id == "ble_mesh" and self._mesh_sinks:
                 count = len(raw_device.peripherals)
                 ids = frozenset(raw_device.peripherals) if count <= MESH_RECORD_LIMIT else None
-                self._mesh_control(MeshInventory(boundary, ids, count))
+                # Capacity uses every raw ID. Only a read fenced against creation
+                # needs to compare supported membership with existing owners.
+                supported = None
+                if ids is not None and boundary.sequence < self.mesh_creation_floor:
+                    supported = frozenset(
+                        pid
+                        for pid in ids
+                        if kind_for_peripheral_type(
+                            int(raw_device.peripherals[pid].peripheral_type)
+                        )
+                        in AUX_SPECS
+                    )
+                self._mesh_control(MeshInventory(boundary, ids, count, supported))
                 if ids is None:
                     continue
                 for pid in raw_device.peripherals:

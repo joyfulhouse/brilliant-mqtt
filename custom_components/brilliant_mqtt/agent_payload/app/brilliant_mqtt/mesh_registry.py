@@ -229,14 +229,16 @@ class MeshRegistry:
                     return
             if not current or boundary.sequence < self.bus.mesh_creation_floor:
                 if current:
+                    supported = event.supported_ids if event.supported_ids is not None else ids
                     self.inventory_ready = (
                         self.inventory_ready
                         and not self.disabled
                         and not self._retired
-                        and ids == frozenset(self._bindings)
+                        and supported == self._bindings.keys()
                         and all(self.live(owner) for owner in self.owners)
                     )
-                    self.changed()
+                    if not self.inventory_ready:
+                        self.changed()
                 # Readiness/creation may be fenced while independent field
                 # omissions still precede their own watermarks on known owners.
                 if ids is not None:
@@ -395,13 +397,27 @@ class MeshRegistry:
             not self.live(binding.owner) or not binding.owner.accepts_capture(boundary)
         ):
             return
+        if binding is not None and not event.capture.reliable:
+            # Copied metadata can rename a binding, but cannot extend its life
+            # or fence a delayed trusted retype, omission or removal.
+            if boundary.sequence > binding.metadata_sequence:
+                owner = binding.owner
+                binding.metadata_sequence = boundary.sequence
+                if event.metadata.name != owner.metadata.name:
+                    renamed = replace(owner.metadata, name=event.metadata.name)
+                    self.dispatch(owner, UpdateMetadata(self.envelope(owner, boundary), renamed))
+                    self.changed()
+            return
         metadata = self._metadata(event, binding)
         if binding is not None and boundary.sequence <= binding.metadata_sequence:
-            metadata = replace(
-                binding.owner.metadata,
-                binding_dimmable=metadata.binding_dimmable,
-                binding_max_intensity=metadata.binding_max_intensity,
-            )
+            if boundary.sequence <= binding.existence_sequence:
+                metadata = replace(
+                    binding.owner.metadata,
+                    binding_dimmable=metadata.binding_dimmable,
+                    binding_max_intensity=metadata.binding_max_intensity,
+                )
+            else:
+                metadata = replace(metadata, name=binding.owner.metadata.name)
         if metadata.kind not in AUX_SPECS:
             if binding is not None:
                 self._absence(binding, boundary)
