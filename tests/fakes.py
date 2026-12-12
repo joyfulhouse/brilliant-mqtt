@@ -25,7 +25,13 @@ from brilliant_ha_mirror.mapping import HaEntity, PeripheralSpec, ServiceCall
 from brilliant_mqtt import mqttio
 from brilliant_mqtt import retained_topics as retained_topics_module
 from brilliant_mqtt.commands import VarSet
-from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance, DeviceKind, Variable
+from brilliant_mqtt.model import (
+    BrilliantDevice,
+    CaptureProvenance,
+    DeviceKind,
+    MeshInventory,
+    Variable,
+)
 from brilliant_mqtt.write_admission import AdmissionTicket, WriteClass
 
 
@@ -65,9 +71,16 @@ class FakeBus:
         self.set_variables_error: Exception | None = None
         # Returned by set_variables as the normalized transport-ack receipt.
         self.set_variables_receipt: str = "FakeSetVariablesResponse()"
+        # Tickets of writes that hit the caller deadline (#225). Only an
+        # ``asyncio.TimeoutError`` models that detach: the ticket stays
+        # UNSETTLED so a test can deliver the late outcome via mark_settled.
+        # Every other outcome -- a builtin TimeoutError (the panel lib's fast
+        # "No response received!") included -- settles the ticket at once.
+        self.detached_tickets: list[AdmissionTicket] = []
         self._capture_generation = 1
         self._capture_sequence = 0
         self._field_eras: dict[tuple[str, str, str], int] = {}
+        self._mesh_inventory_cbs: list[Callable[[MeshInventory], bool]] = []
 
     @property
     def capture_generation(self) -> int:
@@ -85,7 +98,36 @@ class FakeBus:
         pass
 
     async def get_all(self) -> list[BrilliantDevice]:
-        return [self._captured(device, complete=True) for device in self._devices]
+        self._capture_sequence += 1
+        boundary = CaptureProvenance(self.capture_generation, self._capture_sequence)
+        for callback in self._mesh_inventory_cbs:
+            callback(MeshInventory(0, provenance=boundary, phase="begin"))
+        devices = [self._captured(device, complete=True) for device in self._devices]
+        devices = [
+            replace(d, capture_provenance=replace(d.capture_provenance, sequence=boundary.sequence))
+            if d.device_id == "ble_mesh" and d.capture_provenance is not None
+            else d
+            for d in devices
+        ]
+        ids = frozenset(d.peripheral_id for d in devices if d.device_id == "ble_mesh")
+        evidence = MeshInventory(
+            len(ids), ids, complete=True, provenance=boundary, phase="complete"
+        )
+        accepted = all([callback(evidence) for callback in self._mesh_inventory_cbs])
+        return [d for d in devices if accepted or d.device_id != "ble_mesh"]
+
+    def on_mesh_inventory(
+        self,
+        callback: Callable[[MeshInventory], bool],
+        *,
+        tracked_ids: Callable[[], frozenset[str]],
+        want_device: Callable[[str], bool],
+        can_write: Callable[[str], bool],
+    ) -> None:
+        def deliver(evidence: MeshInventory) -> bool:
+            return callback(evidence) if want_device("ble_mesh") else True
+
+        self._mesh_inventory_cbs.append(deliver)
 
     async def get_peripheral(self, device_id: str, peripheral_id: str) -> BrilliantDevice | None:
         self.scoped_reads.append((device_id, peripheral_id))
@@ -116,7 +158,7 @@ class FakeBus:
     def _captured(self, device: BrilliantDevice, *, complete: bool) -> BrilliantDevice:
         if device.kind is DeviceKind.HARDWARE and device.capture_provenance is not None:
             return device
-        if device.device_id == "ble_mesh" or device.kind not in (
+        if device.device_id != "ble_mesh" and device.kind not in (
             DeviceKind.LIGHT,
             DeviceKind.SWITCH,
             DeviceKind.HARDWARE,
@@ -170,9 +212,18 @@ class FakeBus:
         ticket: AdmissionTicket | None = None,
     ) -> str:
         self._mark_issued(device_id, peripheral_id, sets, ticket)
-        if self.set_variables_error is not None:
-            raise self.set_variables_error
+        error = self.set_variables_error
+        if error is not None:
+            # py3.10: the builtin TimeoutError is NOT an asyncio.TimeoutError.
+            if isinstance(error, asyncio.TimeoutError):
+                if ticket is not None:
+                    self.detached_tickets.append(ticket)
+            elif ticket is not None:
+                ticket.mark_settled(error)
+            raise error
         self.commands.append((device_id, peripheral_id, list(sets)))
+        if ticket is not None:
+            ticket.mark_settled(self.set_variables_receipt)
         return self.set_variables_receipt
 
     def _mark_issued(

@@ -28,11 +28,12 @@ from brilliant_mqtt.bus import RpcBusAdapter, _session_client_name
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.mapping import EntityDescriptor
-from brilliant_mqtt.model import BrilliantDevice, DeviceKind, Variable
+from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance, DeviceKind, Variable
 from brilliant_mqtt.mqttio import _InboundMessage, _TopicDispatcher
 from brilliant_mqtt.write_admission import (
     AdmissionTicket,
     Superseded,
+    WriteCancelled,
     WriteClass,
     WriteResult,
     command_admission,
@@ -644,7 +645,13 @@ class TestInteractiveScheduling:
         bridge = Bridge(harness.adapter, FakeMqtt(), "test", sleep=FakeSleeper())
         topic = "brilliant/test/slider/set"
         bridge._devices["slider"] = device
+        # This scheduler unit fixture starts with an already-settled mesh scope.
+        bridge._mesh_disabled = False
+        bridge._mesh_decision = "online"
+        bridge._mesh_availability = "online"
+        device.capture_provenance = CaptureProvenance(harness.adapter.capture_generation, 0)
         bridge._by_cmd_topic[topic] = ("slider", None)
+        bridge._subscribed.add(topic)
 
         async def handle(message: _InboundMessage) -> None:
             await bridge._on_command(message.topic, message.payload)
@@ -677,7 +684,7 @@ class TestInteractiveScheduling:
             await harness.drain()
             assert harness.observer.max_in_flight == {"ble_mesh": 1}
             assert not harness.adapter._write_admissions
-            assert not bridge._pending_mesh
+            assert not bridge._mesh.pending_view
         finally:
             await harness.drain()
             await dispatcher.shutdown()
@@ -737,13 +744,20 @@ class TestInteractiveScheduling:
             },
         )
         sleeper = FakeSleeper()
-        bridge = Bridge(adapter, FakeMqtt(), "test", sleep=sleeper)
+        clock = FakeClock()
+        adapter._clock = clock
+        bridge = Bridge(adapter, FakeMqtt(), "test", clock=clock, sleep=sleeper)
         topic = (
             "brilliant/test/slider/set_screen_brightness"
             if auxiliary
             else "brilliant/test/slider/set"
         )
         bridge._devices["slider"] = device
+        if device_id == "ble_mesh":
+            bridge._mesh_disabled = False
+            bridge._mesh_decision = "online"
+            bridge._mesh_availability = "online"
+            device.capture_provenance = CaptureProvenance(adapter.capture_generation, 0)
         descriptor = (
             EntityDescriptor(
                 "number",
@@ -757,7 +771,12 @@ class TestInteractiveScheduling:
             if auxiliary
             else None
         )
+        if device_id == "ble_mesh" and auxiliary:
+            # Use a snapshot that actually exposes this synthetic number route.
+            device.kind = DeviceKind.HARDWARE
+            device.variables["screen_brightness"] = Variable("screen_brightness", "0")
         bridge._by_cmd_topic[topic] = ("slider", descriptor)
+        bridge._subscribed.add(topic)
 
         async def handle(message: _InboundMessage) -> None:
             await bridge._on_command(message.topic, message.payload)
@@ -789,7 +808,7 @@ class TestInteractiveScheduling:
             ]
             assert observer.max_in_flight == 1
             if device_id == "ble_mesh" and not auxiliary:
-                assert bridge._pending_mesh["slider"].targets == {"intensity": "120"}
+                assert bridge._mesh.pending_view["slider"].targets == {"intensity": "120"}
                 assert sleeper.requested == [80.0]
         finally:
             observer.release.set()
@@ -1142,6 +1161,88 @@ class TestDetachedWrites:
         assert failed and failed[0].exc_info is not None
         # The task's exception was retrieved (no "never retrieved" at GC).
         assert task.exception() is not None
+
+    async def test_late_completion_reaches_the_settle_callback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#225: the detached write's late receipt reaches its ticket's callback."""
+        monkeypatch.setattr(bus_mod, "_WRITE_DEADLINE_S", 0.01)
+        observer, adapter = _gated_adapter()
+        ticket = AdmissionTicket()
+        with pytest.raises(asyncio.TimeoutError):
+            await adapter.set_variables("ble_mesh", "p", [VarSet("on", "0")], ticket=ticket)
+        assert not ticket.settled
+        seen: list[object] = []
+        ticket.set_settle_callback(seen.append)
+
+        observer.release.set()
+        await asyncio.gather(*adapter._write_tasks)
+        await _settle()
+
+        assert seen == ["'ok'"]
+        await adapter.shutdown()
+
+    async def test_late_failure_reaches_the_settle_callback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(bus_mod, "_WRITE_DEADLINE_S", 0.01)
+        error = RuntimeError("late boom")
+        observer, adapter = _gated_adapter(fail_with=error)
+        ticket = AdmissionTicket()
+        with pytest.raises(asyncio.TimeoutError):
+            await adapter.set_variables("ble_mesh", "p", [VarSet("on", "0")], ticket=ticket)
+        seen: list[object] = []
+        ticket.set_settle_callback(seen.append)
+
+        observer.release.set()
+        await asyncio.gather(*adapter._write_tasks, return_exceptions=True)
+        await _settle()
+
+        assert seen == [error]
+        await adapter.shutdown()
+
+    async def test_shutdown_of_detached_write_settles_write_cancelled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(bus_mod, "_WRITE_DEADLINE_S", 0.01)
+        _observer, adapter = _gated_adapter()
+        ticket = AdmissionTicket()
+        with pytest.raises(asyncio.TimeoutError):
+            await adapter.set_variables("ble_mesh", "p", [VarSet("on", "0")], ticket=ticket)
+        seen: list[object] = []
+        ticket.set_settle_callback(seen.append)
+
+        await adapter.shutdown()  # cancels the still-running detached RPC
+        await _settle()
+
+        assert len(seen) == 1 and isinstance(seen[0], WriteCancelled)
+
+    async def test_failing_settle_callback_is_contained(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(bus_mod, "_WRITE_DEADLINE_S", 0.01)
+        observer, adapter = _gated_adapter()
+        ticket = AdmissionTicket()
+        with pytest.raises(asyncio.TimeoutError):
+            await adapter.set_variables("ble_mesh", "p", [VarSet("on", "0")], ticket=ticket)
+
+        def fail(_outcome: object) -> None:
+            raise RuntimeError("private-payload-sentinel")
+
+        ticket.set_settle_callback(fail)
+        with caplog.at_level(logging.WARNING, logger="brilliant_mqtt.bus"):
+            observer.release.set()
+            await asyncio.gather(*adapter._write_tasks)
+            await _settle()
+
+        failures = [r for r in caplog.records if r.getMessage().startswith("WRITE_SETTLE")]
+        assert [r.getMessage() for r in failures] == ["WRITE_SETTLE_CALLBACK_FAILED RuntimeError"]
+        assert failures[0].exc_info is None
+        assert "private-payload-sentinel" not in caplog.text
+        # The lane still moved on: the next write is admitted and served.
+        observer.release.set()
+        assert await adapter.set_variables("ble_mesh", "p", [VarSet("on", "1")]) == "'ok'"
+        await adapter.shutdown()
 
     async def test_hard_cap_latches_once_for_several_capped_writes(
         self,

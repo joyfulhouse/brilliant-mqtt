@@ -1627,13 +1627,17 @@ class SceneBridge:
         if quarantined is not None:
             held_key, held = quarantined
             candidates.append(("quarantined", held_key, held.sha256, held))
+        # Match transport status precedence while retaining earlier attributable drops.
+        blocked = self._quarantine.blocked
+        if blocked is not None:
+            prior = self._quarantine.get(blocked.record)
+            if prior is not None and prior.sha256 != blocked.sha256:
+                prior = None
+            candidates.append(("blocked", blocked.record, blocked.sha256, prior))
         candidates.extend(
             ("suspect", key, evidence.sha256, evidence)
             for key, evidence in self._quarantine.suspects
         )
-        blocked = self._quarantine.blocked
-        if blocked is not None:
-            candidates.append(("blocked", blocked.record, blocked.sha256, None))
         details: OutboxDetails | None = None
         for state, record, sha256, suspect in candidates:
             payload = self._live_payload(record, sha256)

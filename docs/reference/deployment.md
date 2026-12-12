@@ -348,5 +348,18 @@ files, changed no services, contacted no MQTT broker, and actuated no circuit.
   snapshot. Merely stopping the candidate is not an exact restoration.
 - Discovery topics are retained — to fully remove an entity from HA, publish an
   empty retained payload to its `homeassistant/<component>/<unique_id>/config`.
+  Coherent explicit whole-device deletion retires the mesh inventory. Missing
+  IDs in complete inventories, per-peripheral deletion and ordinary empty reads
+  do not retire loads. Inventory-inferred removal is deferred to a later change.
+  A routine complete read in a healthy scope temporarily blocks new mesh
+  admissions while existing loads and infrastructure remain eligible for writes;
+  ordinary and hot polling keep the mesh ONLINE. Inventories above 256 raw
+  members (including infrastructure), missing or failed complete evidence,
+  generation changes and pending cleanup select OFFLINE and disable all new mesh
+  native starts. Recovery requires a newer non-empty, settled fitting full read
+  after cleanup and local acceptance of the current ONLINE publication;
+  an empty mirror cannot recover a disabled or initially unknown scope. An empty
+  read in an already healthy scope preserves loads and may finish its harmless
+  transient read fence. Panel service continues while mesh is unavailable.
 - When decommissioning a panel entirely, also clear its retained
   `brilliant/<panel>/bridge` meta topic the same way.

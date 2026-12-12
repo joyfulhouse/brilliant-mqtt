@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A mesh light or switch write that takes longer than the 5 second bus
+  deadline no longer publishes the old state as truth (#225). Previously the
+  next poll treated the mirror's pre-write value as a contradiction, and the
+  bridge never learned the write's late outcome. A late acceptance then had
+  no 80 second confirm hold, which reopened the false-state window from #46.
+  While the native write is still running, differing observations are now
+  ignored. A late failure publishes `failed` with the observed state. A late
+  acceptance synchronously starts a full 80 second confirm window, fenced
+  against older captured snapshots and independent of MQTT publication
+  delays. Confirmation freshness uses native capture time, and a reconnect
+  retires evidence from the prior native session. A newer contradiction at
+  the deadline cannot be overwritten by an older match. Success at the
+  caller-timeout boundary retains its receipt and acceptance fence. A late
+  timeout or cancellation resumes normal contradiction handling. A fast native "No
+  response received!" timeout is still contradicted on the next poll. The
+  peer churn that makes these writes slow is native firmware behaviour and
+  is not changed here.
+
+
 ## [0.13.1] - 2026-12-11
 
 Prerelease candidate with bundled agent 0.12.1, release ordinal 8 and
@@ -14,6 +35,12 @@ unchanged voice payload 0.1.1.
 
 ### Fixed
 
+- Mesh availability uses one serialized publisher across polling, recovery and
+  leadership withdrawal. Healthy complete reads preserve ONLINE and existing
+  write eligibility while fencing new admissions; capacity uncertainty closes
+  new native starts until settled recovery and current ONLINE acceptance.
+  Explicit whole-device deletion retires mesh loads; empty inventories do not
+  (Refs #225).
 - Broker validation now returns to the form with an error when Home Assistant
   MQTT is unavailable, avoiding a loop that could freeze Core during setup or
   broker changes (#304, also shipped in stable 0.12.3 for #303).

@@ -289,8 +289,14 @@ def _qualified(value: object, allowed: frozenset[str]) -> str:
 
 
 def _protected_unit(value: str, known_names: frozenset[str] = frozenset()) -> bool:
-    stem = value.rsplit(".", 1)[0].split("@", 1)[0]
-    known_stems = {name.rsplit(".", 1)[0].split("@", 1)[0] for name in known_names}
+    base, dot, unit_type = value.rpartition(".")
+    stem = (base if dot else value).split("@", 1)[0]
+    # Symbolic targets have no type and must match protected names of any type.
+    known_stems = {
+        name.rsplit(".", 1)[0].split("@", 1)[0]
+        for name in known_names
+        if not dot or name.endswith(f".{unit_type}")
+    }
     protected_stems = _PROTECTED_STEMS | known_stems
     return (
         stem in protected_stems

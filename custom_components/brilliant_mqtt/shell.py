@@ -12,7 +12,7 @@ import asyncio
 import os
 import posixpath
 import stat
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import Protocol, cast
@@ -575,6 +575,15 @@ class _ShellOperations:
         self._conn: asyncssh.SSHClientConnection | None = None
         self._children: set[_AsyncsshPanelProcess] = set()
         self._reached_auth = False
+        self._upload_guard: Callable[[], Awaitable[None]] | None = None
+
+    def guard_uploads(self, check: Callable[[], Awaitable[None]]) -> None:
+        """Bind this connection's uploads to the action that owns it."""
+        self._upload_guard = check
+
+    async def _admit_upload(self) -> None:
+        if self._upload_guard is not None:
+            await self._upload_guard()
 
     def pinned_host_key(self) -> str | None:
         return self._pinned
@@ -696,12 +705,15 @@ class _ShellOperations:
                 # mode on fresh creates, but asyncssh ignores attrs when the file
                 # already exists ("wb" truncates, keeps old perms) — so also chmod
                 # the open (truncated-empty) handle BEFORE the data lands.
+                await self._admit_upload()
                 async with await sftp.open(
                     remote_path,
                     "wb",
                     attrs=SFTPAttrs(permissions=mode),
                 ) as f:
+                    await self._admit_upload()
                     await f.chmod(mode)  # converge pre-existing files; no-op on fresh creates
+                    await self._admit_upload()
                     await f.write(data)
 
     async def _async_upload_file(
@@ -712,11 +724,14 @@ class _ShellOperations:
         mode: int,
         idle_timeout: asyncio.Timeout | None = None,
     ) -> None:
+        await self._admit_upload()
         async with await sftp.open(remote_path, "wb", attrs=SFTPAttrs(permissions=mode)) as remote:
+            await self._admit_upload()
             await remote.chmod(mode)
             offset = 0
             while offset < entry.size:
                 data = await _async_local_io(partial(_read_local_chunk, entry, offset))
+                await self._admit_upload()
                 await remote.write(data)
                 offset += len(data)
                 if idle_timeout is not None:
@@ -740,6 +755,7 @@ class _ShellOperations:
                     )
                     if entry.directory:
                         if not await sftp.isdir(target):
+                            await self._admit_upload()
                             await sftp.mkdir(target, attrs=SFTPAttrs(permissions=0o700))
                     else:
                         await self._async_upload_file(
@@ -753,6 +769,7 @@ class _ShellOperations:
                             if entry.relative
                             else destination
                         )
+                        await self._admit_upload()
                         await sftp.chmod(target, entry.mode)
 
     async def put_file(self, local_path: str, remote_path: str, mode: int) -> None:

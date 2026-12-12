@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from brilliant_mqtt.commands import VarSet
-from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance
+from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance, MeshInventory
 from brilliant_mqtt.write_admission import AdmissionTicket, WriteClass, WriteResult
 
 
@@ -87,6 +87,23 @@ class BusClient(Protocol):
         """
         ...
 
+    def on_mesh_inventory(
+        self,
+        callback: Callable[[MeshInventory], bool],
+        *,
+        tracked_ids: Callable[[], frozenset[str]],
+        want_device: Callable[[str], bool],
+        can_write: Callable[[str], bool],
+    ) -> None:
+        """Apply membership/revocation synchronously, before fields or delivery.
+
+        Begin fences new members before the first await. Healthy reads keep
+        existing bindings eligible. Uncertainty closes all new native starts
+        until a fitting nonempty read settles and ONLINE is accepted.
+        The aggregate native predicate is checked again after the device lock.
+        """
+        ...
+
     def on_reconnect(self, cb: Callable[[], Awaitable[None]]) -> None:
         """Add a callback invoked after the bus session reconnects.
 
@@ -142,6 +159,15 @@ class BusClient(Protocol):
         For an issued wired write, call ticket.mark_issued with the current
         capture provenance after admission and the per-device lock, immediately
         before sending the native RPC. Omitting this disables the capture fence.
+
+        Call ticket.mark_settled for EVERY admitted write once its native work
+        ends, even after the caller returned or hit its deadline: the receipt,
+        the native exception, or WriteCancelled for cancelled, tombstoned and
+        never-issued work. A write still running at the caller deadline raises
+        asyncio.TimeoutError with the ticket unsettled; the bridge relies on
+        that to learn the detached RPC's late outcome (#225).
+        For success, stamp accepted_at in the capture provenance domain at
+        native return and invoke mark_settled synchronously before yielding.
         """
         ...
 

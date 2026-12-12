@@ -18,7 +18,7 @@ publishes are needed for these operations.
    payload ends with no staging or layout change. A migration with a mixture of
    unchanged and differing components is refused so unchanged selectors survive;
    use the targeted component management path instead.
-2. Run the targeted update. Before any CA, config, or code mutation, the integration
+2. Run the targeted update. Before any candidate CA, config, or code mutation, the integration
    captures a complete baseline and durably records `armed`. Capture fails closed
    if code is missing, deployment correlation is unsupported, the prior bridge
    cannot run, storage is insufficient, or a bound is exceeded. An existing
@@ -36,6 +36,35 @@ publishes are needed for these operations.
    any state including `restored`. They still restore the installed release's
    units, configuration and services, and refuse with
    `baseline_retained_finalize_first` when code would be needed.
+
+## Incumbent restart pilot (off by default)
+
+Only for a supervised trial on the designated i.MX6, set the HA process
+environment variable `BRILLIANT_INCUMBENT_PILOT_FINGERPRINT` to that one
+verified SSH SHA256 fingerprint. Leave it unset in normal use and remove it
+after the trial. Avoid concurrent panel or broker edits. First installs with no
+prior bridge skip the check. Use a running bridge with a single existing
+32-character lowercase hexadecimal deployment ID and deployment-aware metadata.
+
+On an admitted upgrade or managed update the pilot subscribes, checks the live
+environment, changes only the deployment ID and requests one extra bridge
+restart. It allows up to 90 seconds for fresh matching MQTT evidence. SSH and
+subscription acknowledgements have separate 20-second limits. A successful
+trial captures the baseline **after** this check, including the new ID. The
+admission audit can already exist. Leave any existing retained baseline intact.
+
+If the check fails, candidate staging stops. The new ID may remain on disk.
+A missing acknowledgement can mean the restart ran. HA attempts a bounded
+service start after a failed or unacknowledged restart. Check the incumbent
+service, MQTT health and live configuration before retrying, especially after
+a disconnect or cancellation. Never copy an old environment over a newer edit.
+A timed-out remote operation may still be in flight.
+
+Before considering wider use, record the pilot build and layout, restart
+count, service downtime, time to fresh metadata/state/discovery, total elapsed
+time versus an ordinary operation, CPU and memory peaks and UI responsiveness.
+Check disconnect and cancellation recovery separately. No live measurements
+have been recorded here. Off-device tests do not qualify this for default use.
 
 ## Roll back now
 
@@ -69,7 +98,9 @@ publishes are needed for these operations.
 5. If HA restarts or the action is interrupted, allow the existing recovery runner
    to reconcile durable intent. A restore operation is explicitly journaled as
    rollback; it is never recovered as an unactivated candidate cleanup. Retrying a
-   failed rollback uses another fresh deployment ID.
+   failed rollback uses another fresh deployment ID. For a panel whose address
+   changed after capture, use the manual repair described below; that action is
+   not replayed at its new address after a restart.
 
 Restoration is byte-exact **except for the deployment-correlation field in the
 live environment file**. That field must change to reject delayed messages from
@@ -105,6 +136,10 @@ while obtaining redacted diagnostics and the HA repair/log code.
 | `baseline_retained_finalize_first` | A rollback baseline remains for this panel. Keep it through the agreed soak. After sign-off, explicitly run Finalize retained canary with its transaction name before another update, or roll back; rejection leaves the baseline intact. Repair, post-OTA refresh and component enablement report the same code instead of installing or replacing bridge or watchdog code while the baseline is retained. |
 | `release_update_required` | Repair, post-OTA refresh and component enablement keep installed code and only install code that is missing. Change it with the canaried Update entity or `brilliant_mqtt.redeploy`. |
 | `rollback_credentials_unavailable` | Restore the exact HA panel owner/configuration and its pinned host identity; then retry. Do not enable automatic host-key trust. |
+| `canary_owner_changed` | The original panel owner, address, pin, slug or login changed, or more than one owner matches. Preserve the baseline and verify the panel configuration before another explicit action. |
+| `canary_record_changed` | The exact retained record or active operation changed. Preserve the journal and baseline; let another active operation finish before retrying. |
+| `canary_action_unavailable` | This manual address path cannot settle the retained state or provenance. Preserve interrupted or inconsistent work for maintainer investigation. |
+| `canary_manual_action_required` | A manual rollback at a changed address was interrupted. Automatic replay and a new rollback are refused, including if the address changes back. Preserve the journal and baseline for maintainer assistance; this path adds no resume mechanism. |
 | `rollback_health_failed` | Bytes may already be restored. Check HA's broker connection and panel connectivity. Retained MQTT history cannot satisfy this check. Retry after resolving connectivity. |
 | `rollback_deadline_exceeded` | Treat recovery as unverified. The pending journal remains; remote restore processes are terminated and settled before reuse. Resolve connectivity/storage delays before retrying. |
 | `rollback_failed` / `rollback_failed` state | Preserve artifacts and the actionable repair code for the maintainer. A missing or changed pinned release is not silently replaced with bundled code. |
@@ -124,128 +159,65 @@ data:
   name: "12345678-1234-4abc-8def-1234567890ab"
 ```
 
-`finalizing` is saved before deleting artifacts. If HA restarts, the existing
-recovery runner finishes deletion. Download diagnostics and confirm the name no
-longer appears. Successful finalization synchronously purges the named HA retained
-record and the on-panel archive and `complete.json`; no deferred garbage collection
-is required. Finalize promptly at the agreed soak end to bound the extra credential
+For an unchanged address, `finalizing` is saved before deleting artifacts. If HA
+restarts, the existing recovery runner finishes deletion at that address.
+Changed-address actions require fresh manual admission as described below.
+Download diagnostics and confirm the name no longer appears. Successful
+finalization synchronously purges the named HA retained record and the on-panel
+archive and `complete.json`; no deferred garbage collection is required.
+Finalize promptly at the agreed soak end to bound the extra credential
 storage window. Until explicitly finalized, the baseline has no automatic expiry.
 An in-flight execution journal prevents finalization. Uninstall
 also refuses to destroy a retained baseline; finalize intentionally first.
 
 ## Changing a panel's network address with a retained baseline
 
-The current integration does not move a retained baseline when **Change network
-address** updates a panel subentry. The baseline keeps the address recorded at
-capture. Finalize and rollback require that address, the panel slug, and the
-pinned SSH identity to match the current panel configuration. This limitation is
-tracked in [issue #259](https://github.com/joyfulhouse/brilliant-mqtt/issues/259).
-The steps below are a manual workaround for the same physical panel with its
-existing HA panel subentry and unchanged pinned identity.
+Before a planned move, check every retained row for pending work and resolve
+it at the current address. Keep the panel subentry and its SSH identity.
+If the address has already changed, follow the manual procedure below.
 
-Before either procedure, download fresh diagnostics. Require
-`provisioning.count: 0`, no `provisioning.storage_error`, and a readable full
-`provisioning.retained` list. Inspect **every retained row, including other
-panels**, before restoring network reachability, saving an address, or starting
-a canary action. If any row is `restore_requested` or `finalizing`, preserve the
-records and let that operation settle or follow
-[If recovery fails](#if-recovery-fails) first. `count: 0` alone does not rule out
-pending intent: those states can exist without an execution journal, and shared
-recovery can process another panel's pending finalization before the target
-panel's rollback. Unrelated panels' ordinary `soak` rows need no action.
+Changing a panel subentry's network address leaves the retained baseline's
+original address intact. Home Assistant raises **Finalize or roll back [panel name]
+at its new address** when it detects this difference. Open that repair and
+explicitly choose finalize after sign-off, or rollback. The existing
+`canary_finalize` and `canary_rollback` actions also support this path when you
+target exactly that panel and supply its baseline name.
 
-Separately require the target's named row to be `state: soak` or a previously
-verified `state: restored`. For `rollback_failed`, any other target state,
-unreadable diagnostics, or an active journal, preserve the records and follow
-recovery guidance before changing addresses or starting another action. A
-verified `restored` row needs finalization after sign-off, rather than another
-rollback. Do not switch a pending finalization to rollback.
+Each action freshly verifies the current address against the baseline's pinned
+SSH identity and authenticates using the panel subentry's current login. This
+permission applies to that action only. The integration does not move the
+baseline, change its recorded address, or automatically repeat the action on
+startup or reload.
 
-For both procedures, finalize accepts the current installation. Rolling back a
-first install with no prior agent removes the new agent and verifies its absence;
-it does not restore a running agent or produce a new `recovery_deployment_id`.
+Changed-address finalization leaves the passive retained record in place until
+cleanup succeeds, so an interruption requires another explicit action. Rollback
+uses the existing execution journal and preserves `canary_manual_action_required`
+until it completes; a restart does not reuse the temporary address.
+An interrupted manual rollback is preserved for investigation and cannot be
+resumed through this path.
 
-### Before a planned address or DHCP change
+Before recording a new rollback intent, the action verifies the retained capture
+at the current address. If an interrupted finalize already removed that capture,
+rollback refuses without creating a new execution journal or restoring files.
 
-1. While the panel is still reachable at its recorded address, download
-   diagnostics and identify its baseline in `provisioning.retained` by `panel`
-   and `name`. Wait until the agreed canary observation and sign-off are complete.
-2. Settle that baseline using the existing actions above, with exactly one panel
-   target and the recorded transaction name: use
-   `brilliant_mqtt.canary_finalize` to accept the current installation, or
-   `brilliant_mqtt.canary_rollback` to restore the prior installation. A successful
-   rollback leaves a `restored` baseline; after reviewing the restored panel and
-   signing off, finalize it as well. Do not finalize a failed recovery.
-3. Download diagnostics again and confirm the transaction name no longer appears
-   in `provisioning.retained` and no execution journal remains
-   (`provisioning.count: 0`). Only then change the router/DHCP assignment. Once
-   the same panel is reachable at the new address, open its subentry under
-   Settings > Devices & services > Brilliant MQTT and choose **Change network
-   address**. Enter the new address; the flow verifies the existing pinned
-   identity before saving it. This flow updates HA's address setting; it does not
-   assign an address on the panel or router.
+This manual path refuses restored baselines from an original install or upgrade:
+the stored evidence cannot distinguish an owned restore from completed onboarding
+compensation that had no configured owner. Keep that baseline and its repair for
+maintainer assistance with manual finalization. Restored update baselines remain
+eligible when their fresh restore evidence and current owner are consistent.
 
-### If the address already changed
+If the configured address changes back while the repair form is open, submit a
+new explicitly targeted ordinary action instead. The stale address-change form
+refuses rather than silently changing the action it offers.
 
-After a successful **Change network address**, an older retained baseline can
-still prevent both canary actions. The action error is exactly:
+If the panel owner, slug, pin, or exact retained record changes during the action,
+or ownership is ambiguous, the action refuses with a typed code and leaves the
+repair available. Another active operation must finish first. Preserve unresolved
+or inconsistent recovery state for investigation; the repair does not discard
+that evidence to make progress. Other healthy panels can continue to start.
 
-```text
-canary_operation_failed: see docs/canary-rollback.md
-```
-
-A code-changing agent update that reaches the retained-baseline guard is refused
-with `baseline_retained_finalize_first`. Redeploying an identical bundle can
-return successfully before that guard; it does not settle the baseline. No update
-attempt is needed to recognize the address-change problem. The generic canary
-error can also have other causes; it does not establish an address mismatch on
-its own.
-
-Diagnostics show the current subentry address in
-`panels.<panel-id>.configuration.address`. The `provisioning.retained` list shows
-`name`, `panel`, `state`, and `recovery_deployment_id`, but **does not expose the
-retained baseline's host**. After this address change, the current address can
-therefore be the new one while the baseline internally still refers to the old
-one. Use your prior network records to identify the exact previous address;
-do not inspect or edit private storage to find it.
-
-1. Preserve the integration and panel subentry. Check the diagnostic count and
-   storage status, inspect all retained rows for pending intent on any panel,
-   and check the target's named state as described above before restoring network
-   reachability or changing the subentry. Pending intent can resume as soon as
-   the recorded host and matching HA owner become usable again.
-2. If the baseline recorded an IP address, use the router or DHCP reservation to
-   give the same physical panel that previous IP again. First confirm it is not
-   assigned to another device. If the baseline recorded a hostname, make that
-   exact hostname resolve from HA to the same panel at its current IP; reclaiming
-   the old numeric IP is unnecessary. If the subentry already uses that hostname
-   and it still resolves to the panel, a DHCP change alone does not create this
-   host-string mismatch. If the recorded host cannot be made reachable at this
-   panel, ask for help on #259.
-3. In the existing panel subentry, choose **Change network address** and enter
-   the exact previous address or hostname used at baseline capture. Even if HA
-   already has that address saved, the panel must be reachable there. If the
-   pinned identity check fails, stop and ask for help; do not use **Replace
-   physical panel** to bypass it.
-4. Run finalize or rollback using the single target and transaction name as
-   described above. If rolling back, wait for verified restoration, review the
-   result, and finalize only after sign-off. Confirm the retained name has gone
-   and `provisioning.count` is `0` before proceeding.
-5. If you temporarily restored an old IP, move the panel to the new address in
-   the router/DHCP configuration. Once the intended address or hostname reaches
-   the panel, use **Change network address** again to save it in the subentry.
-   No DHCP move is needed if the original hostname already reaches the panel
-   at the intended IP.
-
-Do not manually edit HA `.storage` files, rewrite the retained host, remove
-baseline artifacts, or delete/recreate the integration or panel subentry while a
-baseline is retained. If the recorded host is unreachable or unknown, the identity
-check fails, an action fails, or the retained record remains after finalization,
-preserve the records and request help on
-[#259](https://github.com/joyfulhouse/brilliant-mqtt/issues/259). Include the
-integration version, redacted diagnostics, exact error text, and the attempted
-step. Review diagnostics before sharing; do not attach private storage files.
-This procedure does not resolve #259's underlying address-change limitation.
+Automatic retargeting of retained baselines and provisioning journals is outside
+this manual path. Live panel validation remains required.
 
 ## Storage, limits, and evidence
 

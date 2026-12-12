@@ -44,6 +44,23 @@ in practice means an operator `max_packet_size`. Before this change that caused:
 - no way to count the failures, because in-memory counters reset with each
   session. Detection counters must therefore be persisted.
 
+### Automated reproduction with Mosquitto
+
+With Mosquitto 2.x on `PATH`, run
+`uv run --frozen pytest -q -s tests/test_outbox_mosquitto.py`. The test skips
+when the executable is absent. It starts a disposable broker on an ephemeral
+IPv4 loopback port and uses the real MQTT adapter and scene bridge. A fake bus
+supplies a UUID-sized scene ID and the test clock advances 30 seconds between
+sessions. The disconnects and PUBACKs use the real transport.
+
+With Mosquitto 2.0.21 and `max_packet_size 235`, the broker acknowledged a
+small QoS-1 manifest and then logged an oversize packet disconnect in each of
+three sessions. On the fourth session a separate subscriber received retained
+`outbox_quarantine` status for both scene and mode. The connection stayed up
+and the rejected event and a later, smaller event remained undelivered on disk.
+The small packet limit isolates scene delivery in this test. Other startup
+traffic on a full panel could exceed that limit before scene delivery begins.
+
 ### Loopback-only Docker Mosquitto recipe
 
 Use this only on a development machine, bound to loopback. Never point it at a
@@ -87,8 +104,8 @@ allow_anonymous true
 | D. `max_qos 0` | `max_qos 0` | every QoS-1 publish closes the connection, whatever its size |
 
 The expected results restate the Mosquitto 2.x behaviour from the issue
-investigation. This change was verified with the repository's fake broker
-(`tests/test_scene_outbox_quarantine.py`), not by running this recipe.
+investigation. The automated reproduction above covers case A. The fake broker
+in `tests/test_scene_outbox_quarantine.py` also exercises timing and recovery.
 
 ## The contract as implemented
 
@@ -197,6 +214,9 @@ clears its evidence.
   While evidence exists, these details replace the optional response-metrics
   snapshot within its ordinary metadata byte budget. If details exceed that
   budget, only state, identity and kind are sent; full evidence remains local.
+  If a blocked marker and earlier suspect evidence coexist, both `diag.outbox`
+  and the local `list` command report `blocked` and retain the count of earlier
+  attributable failures for that payload. The unproven session adds no failure.
   Response counters continue accumulating and return after evidence clears.
   This prevents diagnostics from making an otherwise accepted startup packet
   too large before the outbox can advance its failure count.

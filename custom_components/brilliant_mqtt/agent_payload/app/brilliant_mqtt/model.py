@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Literal
 
 
 class DeviceKind(str, Enum):
@@ -91,6 +92,24 @@ class CaptureProvenance:
     sequence: int
     field_eras: tuple[tuple[str, int], ...] = ()
     issued_values: tuple[tuple[str, str], ...] = ()
+    captured_at: float | None = field(default=None, compare=False)
+
+
+MESH_CAPACITY = 256
+
+
+@dataclass(frozen=True)
+class MeshInventory:
+    """Bounded membership evidence, separate from coalescible value captures."""
+
+    count: int
+    peripheral_ids: frozenset[str] = frozenset()
+    complete: bool = False
+    provenance: CaptureProvenance | None = None
+    phase: Literal[
+        "push", "begin", "preflight", "complete", "failed", "scoped_read", "slider_read"
+    ] = "push"
+    deleted: bool = False
 
 
 @dataclass

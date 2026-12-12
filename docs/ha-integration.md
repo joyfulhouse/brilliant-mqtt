@@ -503,6 +503,36 @@ Entity ids follow the panel's HA device name (`Brilliant <panel>`).
 > with "no update available" while HACS shows the integration at `0.2.0` — that
 > is expected, not a fault.
 
+### Detached input sliders
+
+For sliders opted in through the agent's `VIRTUAL_SLIDERS_JSON`, use the
+**Slider Mode** select or publish a mode name to
+`brilliant/<panel>/virtual_slider/<slider_id>/set_mode`. Each slider remembers
+its selection across restarts. For example, a six-speed controller on the
+first faceplate slider can start with this configuration.
+
+```json
+[{"slider_id":"fan","slider_index":0,"default_mode":"stepped","num_steps":6}]
+```
+
+| Mode | Behavior |
+| --- | --- |
+| `virtual_dimmer` | Continuous brightness from 1 to 255 with existing brightness, step and swipe events. Configuration and commands still accept `virtual`. Update automations that read the published mode to match `virtual_dimmer`. |
+| `stepped` | Snaps to the nearest of `num_steps` positions (default 5, range 1–255). Emits `step_1` through `step_N` on a change. Small reversals near a boundary keep the current step. |
+| `gesture_50` | Returns to half of `max_raw` (normally 500). The Action event is `swipe_up` above center or `swipe_down` below. The MQTT event includes `step_delta` of 1 or 2 respectively for cycle controls. |
+| `passthrough` | Restores the saved original slider assignment, which may be a local load or another device. |
+
+For stepped and gesture modes the agent waits 0.40 seconds after the last
+movement before acting. Set `settle_window_s` to change this delay, or to
+zero for immediate feedback (the dimmer default). Tap classification has a
+separate `tap_window_s` of 0.45 seconds by default.
+
+Virtual modes keep the hosted input on even when its MQTT light is off.
+An off signal within 750 ms of slider movement is treated as bottom contact
+and selects minimum brightness or step 1. Gesture mode still returns to
+center. This behavior does not force a physical relay on. Confirm load
+behavior on the actual installation before relying on continuous power.
+
 ## Services
 
 All three target devices (`target: device → integration: brilliant_mqtt`) and

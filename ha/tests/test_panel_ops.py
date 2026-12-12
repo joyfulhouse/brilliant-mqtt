@@ -4684,9 +4684,26 @@ async def test_uninstall_accounts_for_displaced_ledgers_and_ambiguous_environmen
         assert not marker.exists()
 
 
-async def test_uninstall_restore_accepts_confirmed_absence_of_payload_and_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("mode", [None, "virtual_dimmer", "stepped", "gesture_50"])
+async def test_uninstall_restore_accepts_absent_or_unbound_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str | None
 ) -> None:
+    if mode:
+        state = tmp_path / "absent" / "state" / "virtual-sliders.json"
+        state.parent.mkdir(parents=True)
+        state.write_text(
+            json.dumps(
+                {
+                    "fan": {
+                        "original_slider_config": None,
+                        "mode": mode,
+                        "config_device_id": "panel",
+                        "config_peripheral_id": "faceplate_peripheral",
+                        "config_var_name": "slider_config:0",
+                    }
+                }
+            )
+        )
     monkeypatch.setattr(panel_ops, "PANEL_VAR_DIR", str(tmp_path / "absent"))
     monkeypatch.setattr(panel_ops, "_STAGING_DIR", str(tmp_path / "absent-staging"))
 

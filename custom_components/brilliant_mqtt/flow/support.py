@@ -276,7 +276,10 @@ def _panel_failure(
     stage: str = "panel",
     storage_reason: str | None = None,
 ) -> _FlowFailure:
-    detail = f" Storage reported: {storage_reason}" if storage_reason else ""
+    if storage_reason and code == "unactivated_baseline_not_proven":
+        detail = f" Verification reported: {storage_reason}"
+    else:
+        detail = f" Storage reported: {storage_reason}" if storage_reason else ""
     return _FlowFailure(
         code=code,
         documentation_slug=_FAILURE_DOCUMENTATION_SLUGS.get(

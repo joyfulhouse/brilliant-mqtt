@@ -967,6 +967,29 @@ def test_configuration_recognition_does_not_inherit_replacement_name_characters(
         parse_manifest(raw, qualified)
 
 
+@pytest.mark.parametrize("protected_type", ["service", "mount"])
+@pytest.mark.parametrize(
+    "component", ["reports.mount.d", "daily-reports.mount.d", "daily-.mount.d"]
+)
+@pytest.mark.parametrize("prerequisite", [False, True])
+def test_dynamic_configuration_protection_respects_unit_type(
+    protected_type: str, component: str, prerequisite: bool
+) -> None:
+    raw, qualified = configuration_owner_fixture(
+        f"reports.{protected_type}",
+        f"daily-reports.{protected_type}",
+        component,
+        prerequisite=prerequisite,
+    )
+    if protected_type == "mount":
+        with pytest.raises(PluginValidationError):
+            parse_manifest(raw, qualified)
+    else:
+        assert parse_manifest(raw, qualified).replaces == (
+            Replacement("optional", "systemd", "optional.service", "fake_stock"),
+        )
+
+
 @pytest.mark.parametrize("suffix", _CONFIGURATION_SUFFIXES)
 @pytest.mark.parametrize("colon", [False, True])
 def test_unrelated_configuration_remains_eligible_with_protected_prerequisite(
