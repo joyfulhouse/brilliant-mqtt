@@ -87,6 +87,7 @@ from .panel_provisioner import (
     stored_snapshot_from_panel,
 )
 from .plugin_catalog import configured_plugin_catalog
+from .plugin_dashboard import DashboardAssignment, assignment_for
 from .plugin_lifecycle import (
     PluginError,
     PluginJournal,
@@ -98,6 +99,7 @@ from .plugin_lifecycle import (
 from .plugin_registry import (
     apply_plugin,
     flag_unsettled_recovery,
+    kiosk_clients,
     preserve_recovery_issue,
     record_bundled_trust,
     recovery_issue,
@@ -2266,7 +2268,12 @@ class FleetManager:
             recovery_issue(self.hass, panel.panel, True)
 
     async def async_manage_plugin(
-        self, panel_id: str, panel: PanelConfig, operation: PluginOperation
+        self,
+        panel_id: str,
+        panel: PanelConfig,
+        operation: PluginOperation,
+        *,
+        dashboard: DashboardAssignment | None = None,
     ) -> PluginState:
         """Keep both admission locks through journal settlement and pinned shell close."""
         from .migration_coordinator import migration_blocks_entry_writes
@@ -2276,6 +2283,18 @@ class FleetManager:
 
         def authorized() -> bool:
             self._rebind_snapshot(panel_id, panel)
+            release = release_for(catalog, operation.target)
+            if (
+                release
+                and release.id == "ha_kiosk"
+                and (
+                    dashboard is None
+                    or dashboard != assignment_for(self.entry, panel_id)
+                    or dashboard.manifest_sha256 != operation.target
+                    or operation.target not in kiosk_clients(catalog, panel)
+                )
+            ):
+                return False
             return (
                 not migration_blocks_entry_writes(self.hass)
                 and panel_id in self._runtime_owned_panel_ids

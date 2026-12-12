@@ -48,9 +48,24 @@ class Review:
     firmware_profile: str
     architecture: str
     manifests: frozenset[str] = frozenset()
+    fingerprint: str = ""
 
 
 _REVIEWS: dict[str, Review] = {}
+
+
+def reviewed_client(panel: str, fingerprint: str, pin: str, profiles: tuple[str, ...]) -> bool:
+    """Offline qualification only. The helper must independently prove live recovery."""
+    review = _REVIEWS.get(panel)
+    return (
+        review is not None
+        and bool(fingerprint)
+        and review.fingerprint == fingerprint
+        and review.architecture == "armv7l"
+        and review.firmware_profile in profiles
+        and pin in review.manifests
+        and re.fullmatch(r"[0-9a-f]{64}", review.helper_sha256) is not None
+    )
 
 
 class KioskAdapterError(RuntimeError):

@@ -289,6 +289,14 @@ Each panel subentry has focused day-two actions:
 - Legacy **Voice satellite** uses a separate download and the panel microphone.
   Manage it from the device switch. No replacement plugins are qualified.
   The [plugin contract](design/plugin-metadata-contract.md) remains offline.
+- **Configure > Advanced > Assign a dashboard** saves a local plan for one
+  physical touchscreen. Select the panel and enter `/lovelace/0` or a path
+  such as `/dashboard-wall/overview`. Do not paste a full URL, credentials,
+  query string or fragment. Choose **Plan only** to save without enabling
+  plugins. Repeat for each panel. Reopen the same page to edit or clear a
+  plan; reassign explicitly after replacing a panel. Saving does not contact
+  the panel, start a renderer, or replace the stock display. See the
+  [client pin and approval steps](design/plugin-metadata-contract.md#dashboard-assignments).
 - An active Voice wake word changes through the **Wake word** selector. To
   change an active Voice host override or Hue CA certificate, disable that
   component, edit the override, and enable it again; the flow refuses a silent

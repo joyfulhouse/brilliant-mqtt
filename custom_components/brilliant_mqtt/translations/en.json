@@ -632,7 +632,27 @@
         "description": "These operations can affect panel-wide behavior and require extra safety checks.",
         "menu_options": {
           "mesh_priorities": "Mesh priorities",
+          "dashboard_panel": "Assign a dashboard",
           "plugins": "Managed plugins"
+        }
+      },
+      "dashboard_panel": {
+        "title": "Choose a touchscreen",
+        "description": "Assign one dashboard and view to one physical panel. Saving a plan does not install software or replace the stock display.",
+        "data": {"panel": "Panel"}
+      },
+      "dashboard_assignment": {
+        "title": "Dashboard for {panel}",
+        "description": "The trusted host renders a 360 × 640 view at 2× for the 720 × 1280 panel. Enter only a dashboard path, never a server address or credentials. This saves a plan in Home Assistant. Client activation requires separate approval under Managed plugins.",
+        "data": {
+          "path": "Dashboard and optional view path",
+          "client": "Reviewed ARMv7 client",
+          "clear": "Remove this panel's assignment"
+        },
+        "data_description": {
+          "path": "For example, /lovelace/0 or /dashboard-wall/overview. No query, fragment or trailing slash.",
+          "client": "Only reviewed releases for this panel appear after plugin opt-in. Plan only is available without a qualified client.",
+          "clear": "Clear the saved plan without changing any other panels. Disable an active kiosk first."
         }
       },
       "plugins": {
@@ -674,6 +694,7 @@
     },
     "error": {
       "invalid_value": "Enter a valid value in the documented format.",
+      "invalid_dashboard_path": "Use /lovelace or a hyphenated dashboard slug, optionally followed by /view. Use only letters, digits, underscores and hyphens in each segment.",
       "invalid_broker_profile": "The MQTT broker profile is invalid. Review every required field and the MQTT broker setup guide, then retry.",
       "broker_validation_failed": "MQTT validation failed unexpectedly. Check the broker connection, credentials, and Home Assistant MQTT status, then retry.",
       "broker_connect_failed": "Home Assistant could not connect to the MQTT broker at {broker_endpoint} ({connect_cause}). Check the host, port, DNS, routing, and firewall rules, then retry.",
@@ -701,6 +722,7 @@
       "invalid_flow_state": "The settings flow lost its validated state. Open Brilliant MQTT settings and retry.",
       "plugin_unavailable": "No qualified plugin release is available. No panel was contacted.",
       "plugin_select_panel": "Select a panel to manage its plugins.",
+      "dashboard_no_panels": "Add a physical panel with a verified identity before assigning a dashboard.",
       "plugin_disable_first": "Disable active plugins and finish pending recovery before opting out.",
       "plugin_complete": "The panel verified the plugin operation.",
       "plugin_stock_restored": "Stock ownership was verified. No plugin is active. Review the panel before another activation.",
