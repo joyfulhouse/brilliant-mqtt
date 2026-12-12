@@ -122,6 +122,7 @@ class AuthorizedShell:
         self._replaying = False
         self._rollback_check: Callable[[], Awaitable[None]] | None = None
         self.retry_archive: Callable[[Exception, bytes], Awaitable[None]] | None = None
+        self.retry_layout: Callable[[], Awaitable[RunResult]] | None = None
         if isinstance(shell, _ShellOperations):
             shell.guard_uploads(self._check_upload_owner)
 
@@ -234,8 +235,18 @@ class AuthorizedShell:
         if self._intent.data["stage"] == "publishing":
             await self._intent.check_candidate(self._path)
         self._authorize()
+        retry = None
+        if command == panel_ops.SNAPSHOT_LAYOUT_COMMAND:
+            retry, self.retry_layout = self.retry_layout, None
         result = await self._shell.run(command)
         self._authorize()
+        if (
+            retry is not None
+            and result == RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", "")
+            and self._intent.data["stage"] == "baseline"
+            and self._active is None
+        ):
+            return await retry()
         return result
 
     async def start(self, command: str) -> PanelProcess:

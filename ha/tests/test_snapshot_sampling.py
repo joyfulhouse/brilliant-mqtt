@@ -429,6 +429,16 @@ def test_systemctl_timeout_fails_closed(tmp_path: Path) -> None:
 
     result, _ = _run_sampler(tmp_path, sampling, plan)
 
+    assert result.returncode == 46
+
+
+@pytest.mark.parametrize(
+    "first", ["activating|auto-restart|0", "activating|start|0", "failed|failed|1"]
+)
+def test_timeout_after_unstable_sample_is_not_retryable(tmp_path: Path, first: str) -> None:
+    result, _ = _run_sampler(
+        tmp_path, _sampling(call_timeout=1.5), {"rounds": _steady(first), "show_delays": [0, 4]}
+    )
     assert result.returncode == 45
 
 
@@ -464,7 +474,7 @@ def test_slow_final_reading_over_four_seconds_fails_closed(tmp_path: Path) -> No
 
     result, observed = _run_sampler(tmp_path, sampling, plan)
 
-    assert result.returncode == 45
+    assert result.returncode == 46
     assert observed["count"] == 1
 
 
@@ -474,7 +484,7 @@ def test_round_gap_over_four_seconds_fails_closed(tmp_path: Path) -> None:
 
     result, observed = _run_sampler(tmp_path, sampling, plan)
 
-    assert result.returncode == 45
+    assert result.returncode == 46
     assert observed["count"] == 2
 
 
