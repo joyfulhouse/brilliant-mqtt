@@ -2461,6 +2461,10 @@ class FleetManager:
                         and handoff.relay is not None
                         and failed.transaction_id == handoff.relay.binding.transaction_id
                     )
+                    if matching and failed.pending:
+                        # The journaled intent supersedes a session it never retired; its
+                        # watcher could only attempt a stale handback that is refused.
+                        retire()
                     if (
                         (matching or retired)
                         and (failed.pending or failed.active)
