@@ -869,7 +869,7 @@
           "action_refused": "The action did not finish cleanly. Check the result code and the canary recovery documentation before retrying."
         },
         "abort": {
-          "rollback_complete": "Rollback was verified. The retained baseline remains. Open this repair again and choose finalize after checking the panel."
+          "rollback_complete": "Rollback was verified. The retained baseline remains. After checking the panel, reopen this repair to finalize a restored agent update. For a restored installation or upgrade, seek assistance."
         }
       }
     }

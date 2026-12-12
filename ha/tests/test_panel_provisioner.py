@@ -61,6 +61,7 @@ from custom_components.brilliant_mqtt.panel_provisioner import (
     stored_snapshot_from_panel,
 )
 from custom_components.brilliant_mqtt.provisioning_journal import (
+    ActiveExpectation,
     ProvisioningJournal,
     ProvisioningJournalError,
     ProvisioningOperation,
@@ -552,6 +553,16 @@ class _FakeJournal:
         self.events.append(("journal_unactivated_discard",))
         return marked
 
+    async def async_assert_action(
+        self,
+        expected: RetainedRollback,
+        active: ProvisioningRecord | None,
+        authorize: Callable[[], None],
+    ) -> None:
+        assert self.record == active
+        assert self.retained.get(expected.record.transaction_id) == expected
+        authorize()
+
     async def async_retained_records(self) -> tuple[RetainedRollback, ...]:
         return tuple(self.retained.values())
 
@@ -565,6 +576,7 @@ class _FakeJournal:
         *,
         evidence: str | None = None,
         expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
     ) -> None:
         pass
@@ -575,9 +587,10 @@ class _FakeJournal:
         root_password: str,
         *,
         expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
         manual_action: bool = False,
-    ) -> None:
+    ) -> ProvisioningRecord:
         assert self.record is not None
         self.record = replace(
             self.record,
@@ -585,11 +598,14 @@ class _FakeJournal:
             phase=ProvisioningPhase.ROLLBACK_PENDING,
         )
 
+        return self.record
+
     async def async_remove_retained(
         self,
         transaction_id: UUID,
         *,
         expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
     ) -> None:
         if self.fail_remove_retained:
@@ -605,6 +621,7 @@ class _FakeJournal:
         transaction_id: UUID,
         *,
         expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
     ) -> None:
         self.events.append(("journal_cleanup_complete",))
@@ -615,6 +632,7 @@ class _FakeJournal:
         transaction_id: UUID,
         *,
         expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
     ) -> None:
         self.events.append(("journal_absent_rollback_complete",))
@@ -688,6 +706,7 @@ class _FakeJournal:
         last_error: StoredJournalError,
         *,
         expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         self.events.append(("journal_error", last_error.stage, last_error.code))
@@ -704,6 +723,7 @@ class _FakeJournal:
         *,
         subentry_id: str,
         expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         self.events.append(("journal_commit", subentry_id))
@@ -721,6 +741,7 @@ class _FakeJournal:
         transaction_id: UUID,
         *,
         expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         self.events.append(("journal_clear_committed",))
@@ -737,6 +758,7 @@ class _FakeJournal:
         *,
         verified: bool,
         expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         self.events.append(("journal_rollback_complete", verified))

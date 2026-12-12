@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
@@ -24,7 +24,7 @@ from .const import (
 )
 from .entry_data import FleetPanelStore, PanelConfigStore
 from .panel_provisioner import PanelProvisioningError, _settle
-from .provisioning_journal import ProvisioningJournal, RetainedRollback
+from .provisioning_journal import ProvisioningJournal, ProvisioningRecord, RetainedRollback
 from .shell import HostIdentity, PanelIdentityError
 
 
@@ -35,18 +35,19 @@ def _pin(data: Mapping[str, Any], *, fingerprint: str | None = None) -> HostIden
         return None
 
 
-def _candidates(hass: HomeAssistant, retained: RetainedRollback) -> list[tuple[Any, Any]]:
-    request = retained.record.panel_request
+def _candidates(
+    hass: HomeAssistant, record: ProvisioningRecord
+) -> list[tuple[ConfigEntry[Any], ConfigSubentry | None]]:
+    request = record.panel_request
     identity = HostIdentity(request.public_key, request.fingerprint)
-    result: list[tuple[Any, Any]] = []
+    result: list[tuple[ConfigEntry[Any], ConfigSubentry | None]] = []
     for entry in hass.config_entries.async_entries(DOMAIN):
         for owner in entry.subentries.values():
             if (
                 owner.data.get(CONF_PANEL) == request.slug
                 or owner.data.get(CONF_IDENTITY_FINGERPRINT) == request.fingerprint
                 or owner.data.get(CONF_MANAGEMENT_ID) == request.fingerprint
-                or owner.data.get(CONF_PROVISIONING_TRANSACTION_ID)
-                == str(retained.record.transaction_id)
+                or owner.data.get(CONF_PROVISIONING_TRANSACTION_ID) == str(record.transaction_id)
                 or _pin(owner.data, fingerprint=request.fingerprint) == identity
             ):
                 result.append((entry, owner))
@@ -54,8 +55,7 @@ def _candidates(hass: HomeAssistant, retained: RetainedRollback) -> list[tuple[A
             entry.data.get(CONF_PANEL) == request.slug
             or entry.data.get(CONF_IDENTITY_FINGERPRINT) == request.fingerprint
             or entry.data.get(CONF_MANAGEMENT_ID) == request.fingerprint
-            or entry.data.get(CONF_PROVISIONING_TRANSACTION_ID)
-            == str(retained.record.transaction_id)
+            or entry.data.get(CONF_PROVISIONING_TRANSACTION_ID) == str(record.transaction_id)
             or _pin(entry.data, fingerprint=request.fingerprint) == identity
         ):
             result.append((entry, None))
@@ -71,7 +71,7 @@ class _CurrentOwner:
 
     def check(self, retained: RetainedRollback) -> None:
         """Run after the final await: HA ownership can change outside the action lock."""
-        matches = _candidates(self.hass, retained)
+        matches = _candidates(self.hass, retained.record)
         request = retained.record.panel_request
         if (
             len(matches) != 1
@@ -88,6 +88,30 @@ class _CurrentOwner:
             raise PanelProvisioningError("canary_owner_changed")
 
 
+def bind_recovery_owner(hass: HomeAssistant, record: ProvisioningRecord) -> Callable[[], None]:
+    """Keep the configured owner, or the absence admitted by onboarding recovery."""
+    matches = _candidates(hass, record)
+    original = [
+        (entry, panel, deepcopy(dict((entry if panel is None else panel).data)))
+        for entry, panel in matches
+    ]
+
+    def check() -> None:
+        current = _candidates(hass, record)
+        if len(current) != len(original) or len(original) > 1:
+            raise PanelProvisioningError("provisioning_recovery_required")
+        for entry, panel, data in original:
+            if (
+                current[0][0] is not entry
+                or current[0][1] is not panel
+                or hass.config_entries.async_get_entry(entry.entry_id) is not entry
+                or dict((entry if panel is None else panel).data) != data
+            ):
+                raise PanelProvisioningError("provisioning_recovery_required")
+
+    return check
+
+
 def address_issue_id(retained: RetainedRollback) -> str:
     return f"canary_new_address_{retained.record.transaction_id.hex}"
 
@@ -97,7 +121,7 @@ def async_defer_address_action(
     hass: HomeAssistant, retained: RetainedRollback, *, required: bool = False
 ) -> bool:
     """Publish a repair instead of replaying old-host intent after an address edit."""
-    matches = _candidates(hass, retained)
+    matches = _candidates(hass, retained.record)
     moved = [
         (entry, owner)
         for entry, owner in matches
@@ -164,6 +188,8 @@ async def async_run_canary(
         async def clear_retired_issue() -> None:
             if await ProvisioningJournal(hass).async_retained(transaction) is None:
                 ir.async_delete_issue(hass, DOMAIN, address_issue_id(retained))
+            elif operation == "finalize":
+                raise PanelProvisioningError("canary_record_changed")
 
         completed = False
         try:
@@ -192,7 +218,15 @@ async def async_run_canary(
     ):
         raise PanelProvisioningError("canary_owner_changed")
     provisioner = _get_recovery_provisioner(hass)
+    check = bind_recovery_owner(hass, retained.record)
+
+    def authorize() -> None:
+        if owner is not None:
+            owner.check(retained)
+        else:
+            check()
+
     if operation == "rollback":
-        await provisioner.async_rollback(transaction)
+        await provisioner.async_rollback(transaction, expected=retained, authorize=authorize)
     else:
-        await provisioner.async_finalize(transaction)
+        await provisioner.async_finalize(transaction, expected=retained, authorize=authorize)

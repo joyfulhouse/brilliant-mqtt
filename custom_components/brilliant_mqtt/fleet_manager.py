@@ -24,7 +24,7 @@ from homeassistant.util import json as json_util
 from . import panel_ops
 from .broker import BrokerKind, BrokerProfile
 from .broker_validation import BrokerValidator
-from .canary_actions import async_defer_address_action
+from .canary_actions import async_defer_address_action, bind_recovery_owner
 from .const import (
     CONF_ALLOW_AARCH64,
     CONF_BROKER_KIND,
@@ -89,6 +89,7 @@ from .panel_provisioner import (
 from .plugin_catalog import configured_plugin_catalog
 from .provisioning_journal import (
     ProvisioningJournal,
+    ProvisioningJournalError,
     ProvisioningOperation,
     ProvisioningPhase,
     ProvisioningRecord,
@@ -772,6 +773,7 @@ def _build_panel_provisioner(
         or partial(_async_authorize_recorded_recovery, hass),
         retained_owner_exists=partial(_async_retained_owner_exists, hass),
         retained_deferred=partial(async_defer_address_action, hass),
+        bind_owner=partial(bind_recovery_owner, hass),
         transaction_lookup=partial(_async_transaction_lookup, hass),
         repair_reporter=_ProvisioningRepairReporter(hass),
     )
@@ -1286,14 +1288,29 @@ class FleetManager:
     async def _async_background_recovery(
         self,
         record: ProvisioningRecord,
+        finalization: RetainedRollback | None = None,
+        owner_check: Callable[[], None] | None = None,
     ) -> None:
         """Settle one orphan journal without holding healthy panel runtime offline."""
         reporter = _ProvisioningRepairReporter(self.hass)
         try:
-            await _get_recovery_provisioner(self.hass).async_recover(
-                expected_record=record,
-                authorize=self._async_authorize_background_recovery,
-            )
+            provisioner = _get_recovery_provisioner(self.hass)
+            if finalization is None:
+                completed = await provisioner.async_recover(
+                    expected_record=record,
+                    authorize=self._async_authorize_background_recovery,
+                )
+            else:
+                completed = await provisioner.async_recover(
+                    expected_record=record,
+                    finalization=finalization,
+                    owner_check=owner_check,
+                )
+            if completed is False:
+                row = await ProvisioningJournal(self.hass).async_retained(record.transaction_id)
+                if row is not None:
+                    async_defer_address_action(self.hass, row)
+                return
             remaining = await ProvisioningJournal(self.hass).async_load()
         except asyncio.CancelledError:
             raise
@@ -1350,6 +1367,7 @@ class FleetManager:
     def _async_schedule_background_recovery(
         self,
         record: ProvisioningRecord,
+        finalization: RetainedRollback | None = None,
     ) -> None:
         """Create at most one recovery task for this runtime generation."""
         if (
@@ -1361,7 +1379,11 @@ class FleetManager:
         self._recovery_transaction_id = record.transaction_id
         self._recovery_task = self.entry.async_create_background_task(
             self.hass,
-            self._async_background_recovery(record),
+            self._async_background_recovery(
+                record,
+                finalization,
+                bind_recovery_owner(self.hass, record) if finalization else None,
+            ),
             "brilliant-mqtt-provisioning-recovery",
         )
 
@@ -1386,6 +1408,7 @@ class FleetManager:
                 if retained.state == "restore_requested" and (
                     record is None or password is not None
                 ):
+                    owner_check = bind_recovery_owner(self.hass, retained.record)
                     if password is None:
                         password = await _async_rollback_credential(
                             self.hass, retained.record.panel_request
@@ -1393,19 +1416,34 @@ class FleetManager:
                     if password is None:
                         raise EntryDataError("rollback_credentials_unavailable")
 
-                    def authorize_restore(expected: RetainedRollback = retained) -> None:
+                    def authorize_restore(
+                        expected: RetainedRollback = retained,
+                        check: Callable[[], None] = owner_check,
+                    ) -> None:
                         if async_defer_address_action(self.hass, expected):
                             raise PanelProvisioningError("rollback_credentials_unavailable")
+                        check()
 
                     try:
                         await journal.async_begin_restore(
                             retained.record.transaction_id,
                             password,
                             expected=retained,
+                            expected_active=record,
                             authorize=authorize_restore,
                         )
+                    except ProvisioningJournalError as error:
+                        if error.code != "journal_transaction_mismatch":
+                            raise
+                        record = await journal.async_load()
+                        async_defer_address_action(self.hass, retained, required=True)
+                        deferred.add(retained.record.transaction_id)
+                        continue
                     except PanelProvisioningError as error:
-                        if error.code != "rollback_credentials_unavailable":
+                        if error.code not in {
+                            "rollback_credentials_unavailable",
+                            "provisioning_recovery_required",
+                        }:
                             raise
                         deferred.add(retained.record.transaction_id)
                         continue
@@ -1415,7 +1453,7 @@ class FleetManager:
                     and retained.finalization_origin is None
                     and record is None
                 ):
-                    self._async_schedule_background_recovery(retained.record)
+                    self._async_schedule_background_recovery(retained.record, retained)
         except asyncio.CancelledError:
             raise
         except Exception:
