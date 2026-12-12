@@ -571,6 +571,12 @@ fan out across every targeted panel:
 aggregated error naming any that failed (so a single bad panel never silently
 skips the rest of a fleet wave).
 
+For a supervised pilot only, `brilliant_mqtt.rehearse_update` is a separate
+admin action that restarts the incumbent and **installs the admitted update**
+on one panel. It requires one `update_entity`, the verified SSH `fingerprint`,
+`confirm_update: true` and a response-enabled call. It never defaults to the
+fleet. See the [pilot procedure and timing](canary-rollback.md#incumbent-restart-pilot-off-by-default).
+
 ### Release identity admission
 
 Update, redeploy, repair, bridge installation, and selected watchdog writers share

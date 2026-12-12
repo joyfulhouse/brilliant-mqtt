@@ -39,12 +39,45 @@ publishes are needed for these operations.
 
 ## Incumbent restart pilot (off by default)
 
-Only for a supervised trial on the designated i.MX6, set the HA process
-environment variable `BRILLIANT_INCUMBENT_PILOT_FINGERPRINT` to that one
-verified SSH SHA256 fingerprint. Leave it unset in normal use and remove it
-after the trial. Avoid concurrent panel or broker edits. First installs with no
-prior bridge skip the check. Use a running bridge with a single existing
-32-character lowercase hexadecimal deployment ID and deployment-aware metadata.
+For a supervised trial on the designated i.MX6, use a running bridge with a
+single existing 32-character lowercase hexadecimal deployment ID and
+deployment-aware metadata. Avoid concurrent panel or broker edits.
+
+**This action installs an update. It is not a dry run.** As an HA admin,
+call `brilliant_mqtt.rehearse_update` directly with response data requested.
+Select the panel's own Brilliant update entity and independently verify the
+pinned SSH host key's full SHA256 fingerprint. Do not supply a private key,
+password, HA device/area target or release override.
+
+```yaml
+action: brilliant_mqtt.rehearse_update
+data:
+  update_entity: update.brilliant_office_bridge
+  fingerprint: "SHA256:<replace with the verified fingerprint>"
+  confirm_update: true
+```
+
+Only this managed update can use the selection. It does not enable automatic
+repair, re-pin a changed key, or arm a future update. Cancellation, failure or
+entry reload invalidates the selection. A fresh call requires fresh consent.
+The existing bounded connection and archive retries never repeat the rehearsal.
+Missing incumbent, mismatched identity or failed rehearsal stops the update.
+
+`update: complete` and `rehearsal: passed` mean both checks succeeded.
+`update: unchanged`, `rehearsal: not_run` and `rehearsal_ms: 0` mean release
+admission found no update, so no restart was tested. Errors report the
+rehearsal outcome separately; a passed rehearsal does not prove deployment.
+`rehearsal_ms` measures elapsed time from starting the check through observer
+cleanup, including any bounded recovery attempt. It excludes the initial
+snapshot, capture and deployment, and is not a measurement of service downtime.
+The last call's outcome and timing are also in the panel's runtime `update`
+diagnostics until another update or reload.
+
+The alternative HA process environment variable
+`BRILLIANT_INCUMBENT_PILOT_FINGERPRINT` still selects one verified fingerprint
+for eligible upgrades and managed updates while set. First installs with no
+prior bridge skip that environment check. Leave it unset in normal use and
+remove it after the trial. The one-call action does not edit the environment.
 
 On an admitted upgrade or managed update the pilot subscribes, checks the live
 environment, changes only the deployment ID and requests one extra bridge
@@ -430,9 +463,13 @@ original active and retained records together, including during replay, and
 refuses to adopt replacement evidence even under the same transaction ID.
 The durable update request must still match its last checkpoint.
 
-Cancellation stops forward progress. Once activation is pending, HA settles
-same-session compensation before releasing the operation lock, including on
-repeated cancellation. If compensation fails, preserve the failed rollback
+Cancellation stops forward progress. An `activation_pending` record alone does
+not prove that the activation observer was acquired. Cancellation before that
+observer is acquired can leave a journal for recovery without same-session
+compensation. Once inside the managed observer's protected block, HA settles
+compensation before releasing the operation lock, including on repeated
+cancellation. A committed transaction is not rolled back on observer close.
+If compensation fails, preserve the failed rollback
 and its retained baseline. A restart may restore the predecessor; that is not
 a successful update. Verify restoration and resolve the retained transaction
 before requesting a fresh update. If the records disagree, stop and reconcile
