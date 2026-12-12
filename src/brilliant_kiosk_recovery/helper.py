@@ -334,8 +334,8 @@ class KioskHelper:
         stock = record.baseline
         live = self.fw.identity()
         require(live.panel_id == record.identity.panel_id)
-        require(stock is not None)
-        assert stock is not None
+        if stock is None:
+            return self._purge_removed(record, action, live)
         if action in {"remove", "purge"}:
             removal = "purge" if record.removal_pending == "purge" else action
             record = replace(record, cleanup_pending=True, removal_pending=removal)
@@ -379,6 +379,37 @@ class KioskHelper:
         except Exception:
             self.save(replace(record, phase="recovery_required"))
             raise KioskError("kiosk_recovery_required") from None
+
+    def _purge_removed(self, record: Record, action: str, live: Identity) -> Record:
+        """Nothing is suppressed after a verified removal; only retained data may remain."""
+        require(action in {"remove", "purge"} and self.fw.exclusive_manager())
+        # Interrupted or failed data cleanup must stay retryable: nothing is suppressed.
+        require(record.phase in {"stock", "cleanup", "recovery_required"})
+        require(not record.current and not record.previous)
+        purge = action == "purge" or record.removal_pending == "purge"
+        record = self.save(
+            replace(
+                record,
+                identity=live,
+                phase="cleanup",
+                cleanup_pending=True,
+                removal_pending="purge" if purge else "remove",
+            )
+        )
+        try:
+            require(self.fw.stock_ready())
+            clean = self.fw.cleanup(purge=purge).complete(purge)
+        except Exception:
+            self.save(replace(record, phase="recovery_required"))
+            raise KioskError("kiosk_recovery_required") from None
+        return self.save(
+            replace(
+                record,
+                phase="stock",
+                cleanup_pending=not clean,
+                removal_pending="" if clean else record.removal_pending,
+            )
+        )
 
     def monitor(self) -> None:
         """Called at startup and at least once per second by the rescue owner."""

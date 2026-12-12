@@ -502,6 +502,18 @@ def test_reinstall_after_purge_and_reboot_or_ota(rig: Rig, change: str) -> None:
     assert rig.run("install", FIRST)["owner"] == "brilliant-mqtt"
 
 
+def test_purge_after_completed_remove_deletes_preferences(rig: Rig) -> None:
+    rig.run("install", FIRST)
+    assert rig.run("remove")["cleanup_complete"] is True
+    rig.panel.cleanup_ok = False
+    assert rig.run("purge")["cleanup_complete"] is False
+    assert not rig.helper.probe()["eligible"]
+    rig.panel.cleanup_ok = True
+    assert rig.run("purge")["cleanup_complete"] is True
+    assert rig.panel.events[-1] == "purge" and "restore" not in rig.panel.events[-2:]
+    assert rig.helper.probe()["eligible"] is True
+
+
 @pytest.mark.parametrize("action", ["disable", "recover"])
 def test_nothing_to_restore_without_baseline(rig: Rig, action: str) -> None:
     with pytest.raises(KioskError):
@@ -518,4 +530,18 @@ def test_probe_never_reports_unverified_handback_as_stock(rig: Rig) -> None:
     assert probe["owner"] == "repair_required" and probe["manifest_sha256"] == ""
     rig.panel.corrupt_restore = False
     assert rig.run("recover")["owner"] == "stock"
+    assert rig.helper.probe()["owner"] == "stock"
+
+
+def test_failed_or_interrupted_data_purge_stays_retryable(rig: Rig) -> None:
+    rig.run("install", FIRST)
+    rig.run("remove")
+    rig.panel.stock = replace(BASELINE, active=False)
+    with pytest.raises(KioskError, match="recovery_required"):
+        rig.run("purge")
+    assert rig.helper.probe()["owner"] == "repair_required"
+    with pytest.raises(KioskError):
+        rig.run("recover")
+    rig.panel.stock = BASELINE
+    assert rig.run("purge")["cleanup_complete"] is True
     assert rig.helper.probe()["owner"] == "stock"

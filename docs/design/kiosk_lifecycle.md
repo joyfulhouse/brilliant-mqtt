@@ -67,7 +67,8 @@ not success. Keep the private recovery journal and require repair. `probe`
 reports `repair_required`, never `stock`, until a handback is verified. Loss
 of exclusive management fences the plugin, leaves stock untouched and records
 repair instead of racing another writer. After a verified removal nothing is
-suppressed: reboots and OTA only refresh identity.
+suppressed: reboots and OTA only refresh identity, and a later `purge` only
+deletes retained data.
 
 ## Offline checks
 
