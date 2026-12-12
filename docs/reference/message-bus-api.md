@@ -116,6 +116,35 @@ Event / SentinelValue / InitializationTarget
 > `print(thrift_types.message_bus.ttypes.Device.thrift_spec)` and a real
 > `get_all()` dump (redact home_id / tokens before saving any dump into the repo).
 
+## Public-schema cross-check for notification fields (2026-12-04)
+
+The pilot observations in `poc-findings.md` confirm the outer notification,
+peripheral and variable shapes, but do not record the members of
+`ModifiedVariable` or its deletion encoding. The following details come from
+the public schema and implementation, not a new live-panel observation:
+
+- `Brilliant-Home-Technology-Public/thrift_types`, commit
+  `b12fe27220e18f6ba9b5a134ff913dedeec13038`, `message_bus.thrift`:
+  `ModifiedVariable` has `variable_name`, optional `variable`, and optional
+  `deletion_timestamp`. There is no boolean `deletion` member.
+- `Brilliant-Home-Technology-Public/lib`, commit
+  `ff334ea4e6ea8d683bf20e4ae22c65fb5f0c6098`,
+  `src/lib/message_bus_api/peripheral_utils.py`: updates carry a `Variable`
+  object with no deletion timestamp; deletions carry `variable=None` and an
+  integer deletion timestamp. A present `Variable` may itself have
+  `value=None`; that is an unset update, not a deletion.
+- The same producer supplies the current `ModifiedPeripheral.peripheral_type`
+  separately from `peripheral_type_changed`. A false transition flag does not
+  make a supplied current type irrelevant. The consumer in
+  `src/lib/message_bus_api/notification_utils.py` also applies the current type
+  independently of that flag.
+
+No disagreement with the recorded pilot observations was found. No recorded
+notification payload is checked into the repository, so schema-shaped test
+fixtures are not capture replays. Deployed-firmware compatibility remains a
+live-validation item; recorded pilot findings take precedence if a difference
+is subsequently observed.
+
 ## Service method list (raw, from the generated client)
 
 `MessageBus` client (`send_*`/`recv_*`/`process_*` wrappers omitted): `get_all`,

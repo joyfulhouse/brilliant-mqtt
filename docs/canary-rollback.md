@@ -110,7 +110,7 @@ while obtaining redacted diagnostics and the HA repair/log code.
 | `canary_owner_changed` | The original panel owner, address, pin, slug or login changed, or more than one owner matches. Preserve the baseline and verify the panel configuration before another explicit action. |
 | `canary_record_changed` | The exact retained record or active operation changed. Preserve the journal and baseline; let another active operation finish before retrying. |
 | `canary_action_unavailable` | This manual address path cannot settle the retained state or provenance. Preserve interrupted or inconsistent work for maintainer investigation. |
-| `canary_manual_action_required` | A manual rollback at a changed address was interrupted. Automatic replay and a new rollback are refused, including if the address changes back. Preserve the journal and baseline for maintainer assistance; this path adds no resume mechanism. |
+| `canary_manual_action_required` | An interrupted rollback holds the fleet provisioning slot. Check panel and broker connectivity, then explicitly choose Rollback again for the same panel and baseline at the changed address. See the retry procedure below. |
 | `rollback_health_failed` | Bytes may already be restored. Check HA's broker connection and panel connectivity. Retained MQTT history cannot satisfy this check. Retry after resolving connectivity. |
 | `rollback_deadline_exceeded` | Treat recovery as unverified. The pending journal remains; remote restore processes are terminated and settled before reuse. Resolve connectivity/storage delays before retrying. |
 | `rollback_failed` / `rollback_failed` state | Preserve artifacts and the actionable repair code for the maintainer. A missing or changed pinned release is not silently replaced with bundled code. |
@@ -141,7 +141,11 @@ storage window. Until explicitly finalized, the baseline has no automatic expiry
 An in-flight execution journal prevents finalization. Uninstall
 also refuses to destroy a retained baseline; finalize intentionally first.
 
-## Retained baseline after a panel address change
+## Changing a panel's network address with a retained baseline
+
+Before a planned move, check every retained row for pending work and resolve
+it at the current address. Keep the panel subentry and its SSH identity.
+If the address has already changed, follow the manual procedure below.
 
 Changing a panel subentry's network address leaves the retained baseline's
 original address intact. Home Assistant raises **Finalize or roll back [panel name]
@@ -156,26 +160,38 @@ permission applies to that action only. The integration does not move the
 baseline, change its recorded address, or automatically repeat the action on
 startup or reload.
 
-Changed-address finalization leaves the passive retained record in place until
-cleanup succeeds, so an interruption requires another explicit action. Rollback
-uses the existing execution journal and preserves `canary_manual_action_required`
-until it completes; a restart does not reuse the temporary address.
-An interrupted manual rollback is preserved for investigation and cannot be
-resumed through this path.
+If Finalize failed at the old address and the baseline is already `finalizing`,
+correct the panel address and explicitly choose **Finalize** again. Rollback is
+disabled once this intent is recorded. Changed-address finalization leaves the
+retained record in place until cleanup succeeds.
+
+An interrupted changed-address rollback keeps `canary_manual_action_required` in
+the shared journal. Healthy panels can run, but fleet updates must wait. After
+checking the panel, login and broker connection, reopen the repair and select
+**Rollback** for the same baseline, or run the same targeted rollback action.
+Each selection authorizes one attempt with a five-minute recovery deadline.
+Startup and reload never retry it. Keep the journal and baseline intact.
+
+The action checks the current owner, SSH identity, retained capture and matching
+manual transaction again. Before verification it retries the restore with fresh
+health evidence for an installed predecessor. After verification it only finishes
+outstanding candidate cleanup and journal retirement. A failed retry preserves
+the pending work. If the address reverted, the owner is missing, or the records
+disagree, preserve the evidence and seek maintainer assistance.
 
 Before recording a new rollback intent, the action verifies the retained capture
 at the current address. If an interrupted finalize already removed that capture,
 rollback refuses without creating a new execution journal or restoring files.
 
-This manual path refuses restored baselines from an original install or upgrade:
-the stored evidence cannot distinguish an owned restore from completed onboarding
-compensation that had no configured owner. Keep that baseline and its repair for
-maintainer assistance with manual finalization. Restored update baselines remain
-eligible when their fresh restore evidence and current owner are consistent.
+After rollback completes, this path refuses finalization of restored baselines
+from an original install or upgrade. The stored evidence cannot distinguish an
+owned restore from completed onboarding compensation that had no configured
+owner. Keep that baseline and its repair for maintainer assistance with manual
+finalization. Restored update baselines remain eligible when their fresh restore
+evidence and current owner are consistent.
 
-If the configured address changes back while the repair form is open, submit a
-new explicitly targeted ordinary action instead. The stale address-change form
-refuses rather than silently changing the action it offers.
+If the configured address changes back while the repair form is open, the stale
+form refuses. Only use an ordinary targeted action if no manual rollback is pending.
 
 If the panel owner, slug, pin, or exact retained record changes during the action,
 or ownership is ambiguous, the action refuses with a typed code and leaves the

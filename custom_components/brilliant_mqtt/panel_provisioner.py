@@ -2971,41 +2971,13 @@ class PanelProvisioner:
         async def run() -> None:
             nonlocal active, expected, guarded
             async with asyncio.timeout(RECOVERY_TIMEOUT_SECONDS):
+                if operation == "rollback":
+                    active = await self._journal.async_load()
+                    if active is not None and not retained.matches_manual_restore(active):
+                        raise PanelProvisioningError("canary_record_changed")
                 await check()
                 snapshot = retained.record.prior_snapshot
-                bridge = snapshot.baseline.identities.get("bridge") if snapshot.baseline else None
-                valid_restored = retained.state == "restored" and (
-                    snapshot.layout is StoredPanelLayout.ABSENT
-                    and retained.recovery_deployment_id is None
-                    or snapshot.layout is not StoredPanelLayout.ABSENT
-                    and retained.recovery_deployment_id is not None
-                    and bridge is not None
-                    and retained.recovery_deployment_id != bridge.deployment_id
-                )
-                if (
-                    operation not in {"finalize", "rollback"}
-                    or retained.record.phase is not ProvisioningPhase.STAGED
-                    or retained.record.operation
-                    not in {
-                        ProvisioningOperation.INSTALL,
-                        ProvisioningOperation.UPGRADE,
-                        ProvisioningOperation.UPDATE,
-                    }
-                    or retained.finalization_origin is not None
-                    or retained.ownerless_finalization_allowed
-                    or snapshot.layout is StoredPanelLayout.ABSENT
-                    and snapshot.baseline is not None
-                    and bool(snapshot.baseline.identities)
-                    or snapshot.layout is not StoredPanelLayout.ABSENT
-                    and bridge is None
-                    or retained.state not in {"soak", "restored"}
-                    or retained.state == "restored"
-                    and not valid_restored
-                    or retained.state == "soak"
-                    and retained.recovery_deployment_id is not None
-                    or operation == "rollback"
-                    and retained.state != "soak"
-                ):
+                if not _allows_address_action(retained, operation, resuming=active is not None):
                     raise PanelProvisioningError("canary_action_unavailable")
                 try:
                     proven = await self._identity_fetcher(host)
@@ -3053,14 +3025,31 @@ class PanelProvisioner:
                             check,
                         )
                         await check()
-                        active = await self._journal.async_begin_restore(
-                            transaction,
-                            password,
-                            expected=expected,
-                            authorize=action_authorize,
-                            manual_action=True,
-                        )
-                        expected = replace(expected, state="restore_requested")
+                        if active is None:
+                            active = await self._journal.async_begin_restore(
+                                transaction,
+                                password,
+                                expected=expected,
+                                authorize=action_authorize,
+                                manual_action=True,
+                            )
+                            expected = replace(expected, state="restore_requested")
+                        elif expected.state == "soak":
+                            # Interrupted between the manual marker and retained intent.
+                            await mark("restore_requested")
+                        elif expected.state == "restored":
+                            # Never restart a verified predecessor. Absent restores and
+                            # rolled_back records already completed candidate cleanup.
+                            if (
+                                snapshot.layout is not StoredPanelLayout.ABSENT
+                                and active.phase is ProvisioningPhase.ROLLBACK_PENDING
+                            ):
+                                await _settle_action_step(
+                                    lambda: self._operations.cleanup_staged(shell, staged),
+                                    check,
+                                )
+                            await complete_restore()
+                            return
                         await self._async_restore_verified(
                             active,
                             shell,
@@ -3324,6 +3313,50 @@ class PanelProvisioner:
         if not _is_uuid4(candidate):
             raise PanelProvisioningError("invalid_provisioning_dependency")
         return candidate
+
+
+def _allows_address_action(retained: RetainedRollback, operation: str, *, resuming: bool) -> bool:
+    """Validate the retained state and evidence before probing a changed address."""
+    record = retained.record
+    snapshot = record.prior_snapshot
+    baseline = snapshot.baseline
+    if (
+        record.phase is not ProvisioningPhase.STAGED
+        or record.operation
+        not in {
+            ProvisioningOperation.INSTALL,
+            ProvisioningOperation.UPGRADE,
+            ProvisioningOperation.UPDATE,
+        }
+        or retained.finalization_origin is not None
+        or baseline is None
+    ):
+        return False
+
+    evidence = retained.recovery_deployment_id
+    if snapshot.layout is StoredPanelLayout.ABSENT:
+        if baseline.identities or evidence is not None:
+            return False
+    else:
+        bridge = baseline.identities.get("bridge")
+        if bridge is None or (evidence is not None and evidence == bridge.deployment_id):
+            return False
+        if retained.state == "restored" and evidence is None:
+            return False
+    if retained.state in {"soak", "restore_requested"} and evidence is not None:
+        return False
+
+    if operation == "finalize":
+        return (
+            not resuming
+            and retained.state in {"soak", "restored", "finalizing"}
+            and not retained.ownerless_finalization_allowed
+        )
+    if operation == "rollback":
+        return retained.state == "soak" or (
+            resuming and retained.state in {"restore_requested", "restored"}
+        )
+    return False
 
 
 async def _settle_action_step(

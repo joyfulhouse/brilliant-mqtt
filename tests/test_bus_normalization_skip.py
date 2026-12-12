@@ -194,7 +194,10 @@ class TestLeadershipTransitionAdmitsFirstPush:
 
         # Leadership acquired: the VERY NEXT push must be admitted and delivered.
         leader.is_leader = True
-        adapter._dispatch_raw_device(_raw_snapshot(_MESH_DEVICE_ID, "leader"))
+        snapshot = _raw_snapshot(_MESH_DEVICE_ID, "leader")
+        adapter._dispatch_raw_device(
+            snapshot, reported_peripheral_ids=frozenset(snapshot.peripherals)
+        )
         await asyncio.gather(*adapter._pending_tasks)
 
         assert counters.normalizations == _N_PERIPHERALS
@@ -487,7 +490,10 @@ class TestDeliveryTimeScopeGuard:
         )
 
         # Admitted at dispatch (leader); _dispatch only SCHEDULES the drain.
-        adapter._dispatch_raw_device(_raw_snapshot(_MESH_DEVICE_ID, "leader"))
+        snapshot = _raw_snapshot(_MESH_DEVICE_ID, "leader")
+        adapter._dispatch_raw_device(
+            snapshot, reported_peripheral_ids=frozenset(snapshot.peripherals)
+        )
         # Leadership lost before the scheduled drain delivers to _on_change.
         leader.is_leader = False
         await asyncio.gather(*adapter._pending_tasks)

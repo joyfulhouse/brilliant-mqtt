@@ -218,9 +218,12 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
                 self._broker_profile = candidate
                 self._broker_expected_profile = current
                 self._broker_failure = None
+                # As in initial setup, HA must see SHOW_PROGRESS before an
+                # immediate failure returns to the form with the same input.
                 self._broker_task = self.hass.async_create_task(
                     gateway._broker_validator(self.hass).async_validate(candidate),
                     "brilliant-mqtt-options-broker-validation",
+                    eager_start=False,
                 )
                 return await self.async_step_broker_validation()
             if errors:

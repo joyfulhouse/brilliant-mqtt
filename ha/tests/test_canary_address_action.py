@@ -15,7 +15,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 
-from custom_components.brilliant_mqtt.const import CONF_HOST, DOMAIN
+from custom_components.brilliant_mqtt.canary_actions import address_issue_id
+from custom_components.brilliant_mqtt.const import CONF_HOST, CONF_ROOT_PASSWORD, DOMAIN
 from custom_components.brilliant_mqtt.entry_data import FleetPanelStore
 from custom_components.brilliant_mqtt.fleet_manager import FleetManager
 from custom_components.brilliant_mqtt.manager import PanelManager
@@ -25,8 +26,10 @@ from custom_components.brilliant_mqtt.panel_provisioner import (
 )
 from custom_components.brilliant_mqtt.provisioning_journal import (
     ProvisioningJournal,
+    ProvisioningOperation,
     ProvisioningPhase,
 )
+from custom_components.brilliant_mqtt.repairs import async_create_fix_flow
 from tests.test_fleet_manager import _fleet_entry, _panel
 from tests.test_panel_provisioner import (
     _fleet,
@@ -263,8 +266,6 @@ async def test_interrupted_action_is_never_replayed_on_startup(
 async def test_repair_only_executes_the_explicitly_selected_action(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
-    from custom_components.brilliant_mqtt.repairs import async_create_fix_flow
-
     manager, _provisioner, journal, _harness, contacts = await _setup(hass, monkeypatch)
     store = cast(FleetPanelStore, manager.store)
     retained = (await journal.async_retained_records())[0]
@@ -285,13 +286,192 @@ async def test_repair_only_executes_the_explicitly_selected_action(
     )
 
 
+async def test_old_address_finalize_requires_fresh_explicit_finalize_after_move(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, provisioner, journal, harness, contacts = await _setup(hass, monkeypatch)
+    row = (await journal.async_retained_records())[0]
+    transaction = row.record.transaction_id
+    store = cast(FleetPanelStore, manager.store)
+    store.update_data({**store.data, CONF_HOST: row.record.panel_request.host})
+    with pytest.raises(HomeAssistantError, match="rollback_credentials_unavailable"):
+        await manager.async_canary_operation("finalize", str(transaction))
+    pending = replace(row, state="finalizing")
+    assert await journal.async_retained(transaction) == pending
+    store.update_data({**store.data, CONF_HOST: "new.example"})
+    runtime = FleetManager(hass, store.entry)
+    await runtime._async_prepare_provisioning()
+    assert runtime._recovery_task is None
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, address_issue_id(row))
+    assert issue is not None and issue.is_fixable
+    flow = await async_create_fix_flow(hass, issue.issue_id, issue.data)
+    flow.hass = hass
+    await flow.async_step_init()
+    with pytest.raises(HomeAssistantError, match="canary_action_unavailable"):
+        await manager.async_canary_operation("rollback", str(transaction))
+    assert harness.events == []
+    with monkeypatch.context() as patch:
+        patch.setattr(provisioner, "_identity_fetcher", AsyncMock(return_value=None))
+        refused = await flow.async_step_init({"action": "finalize"})
+        assert refused["description_placeholders"] == {"code": "panel_identity_mismatch"}
+    assert contacts == []
+    assert await journal.async_retained(transaction) == pending
+    result = await flow.async_step_init({"action": "finalize"})
+    assert result["type"] == "create_entry"
+    assert contacts == [("new.example", "office-secret")]
+    assert harness.events.count(("finalize_baseline",)) == 1
+    assert await journal.async_retained(transaction) is None
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue.issue_id) is None
+
+
+async def test_repair_retries_interrupted_rollback_with_fresh_login_and_health(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, provisioner, journal, harness, contacts = await _setup(hass, monkeypatch)
+    row = (await journal.async_retained_records())[0]
+    transaction = row.record.transaction_id
+    harness.observer.fail_wait = True
+    with pytest.raises(HomeAssistantError):
+        await manager.async_canary_operation("rollback", str(transaction))
+    active = await journal.async_load()
+    assert active is not None
+    assert await journal.async_retained(transaction) == replace(row, state="restore_requested")
+    store = cast(FleetPanelStore, manager.store)
+    store.update_data({**store.data, CONF_ROOT_PASSWORD: "updated-login"})
+    contacts.clear()
+    runtime = FleetManager(hass, store.entry)
+    await runtime._async_prepare_provisioning()
+    assert runtime._recovery_task is None
+    with pytest.raises(PanelProvisioningError, match="canary_manual_action_required"):
+        await provisioner.async_recover()
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, address_issue_id(row))
+    assert issue is not None and issue.is_fixable
+    flow = await async_create_fix_flow(hass, issue.issue_id, issue.data)
+    flow.hass = hass
+    await flow.async_step_init()
+    with pytest.raises(HomeAssistantError, match="canary_record_changed"):
+        await manager.async_canary_operation("finalize", str(transaction))
+    assert contacts == []
+    assert await journal.async_load() == active
+    harness.observer.fail_wait = False
+    result = await flow.async_step_init({"action": "rollback"})
+    assert result["type"] == "abort" and result["reason"] == "rollback_complete"
+    assert contacts == [("new.example", "updated-login")]
+    assert harness.events.count(("identity", "new.example")) == 2
+    attempts = [event[2] for event in harness.events if event[0] == "health_boundary"]
+    assert len(attempts) == 2 and attempts[0] != attempts[1]
+    assert isinstance(attempts[1], str)
+    restored = await journal.async_retained(transaction)
+    assert restored == replace(row, state="restored", recovery_deployment_id=attempts[1])
+    assert await journal.async_load() is None
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue.issue_id) is not None
+
+
+async def test_retry_deadline_keeps_manual_marker_and_releases_lock(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, provisioner, journal, harness, contacts = await _setup(hass, monkeypatch)
+    row = (await journal.async_retained_records())[0]
+    transaction = row.record.transaction_id
+    harness.observer.fail_wait = True
+    with pytest.raises(HomeAssistantError):
+        await manager.async_canary_operation("rollback", str(transaction))
+    active = await journal.async_load()
+    assert active is not None
+    monkeypatch.setattr(
+        "custom_components.brilliant_mqtt.panel_provisioner.RECOVERY_TIMEOUT_SECONDS", 0
+    )
+    contacts.clear()
+    with pytest.raises(HomeAssistantError, match="rollback_deadline_exceeded"):
+        await manager.async_canary_operation("rollback", str(transaction))
+    assert not provisioner._lock.locked()
+    assert contacts == []
+    assert await journal.async_load() == active
+    assert await journal.async_retained(transaction) == replace(row, state="restore_requested")
+
+
+@pytest.mark.parametrize("cut", ["marker", "cleanup", "rolled_back", "absent"])
+async def test_manual_retry_only_performs_remaining_rollback_work(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    manager, _provisioner, journal, harness, contacts = await _setup(hass, monkeypatch)
+    row = (await journal.async_retained_records())[0]
+    transaction = row.record.transaction_id
+    if cut == "absent":
+        row = replace(row, record=_record(ProvisioningPhase.STAGED))
+        await journal._async_retained_save({str(transaction): row})
+    with monkeypatch.context() as patch:
+        target: type[Any]
+        if cut == "marker":
+            target, method = ProvisioningJournal, "_async_retained_state"
+        elif cut == "cleanup":
+            target, method = type(harness.operations), "cleanup_staged"
+        else:
+            target, method = ProvisioningJournal, "_async_remove"
+        patch.setattr(target, method, AsyncMock(side_effect=asyncio.CancelledError))
+        with pytest.raises(asyncio.CancelledError):
+            await manager.async_canary_operation("rollback", str(transaction))
+    before = await journal.async_retained(transaction)
+    assert before is not None and before.state == ("soak" if cut == "marker" else "restored")
+    assert await journal.async_load() is not None
+    harness.events.clear()
+    contacts.clear()
+    await manager.async_canary_operation("rollback", str(transaction))
+    assert contacts == [("new.example", "office-secret")]
+    events = [event[0] for event in harness.events]
+    assert ("rollback" in events) is (cut == "marker")
+    assert ("health_boundary" in events) is (cut == "marker")
+    assert ("cleanup_staged" in events) is (cut in {"marker", "cleanup"})
+    assert await journal.async_load() is None
+    restored = await journal.async_retained(transaction)
+    assert restored is not None and restored.state == "restored"
+    if cut != "marker":
+        assert restored == before
+
+
+@pytest.mark.parametrize("fault", ["provenance", "operation", "phase", "marker", "late_change"])
+async def test_retry_refuses_mismatched_active_even_with_same_transaction(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    manager, provisioner, journal, harness, contacts = await _setup(hass, monkeypatch)
+    row = (await journal.async_retained_records())[0]
+    transaction = row.record.transaction_id
+    harness.observer.fail_wait = True
+    with pytest.raises(HomeAssistantError):
+        await manager.async_canary_operation("rollback", str(transaction))
+    active = await journal.async_load()
+    assert active is not None
+    changed = replace(active, staged_version="1.2.3")
+    if fault == "operation":
+        changed = replace(active, operation=ProvisioningOperation.ONBOARDING_ROLLBACK)
+    elif fault == "phase":
+        changed = replace(active, phase=ProvisioningPhase.ROLLED_BACK)
+    elif fault == "marker":
+        changed = replace(active, last_error=None)
+    if fault == "late_change":
+
+        async def change(host: str) -> Any:
+            await journal._async_save(changed)
+            return await harness.fetch_identity(host)
+
+        monkeypatch.setattr(provisioner, "_identity_fetcher", change)
+    else:
+        await journal._async_save(changed)
+    harness.events.clear()
+    contacts.clear()
+    with pytest.raises(HomeAssistantError, match="canary_record_changed"):
+        await manager.async_canary_operation("rollback", str(transaction))
+    assert contacts == []
+    assert harness.events == ([("identity", "new.example")] if fault == "late_change" else [])
+    assert await journal.async_load() == changed
+    assert await journal.async_retained(transaction) == replace(row, state="restore_requested")
+
+
 async def test_moved_active_update_is_deferred_without_blocking_startup(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager, _provisioner, journal, harness, contacts = await _setup(hass, monkeypatch)
     retained = (await journal.async_retained_records())[0]
-    from custom_components.brilliant_mqtt.provisioning_journal import ProvisioningOperation
-
     active = replace(retained.record, operation=ProvisioningOperation.UPDATE)
     await journal._async_retained_save(
         {str(active.transaction_id): replace(retained, record=active)}
@@ -408,7 +588,9 @@ async def test_ambiguous_owner_or_active_operation_refuses_typed_before_contact(
     assert store.data[CONF_SSH_HOST_KEY] == retained.record.panel_request.public_key
 
 
-@pytest.mark.parametrize("problem", ["ownerless", "absent_evidence", "staged_recovery", "phase"])
+@pytest.mark.parametrize(
+    "problem", ["ownerless", "unactivated", "absent_evidence", "staged_recovery", "phase"]
+)
 async def test_inconsistent_or_separately_granted_provenance_is_never_adopted(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, problem: str
 ) -> None:
@@ -418,6 +600,8 @@ async def test_inconsistent_or_separately_granted_provenance_is_never_adopted(
     retained = (await journal.async_retained_records())[0]
     if problem == "ownerless":
         row = RetainedRollback(retained.record, "finalizing", "a" * 32, "ownerless_restored")
+    elif problem == "unactivated":
+        row = replace(retained, state="finalizing", finalization_origin="ownerless_unactivated")
     elif problem == "absent_evidence":
         row = RetainedRollback(
             replace(
@@ -484,8 +668,6 @@ async def test_cancelled_rollback_keeps_manual_journal_and_verified_evidence(
 async def test_owner_change_during_fresh_identity_does_not_adopt_new_access(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
-    from custom_components.brilliant_mqtt.const import CONF_ROOT_PASSWORD
-
     manager, provisioner, journal, harness, contacts = await _setup(hass, monkeypatch)
     retained = (await journal.async_retained_records())[0]
     store = cast(FleetPanelStore, manager.store)

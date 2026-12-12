@@ -105,6 +105,8 @@ class BrilliantDevice:
     variables: dict[str, Variable] = field(default_factory=dict)
     capture_provenance: CaptureProvenance | None = None
     capture_complete: bool = True
+    # A reliable own-PID notification may establish mesh binding authority.
+    capture_binding_reported: bool = False
     capture_present: frozenset[str] | None = None
     capture_unknown: frozenset[str] = frozenset()
     # Notification-wide inventory, captured before per-peripheral callback delivery.

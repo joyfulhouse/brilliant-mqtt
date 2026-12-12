@@ -289,7 +289,14 @@ class _PendingPeripheral:
     peripheral id.
     """
 
-    __slots__ = ("capture_provenance", "peripheral_id", "snapshot", "normalized", "hardware_count")
+    __slots__ = (
+        "capture_provenance",
+        "peripheral_id",
+        "snapshot",
+        "normalized",
+        "hardware_count",
+        "binding_reported",
+    )
 
     def __init__(
         self,
@@ -297,11 +304,13 @@ class _PendingPeripheral:
         snapshot: _PeripheralSnapshot,
         capture_provenance: CaptureProvenance,
         hardware_count: int,
+        binding_reported: bool,
     ) -> None:
         self.peripheral_id = peripheral_id
         self.snapshot = snapshot
         self.capture_provenance = capture_provenance
         self.hardware_count = hardware_count
+        self.binding_reported = binding_reported
         self.normalized: BrilliantDevice | None = None
 
 
@@ -412,6 +421,75 @@ def _resolve_name(variables: dict[str, Variable], raw: Any, peripheral_id: str) 
     return peripheral_id
 
 
+def _reported_mesh_bindings(
+    notification: Any, peripherals: Mapping[str, _PeripheralSnapshot]
+) -> frozenset[str]:
+    """Identify reliable positive PID reports without trusting copied members."""
+    if getattr(notification, "deleted", None) is not False:
+        return frozenset()
+    reports = getattr(notification, "modified_peripherals", None)
+    if not isinstance(reports, (list, tuple)):
+        return frozenset()
+    missing = object()
+    seen: set[str] = set()
+    positive: set[str] = set()
+    for report in reports:
+        peripheral_id = getattr(report, "peripheral_id", None)
+        if not isinstance(peripheral_id, str) or not peripheral_id:
+            continue
+        if peripheral_id in seen:
+            positive.discard(peripheral_id)
+            continue
+        seen.add(peripheral_id)
+        frozen = peripherals.get(peripheral_id)
+        if frozen is None:
+            continue
+        fields = getattr(report, "modified_variables", None)
+        if getattr(report, "deleted", None) is not False or not isinstance(fields, (list, tuple)):
+            continue
+        type_changed = getattr(report, "peripheral_type_changed", None)
+        if type_changed is not None and not isinstance(type_changed, bool):
+            continue
+        declared_type = getattr(report, "peripheral_type", None)
+        if declared_type is not None or type_changed:
+            if (
+                isinstance(declared_type, bool)
+                or not isinstance(declared_type, int)
+                or declared_type != frozen.peripheral_type
+            ):
+                continue
+        field_names: set[str] = set()
+        for field in fields:
+            name = getattr(field, "variable_name", None)
+            variable = getattr(field, "variable", missing)
+            deletion_timestamp = getattr(field, "deletion_timestamp", missing)
+            if (
+                not isinstance(name, str)
+                or not name
+                or variable is missing
+                or deletion_timestamp is missing
+            ):
+                break
+            if name in field_names:
+                break
+            # Native updates carry a Variable, even when its value is None.
+            # Only the frozen mirror supplies values; delta names and markers
+            # establish whether this PID report agrees with that mirror.
+            deletion = variable is None
+            if deletion:
+                if isinstance(deletion_timestamp, bool) or not isinstance(deletion_timestamp, int):
+                    break
+            elif deletion_timestamp is not None or getattr(variable, "name", None) != name:
+                break
+            # Updates require presence; deletions require absence.
+            if deletion == (name in frozen.variables):
+                break
+            field_names.add(name)
+        else:
+            positive.add(peripheral_id)
+    return frozenset(positive)
+
+
 def _make_observer_class(base: Any) -> Any:
     """Build the ``_BridgeObserver`` subclass against the lazily-imported base.
 
@@ -429,7 +507,7 @@ def _make_observer_class(base: Any) -> Any:
         def __init__(
             self,
             loop: asyncio.AbstractEventLoop,
-            dispatch: Callable[[Any], None],
+            dispatch: Callable[[Any, Any], None],
             mark_push: Callable[[], None],
         ) -> None:
             super().__init__(loop)
@@ -465,7 +543,7 @@ def _make_observer_class(base: Any) -> Any:
                 if self._device_ids and updated.id not in self._device_ids:
                     # Not a device we bridge (own panel or configured extra).
                     return
-                self._dispatch(updated)
+                self._dispatch(updated, notification)
             except Exception:
                 # Broad by design: a raise here would kill the bus receive loop.
                 logger.exception("handle_notification failed; ignoring notification")
@@ -724,7 +802,9 @@ class RpcBusAdapter:
         # liveness clock of — the current session.
         obs = observer_cls(
             loop,
-            lambda raw: self._dispatch_raw_device(raw, session),
+            lambda raw, notification: self._dispatch_raw_device(
+                raw, session, notification=notification
+            ),
             lambda: self._note_push(session),
         )
         try:
@@ -810,7 +890,14 @@ class RpcBusAdapter:
             raise RuntimeError("RpcBusAdapter.start() must be called before use")
         return self._obs, self._own_device_id
 
-    def _dispatch_raw_device(self, raw_device: Any, session: int | None = None) -> None:
+    def _dispatch_raw_device(
+        self,
+        raw_device: Any,
+        session: int | None = None,
+        *,
+        reported_peripheral_ids: frozenset[str] = frozenset(),
+        notification: Any = None,
+    ) -> None:
         """Normalize a wanted changed device and dispatch by callback policy.
 
         A live per-callback scope predicate (``want_device``) is evaluated on
@@ -823,8 +910,9 @@ class RpcBusAdapter:
         snapshot for this raw device with the newest one — discarding the
         superseded snapshot before it is ever normalized — while a lossless
         callback drains every snapshot in arrival order after any in-flight call.
-        The bus delta metadata is not trusted, so the whole device is always
-        (re)captured.
+        The whole device is always (re)captured for compatible state updates.
+        Reliable positive mesh PID reports are retained separately so copied
+        members cannot establish or change a command binding.
 
         The device id comes from the RAW device itself (the bus device the
         peripherals actually live on — "ble_mesh" for mesh pushes, the own
@@ -880,24 +968,32 @@ class RpcBusAdapter:
         # bridge AND the lossless scene bridge on the own device) is normalized
         # at most once total — like main, which shared one BrilliantDevice.
         capture_provenance = self._next_capture_provenance()
-        raw_peripherals = dict(peripherals)
+        frozen_peripherals = {
+            peripheral_id: _snapshot_peripheral(raw_peripheral)
+            for peripheral_id, raw_peripheral in dict(peripherals).items()
+        }
+        # Compare declarations with the same frozen fields and types delivered below.
+        # Queued captures retain evidence bits, never the mutable notification.
+        if device_id == "ble_mesh" and notification is not None:
+            reported_peripheral_ids = _reported_mesh_bindings(notification, frozen_peripherals)
         hardware_count = sum(
-            kind_for_peripheral_type(int(raw.peripheral_type)) is DeviceKind.HARDWARE
-            for raw in raw_peripherals.values()
+            kind_for_peripheral_type(frozen.peripheral_type) is DeviceKind.HARDWARE
+            for frozen in frozen_peripherals.values()
         )
         snapshot = tuple(
             _PendingPeripheral(
                 peripheral_id,
-                _snapshot_peripheral(raw_peripheral),
+                frozen,
                 self._field_capture(
                     capture_provenance,
                     device_id,
                     peripheral_id,
-                    dict(raw_peripheral.variables),
+                    frozen.variables,
                 ),
                 hardware_count,
+                peripheral_id in reported_peripheral_ids,
             )
-            for peripheral_id, raw_peripheral in raw_peripherals.items()
+            for peripheral_id, frozen in frozen_peripherals.items()
         )
         self._capture_privacy_revocation(
             device_id, capture_provenance, (p.snapshot for p in snapshot)
@@ -972,6 +1068,7 @@ class RpcBusAdapter:
                                 ),
                                 capture_provenance=pending_peripheral.capture_provenance,
                                 capture_complete=False,
+                                capture_binding_reported=pending_peripheral.binding_reported,
                                 capture_hardware_count=pending_peripheral.hardware_count,
                             )
                             pending_peripheral.normalized = device

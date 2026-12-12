@@ -451,7 +451,7 @@
         "canary_owner_changed": "The panel owner, address, identity, or login changed during this action, or more than one owner matches. Keep the baseline and repair; verify the panel configuration before retrying.",
         "canary_record_changed": "The retained baseline or active operation changed during this action. Keep the journal and baseline, and follow docs/canary-rollback.md before retrying.",
         "canary_action_unavailable": "This retained baseline has interrupted, separately authorized, or inconsistent recovery state. Preserve the journal and baseline and follow docs/canary-rollback.md.",
-        "canary_manual_action_required": "An explicit action at a new panel address was interrupted. Automatic replay and a new rollback are refused. Preserve the journal and baseline and follow docs/canary-rollback.md."
+        "canary_manual_action_required": "An interrupted rollback blocks fleet updates. Check panel and broker connectivity, then choose Rollback again for the same baseline at the changed address. See docs/canary-rollback.md."
       },
       "abort": {
         "already_configured": "Panel `{panel_name}` is already configured.",
@@ -859,7 +859,7 @@
         "step": {
           "init": {
             "title": "Choose a retained baseline action",
-            "description": "The retained baseline still names the previous address. Each action verifies the pinned identity and current login first; the retained address is kept. Interrupted or ambiguous work requires manual recovery; healthy panels continue running. Finalize removes the rollback guarantee. Rollback restores and verifies the baseline, which remains available for later finalization. Each choice uses the current configured address for this action only. Result code: {code}",
+            "description": "Each choice verifies the pinned identity and current login at the new address for one attempt. Finalize removes the rollback guarantee. If finalization started at the old address, choose Finalize again. Rollback restores and verifies the baseline. If a rollback was interrupted, check panel and broker connectivity and choose Rollback again to finish it and unblock fleet updates. Result code: {code}",
             "data": {
               "action": "Action"
             }

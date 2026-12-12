@@ -1158,6 +1158,29 @@ class RetainedRollback:
             )
         )
 
+    def manual_restore_record(self, root_password: str) -> ProvisioningRecord:
+        """Build the exact active record for a changed-address rollback."""
+        return replace(
+            self.record,
+            operation=ProvisioningOperation.ROLLBACK,
+            phase=ProvisioningPhase.ROLLBACK_PENDING,
+            panel_request=replace(
+                self.record.panel_request, root_password=_secret_text(root_password)
+            ),
+            last_error=StoredJournalError(stage="recovery", code="canary_manual_action_required"),
+        )
+
+    def matches_manual_restore(self, active: ProvisioningRecord) -> bool:
+        """Match all persisted provenance without granting use of the old login."""
+        pending = self.manual_restore_record(active.panel_request.root_password)
+        if active == pending:
+            return self.state in {"soak", "restore_requested", "restored"}
+        return (
+            self.state == "restored"
+            and self.record.prior_snapshot.layout is not StoredPanelLayout.ABSENT
+            and active == replace(pending, phase=ProvisioningPhase.ROLLED_BACK)
+        )
+
     def compensation_password(self, current: ProvisioningRecord | None) -> str | None:
         """Use only the matching active onboarding journal's temporary authority."""
         if current is None or self.record.operation not in {
@@ -1565,23 +1588,21 @@ class ProvisioningJournal:
                 and current.last_error.code == "canary_manual_action_required"
             ):
                 raise ProvisioningJournalError("journal_transaction_mismatch")
-            record = replace(
-                retained.record,
-                operation=(
-                    ProvisioningOperation.ONBOARDING_ROLLBACK
-                    if retained.compensation_password(self._coordinator.record) is not None
-                    else ProvisioningOperation.ROLLBACK
-                ),
-                phase=ProvisioningPhase.ROLLBACK_PENDING,
-                panel_request=replace(
-                    retained.record.panel_request, root_password=_secret_text(root_password)
-                ),
-                last_error=(
-                    StoredJournalError(stage="recovery", code="canary_manual_action_required")
-                    if manual_action
-                    else retained.record.last_error
-                ),
-            )
+            if manual_action:
+                record = retained.manual_restore_record(root_password)
+            else:
+                record = replace(
+                    retained.record,
+                    operation=(
+                        ProvisioningOperation.ONBOARDING_ROLLBACK
+                        if retained.compensation_password(current) is not None
+                        else ProvisioningOperation.ROLLBACK
+                    ),
+                    phase=ProvisioningPhase.ROLLBACK_PENDING,
+                    panel_request=replace(
+                        retained.record.panel_request, root_password=_secret_text(root_password)
+                    ),
+                )
             if self._coordinator.record != record:
                 await self._async_save(record)
             if manual_action:
