@@ -216,6 +216,7 @@ class RunResult:
     exit_status: int
     stdout: str
     stderr: str
+    interrupted: bool = False
 
 
 def _validate_host(host: str) -> str:
@@ -673,6 +674,11 @@ class _ShellOperations:
             exit_status=command_status(result.exit_status, str(result.stderr or "")),
             stdout=str(result.stdout or ""),
             stderr=str(result.stderr or ""),
+            interrupted=result.exit_status is None
+            or (
+                result.exit_status == 128
+                and str(result.stderr or "").strip() == "BRILLIANT_SUPERVISOR_STOPPED"
+            ),
         )
 
     async def start(self, command: str) -> PanelProcess:

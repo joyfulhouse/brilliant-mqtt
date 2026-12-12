@@ -119,6 +119,8 @@ for stream in streams:
 if stopping or status < 0 or status >= 128:
     # Settlement permits a fresh observation, never a queued dependent write.
     publish(os.urandom(16).hex())
+    if stopping and status in (0, -signal.SIGTERM, 128 + signal.SIGTERM):
+        print("BRILLIANT_SUPERVISOR_STOPPED", file=sys.stderr)
     sys.exit(128)
 publish(successor)
 sys.exit(status)

@@ -43,6 +43,31 @@ class _Local:
 _CONN = cast(asyncssh.SSHClientConnection, _Local())
 
 
+@pytest.mark.parametrize(
+    ("status", "stderr", "interrupted"),
+    [(None, "", True), (128, "BRILLIANT_SUPERVISOR_STOPPED\n", True), (128, "", False)],
+)
+async def test_reboot_disconnect_after_dispatch(
+    monkeypatch: pytest.MonkeyPatch, status: int | None, stderr: str, interrupted: bool
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    shell = _LegacyAsyncsshShell("test", "", None)
+    conn = AsyncMock()
+    conn.run.side_effect = [
+        RunResult(0, "a" * 32, ""),
+        SimpleNamespace(exit_status=status, stdout="", stderr=stderr),
+    ]
+    monkeypatch.setattr(shell, "_conn", conn)
+    if interrupted:
+        await panel_ops.reboot(shell)
+    else:
+        with pytest.raises(panel_ops.PanelOpError, match="reboot_failed"):
+            await panel_ops.reboot(shell)
+    assert conn.run.await_count == 2
+
+
 @pytest.mark.parametrize("disconnect", [False, True], ids=["channel_timeout", "transport_loss"])
 async def test_inflight_swap_cannot_overwrite_recovery(local_panel: Path, disconnect: bool) -> None:
     root = local_panel

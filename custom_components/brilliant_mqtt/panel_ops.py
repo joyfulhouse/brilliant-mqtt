@@ -3147,7 +3147,8 @@ async def reboot(shell: PanelShell) -> None:
         # Expected: sshd went down with the panel (disconnect/EOF), or the channel
         # never returned before the box did (TimeoutError, itself an OSError subclass).
         return
-    if result.exit_status != 0:
+    # AsyncSSH can return without an exit status when sshd shuts down.
+    if result.exit_status != 0 and not result.interrupted:
         raise PanelOpError("reboot_failed", exit_status=result.exit_status)
 
 
