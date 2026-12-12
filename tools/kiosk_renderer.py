@@ -5,22 +5,53 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import re
 import select
 import socket
 import struct
+import threading
 import time
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 INPUT = struct.Struct("!4sQBHH")
 SIZE = (720, 1280)
 PATH = re.compile(r"/(?:lovelace|[a-z0-9_]+(?:-[a-z0-9_]+)+)(?:/[a-zA-Z0-9_-]+)?")
+# Built-in Home Assistant panels whose names also satisfy the dashboard pattern.
+RESERVED = frozenset({"developer-tools", "media-browser", "shopping-list"})
+# The sync CDP call has no timeout and waits for a page that may never yield.
+DISPATCH_LIMIT = 2.0
+T = TypeVar("T")
+
+
+def _abandon() -> None:
+    os._exit(70)
+
+
+def bounded(
+    seconds: float, channel: socket.socket, call: Callable[[], T], abandon: Callable[[], None]
+) -> T:
+    """Close the stream, then abandon the process, if a browser call outlives its bound."""
+
+    def expired() -> None:
+        try:
+            channel.shutdown(socket.SHUT_RDWR)
+        finally:
+            abandon()
+
+    timer = threading.Timer(seconds, expired)
+    timer.daemon = True
+    timer.start()
+    try:
+        return call()
+    finally:
+        timer.cancel()
 
 
 @dataclass(frozen=True)
@@ -38,7 +69,12 @@ class Assignment:
         panel, path = data["panel"], data["path"]
         if not isinstance(panel, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", panel):
             raise ValueError("invalid panel")
-        if not isinstance(path, str) or len(path) > 256 or not PATH.fullmatch(path):
+        if (
+            not isinstance(path, str)
+            or len(path) > 256
+            or not PATH.fullmatch(path)
+            or path.split("/")[1] in RESERVED
+        ):
             raise ValueError("invalid view")
         return cls(panel, path)
 
@@ -128,7 +164,9 @@ class Renderer:
                 buffer.clear()
 
 
-def render(page: Any, channel: socket.socket, target: str) -> None:
+def render(
+    page: Any, channel: socket.socket, target: str, abandon: Callable[[], None] = _abandon
+) -> None:
     image = import_module("PIL.Image")
     session = page.context.new_cdp_session(page)
     page.set_default_timeout(2500)
@@ -158,7 +196,14 @@ def render(page: Any, channel: socket.socket, target: str) -> None:
         check()
         event = {1: "touchStart", 2: "touchMove", 3: "touchEnd", 4: "touchCancel"}[kind]
         points = [{"x": x, "y": y, "id": 1}] if kind in (1, 2) else []
-        session.send("Input.dispatchTouchEvent", {"type": event, "touchPoints": points})
+        bounded(
+            DISPATCH_LIMIT,
+            channel,
+            lambda: session.send(
+                "Input.dispatchTouchEvent", {"type": event, "touchPoints": points}
+            ),
+            abandon,
+        )
 
     Renderer(channel, dispatch).serve(capture)
 
