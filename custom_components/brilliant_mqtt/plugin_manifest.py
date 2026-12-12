@@ -89,6 +89,49 @@ _UNIT_SEARCH_DIRECTORIES = (
     "/run/systemd/generator.late",
 )
 _SHARED_DROPIN_DIRECTORIES = frozenset(f"{unit_type}.d" for unit_type in _CONFIGURATION_UNIT_TYPES)
+# A replacement may mutate only its own unit files, drop-ins and enablement links
+# in these persistent/runtime configuration directories. Generator and transient
+# output is not owned configuration.
+_UNIT_CONFIGURATION_DIRECTORIES = tuple(
+    directory
+    for directory in _UNIT_SEARCH_DIRECTORIES
+    if "generator" not in directory and directory != "/run/systemd/transient"
+)
+_DROPIN_FILE = re.compile(r"[a-zA-Z0-9_@.-]+\.conf")
+_ENABLEMENT_SUFFIXES = (".wants", ".requires", ".upholds")
+# Typed systemd edges, always recorded on the unit that declares the property.
+# Stopping, disabling or masking a unit never stops what it merely needs or
+# orders against, so such edges do not widen a replacement's stop impact.
+_EDGE_KINDS = frozenset(
+    {
+        "requires",
+        "requisite",
+        "wants",
+        "binds_to",
+        "part_of",
+        "upholds",
+        "after",
+        "before",
+        "conflicts",
+        "propagates_stop_to",
+        "on_success",
+        "on_failure",
+        "triggers",
+    }
+)
+# Stopping, failing or later restoring the source changes the target.
+_FORWARD_IMPACT_EDGES = frozenset(
+    {"conflicts", "propagates_stop_to", "on_success", "on_failure", "triggers"}
+)
+# The source stops or cannot start when its target is stopped, masked or restored.
+_REVERSE_IMPACT_EDGES = frozenset({"requires", "requisite", "binds_to", "part_of", "conflicts"})
+# Existing component IDs share the per-panel registry and its migration path.
+_COMPONENT_IDS = frozenset(
+    {"bridge", "voice", "wifi_watchdog", "bus_watchdog", "ha_mirror", "hue_ca"}
+)
+RESERVED_PLUGIN_IDS = _COMPONENT_IDS | frozenset(
+    stem for stem in _PROTECTED_STEMS if _ID.fullmatch(stem) is not None
+)
 
 
 class PluginValidationError(ValueError):
@@ -104,13 +147,27 @@ class Replacement:
 
 
 @dataclass(frozen=True)
+class UnitEdge:
+    """One systemd dependency property, recorded on the unit that declares it."""
+
+    kind: str
+    unit: str
+
+
+@dataclass(frozen=True)
 class UnitTopology:
-    """Trusted firmware-profile evidence; never supplied by a manifest/catalog."""
+    """Trusted firmware-profile evidence; never supplied by a manifest/catalog.
+
+    `dependencies` are untyped edges. They are treated conservatively, as if
+    stopping either end could stop the other. Use typed `edges` to record
+    prerequisites that a replacement stop cannot affect.
+    """
 
     identity: str
     aliases: tuple[str, ...] = ()
     dependencies: tuple[str, ...] = ()
     paths: tuple[str, ...] = ()
+    edges: tuple[UnitEdge, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -364,8 +421,93 @@ def _path(value: str, known_names: frozenset[str] = frozenset()) -> None:
                 _fail()
 
 
+def _is_unit_configuration_name(value: str) -> bool:
+    name, dot, unit_type = value.rpartition(".")
+    return (
+        bool(dot)
+        and unit_type in _CONFIGURATION_UNIT_TYPES
+        and re.fullmatch(r"[a-zA-Z0-9:_@.-]+", name) is not None
+        and ".." not in name
+    )
+
+
+def _owned_unit_path(value: str, names: tuple[str, ...]) -> None:
+    """Allow only a unit's own file, drop-ins and enablement links."""
+    for directory in _UNIT_CONFIGURATION_DIRECTORIES:
+        if not value.startswith(directory + "/"):
+            continue
+        parts = value[len(directory) + 1 :].split("/")
+        if len(parts) == 1 and parts[0] in names:
+            return
+        if parts[0] in {f"{name}.d" for name in names} and (
+            len(parts) == 1 or (len(parts) == 2 and _DROPIN_FILE.fullmatch(parts[1]) is not None)
+        ):
+            return
+        if (
+            len(parts) == 2
+            and parts[1] in names
+            and parts[0].endswith(_ENABLEMENT_SUFFIXES)
+            and _is_unit_configuration_name(parts[0].rsplit(".", 1)[0])
+        ):
+            return
+    _fail()
+
+
+def _edge_targets(node: UnitTopology) -> tuple[str, ...]:
+    return (*node.dependencies, *(edge.unit for edge in node.edges))
+
+
+def _check_edges(nodes: dict[str, UnitTopology], topology: tuple[UnitTopology, ...]) -> None:
+    for node in topology:
+        if type(node.edges) is not tuple:
+            _fail()
+        for edge in node.edges:
+            if (
+                type(edge) is not UnitEdge
+                or type(edge.unit) is not str
+                or edge.kind not in _EDGE_KINDS
+            ):
+                _fail()
+        for target in _edge_targets(node):
+            if target not in nodes:
+                _fail()
+
+
+def _stop_impact(
+    replacement: Replacement, nodes: dict[str, UnitTopology], policy: ValidationPolicy
+) -> list[UnitTopology]:
+    """Units stopped, disabled, triggered or restored with the replacement target.
+
+    Untyped dependencies propagate both ways. Typed prerequisites and ordering
+    do not, so a target may share ordinary boot prerequisites with core.
+    """
+    affected: list[UnitTopology] = []
+    visited: set[str] = set()
+    pending = [replacement.identity]
+    while pending:
+        name = pending.pop()
+        _unit(name)
+        node = nodes.get(name)
+        if node is None:
+            _fail()
+            continue
+        if node.identity in visited:
+            continue
+        visited.add(node.identity)
+        affected.append(node)
+        names = (node.identity, *node.aliases)
+        pending.extend(node.dependencies)
+        pending.extend(edge.unit for edge in node.edges if edge.kind in _FORWARD_IMPACT_EDGES)
+        for other in policy.topology:
+            if any(dependency in names for dependency in other.dependencies) or any(
+                edge.kind in _REVERSE_IMPACT_EDGES and edge.unit in names for edge in other.edges
+            ):
+                pending.append(other.identity)
+    return affected
+
+
 def guard_protected_core(manifest: PluginManifest, policy: ValidationPolicy) -> None:
-    """Resolve every trusted alias/dependency; unknown or protected edges fail closed.
+    """Resolve every trusted alias/edge; unknown or protected edges fail closed.
 
     No filesystem probes occur here. A profile must already have resolved real
     path links and external supervisors into this topology before qualification.
@@ -384,7 +526,9 @@ def guard_protected_core(manifest: PluginManifest, policy: ValidationPolicy) -> 
             if name in nodes:
                 _fail()
             nodes[name] = profile_node
+    _check_edges(nodes, policy.topology)
     # A prerequisite of core is itself core, even if its name looks optional.
+    # Every typed edge from core, including ordering, protects its target.
     protected: set[str] = set()
     pending = [name for name in nodes if _protected_unit(name)]
     for profile_node in policy.topology:
@@ -405,7 +549,7 @@ def guard_protected_core(manifest: PluginManifest, policy: ValidationPolicy) -> 
             if node is None:
                 _fail()
             protected.update((node.identity, *node.aliases))
-            pending.extend(node.dependencies)
+            pending.extend(_edge_targets(node))
         protected_profile_paths = tuple(
             path
             for profile_node in policy.topology
@@ -441,7 +585,7 @@ def guard_protected_core(manifest: PluginManifest, policy: ValidationPolicy) -> 
             return
         if node.identity in checked:
             return
-        for dependency in node.dependencies:
+        for dependency in _edge_targets(node):
             check_cycle(dependency, visiting | {node.identity})
         checked.add(node.identity)
 
@@ -453,31 +597,31 @@ def guard_protected_core(manifest: PluginManifest, policy: ValidationPolicy) -> 
         _unit(replacement.identity)
         if replacement not in policy.replacement_allowlist:
             _fail()
-        pending = [replacement.identity]
-        visited: set[str] = set()
-        while pending:
-            name = pending.pop()
-            _unit(name)
-            if name in protected:
-                _fail()
-            if name in visited:
-                continue
-            visited.add(name)
-            node = nodes.get(name)
-            if node is None:
-                _fail()
-                continue
-            for identity in (node.identity, *node.aliases):
+        for node in _stop_impact(replacement, nodes, policy):
+            names = (node.identity, *node.aliases)
+            for identity in names:
                 _unit(identity)
+                if identity in protected:
+                    _fail()
             for path in node.paths:
                 _path(path, frozenset(protected))
+                _owned_unit_path(path, names)
                 for protected_path in protected_profile_paths:
                     if _paths_overlap(path, protected_path):
                         _fail()
-            pending.extend(node.dependencies)
 
 
-def _capabilities(value: object, plugin_id: str, policy: ValidationPolicy) -> None:
+def _plugin_id(value: object) -> str:
+    result = identifier(value)
+    if result in RESERVED_PLUGIN_IDS or "watchdog" in result:
+        _fail()
+    return result
+
+
+def _capabilities(
+    value: object, plugin_id: str, policy: ValidationPolicy
+) -> tuple[bool, tuple[str, ...]]:
+    """Return display takeover and hardware for the cross-field ownership check."""
     capabilities = object_fields(
         value,
         {
@@ -508,7 +652,7 @@ def _capabilities(value: object, plugin_id: str, policy: ValidationPolicy) -> No
     for origin in strings(capabilities["network_egress"]):
         _https_origin(origin, origin_only=True)
         https_url(origin, policy.origins)
-    strings(capabilities["hardware"], frozenset({"display", "backlight", "touchscreen"}))
+    hardware = strings(capabilities["hardware"], frozenset({"display", "backlight", "touchscreen"}))
     ha = object_fields(capabilities["ha"], {"layout", "reads", "actions"})
     if ha["layout"] not in ("none", "configured_dashboard"):
         _fail()
@@ -522,6 +666,7 @@ def _capabilities(value: object, plugin_id: str, policy: ValidationPolicy) -> No
     )
     integer(retention["media_disk_bytes"], 0, 0)
     integer(retention["media_lifetime_seconds"], 0, 0)
+    return capabilities["display_takeover"] is True, hardware
 
 
 def parse_manifest(raw: bytes, policy: ValidationPolicy = DEFAULT_POLICY) -> PluginManifest:
@@ -543,7 +688,7 @@ def parse_manifest(raw: bytes, policy: ValidationPolicy = DEFAULT_POLICY) -> Plu
         },
     )
     integer(document["schema_version"], 1, 1)
-    plugin_id = identifier(document["id"])
+    plugin_id = _plugin_id(document["id"])
     artifact = object_fields(
         document["artifact"],
         {
@@ -595,10 +740,12 @@ def parse_manifest(raw: bytes, policy: ValidationPolicy = DEFAULT_POLICY) -> Plu
     ):
         _fail()
     _qualified(document["health_profile"], policy.health_profiles)
-    _capabilities(document["capabilities"], plugin_id, policy)
-    strings(document["conflicts"])
+    display_takeover, hardware = _capabilities(document["capabilities"], plugin_id, policy)
+    for conflict in strings(document["conflicts"]):
+        if _plugin_id(conflict) == plugin_id:
+            _fail()
     ownership = object_fields(document["ownership"], {"surfaces", "topics"})
-    strings(
+    surfaces = strings(
         ownership["surfaces"],
         frozenset(
             {
@@ -625,6 +772,13 @@ def parse_manifest(raw: bytes, policy: ValidationPolicy = DEFAULT_POLICY) -> Plu
             )
         )
     if len(set(replacements)) != len(replacements):
+        _fail()
+    # Screen hardware and surfaces are owned only by a takeover that replaces a
+    # stock owner, so disable, rollback and uninstall have a unit to hand back to.
+    if display_takeover:
+        if not replacements or "display" not in hardware or not surfaces:
+            _fail()
+    elif hardware or surfaces:
         _fail()
     result = PluginManifest(
         plugin_id,

@@ -198,3 +198,67 @@ def test_oversized_artifact_is_not_hashed_before_refusal() -> None:
     with patch("hashlib.sha256", side_effect=AssertionError("oversized input was hashed")):
         with pytest.raises(PluginValidationError):
             verify_artifact_bytes(manifest, oversized)
+
+
+def _second_release(
+    raw: bytes, catalog: dict[str, Any], **changes: Any
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Add demo 1.2.4 with its own manifest; `changes` edit manifest or record."""
+    document = manifest_document()
+    document["version"] = "1.2.4"
+    document["artifact"]["sha256"] = changes.pop(
+        "artifact_sha256", hashlib.sha256(b"next").hexdigest()
+    )
+    for key in ("id", "publisher"):
+        if key in changes:
+            document[key] = changes[key]
+    if "id" in changes:
+        document["ownership"]["topics"] = [f"plugins/{changes['id']}"]
+    second_raw = encoded(document)
+    record = {
+        **catalog["entries"][0],
+        "id": document["id"],
+        "version": "1.2.4",
+        "publisher": document["publisher"],
+        "manifest_sha256": hashlib.sha256(second_raw).hexdigest(),
+        "artifact_sha256": document["artifact"]["sha256"],
+        **{k: v for k, v in changes.items() if k not in ("id", "publisher")},
+    }
+    catalog["entries"].append(record)
+    return catalog, {
+        hashlib.sha256(raw).hexdigest(): raw,
+        hashlib.sha256(second_raw).hexdigest(): second_raw,
+    }
+
+
+def test_two_releases_with_one_publisher_identity_are_accepted() -> None:
+    raw = encoded(manifest_document())
+    catalog, manifests = _second_release(raw, catalog_document(raw))
+    parsed = parse_catalog(encoded(catalog), manifests, policy())
+    assert [manifest.version for manifest in parsed.manifests] == ["1.2.3", "1.2.4"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"publisher": "someone_else"},
+        {"publisher_key_id": "other_key"},
+        {"publisher": "someone_else", "publisher_key_id": "other_key"},
+    ],
+)
+def test_plugin_id_is_bound_to_one_publisher_and_key(changes: dict[str, str]) -> None:
+    raw = encoded(manifest_document())
+    catalog, manifests = _second_release(raw, catalog_document(raw), **changes)
+    with pytest.raises(PluginValidationError):
+        parse_catalog(encoded(catalog), manifests, policy())
+
+
+@pytest.mark.parametrize("other_id", [None, "demo_two"])
+def test_artifact_digest_belongs_to_exactly_one_release(other_id: str | None) -> None:
+    raw = encoded(manifest_document())
+    changes: dict[str, Any] = {"artifact_sha256": hashlib.sha256(b"artifact").hexdigest()}
+    if other_id is not None:
+        changes["id"] = other_id
+    catalog, manifests = _second_release(raw, catalog_document(raw), **changes)
+    with pytest.raises(PluginValidationError):
+        parse_catalog(encoded(catalog), manifests, policy())

@@ -12,6 +12,7 @@ import pytest
 from custom_components.brilliant_mqtt.plugin_manifest import (
     PluginValidationError,
     Replacement,
+    UnitEdge,
     UnitTopology,
     ValidationPolicy,
     parse_manifest,
@@ -226,10 +227,10 @@ def test_protected_units_cannot_be_allowlisted(identity: str) -> None:
         ),
         (UnitTopology("optional.service", dependencies=("unknown.service",)),),
         (
-            UnitTopology("message_bus.service", dependencies=("optional.service",)),
+            UnitTopology("message_bus.service", edges=(UnitEdge("wants", "optional.service"),)),
             UnitTopology("optional.service"),
         ),
-        (UnitTopology("optional.service", dependencies=("optional.service",)),),
+        (UnitTopology("optional.service", edges=(UnitEdge("wants", "optional.service"),)),),
         (
             UnitTopology("optional.service", aliases=("same.service",)),
             UnitTopology("other.service", aliases=("same.service",)),
@@ -343,7 +344,7 @@ def test_dependency_of_unit_with_protected_path_is_protected() -> None:
                 topology=(
                     UnitTopology(
                         "generic.service",
-                        dependencies=("optional.service",),
+                        edges=(UnitEdge("wants", "optional.service"),),
                         paths=("/run/brilliant-mqtt/bus-phase",),
                     ),
                     UnitTopology("optional.service"),
@@ -395,7 +396,9 @@ def test_reverse_dependency_of_unit_search_directory_owner_is_protected(path: st
                 replacement_allowlist=frozenset({allowed}),
                 topology=(
                     UnitTopology(
-                        "generic.service", dependencies=("optional.service",), paths=(path,)
+                        "generic.service",
+                        edges=(UnitEdge("wants", "optional.service"),),
+                        paths=(path,),
                     ),
                     UnitTopology("optional.service"),
                 ),
@@ -444,7 +447,9 @@ def test_overlapping_core_path_owners_protect_their_prerequisites(chained: bool)
     nodes = [
         UnitTopology("message_bus.service", paths=("/var/custom-bus/state",)),
         UnitTopology(
-            "generic.service", dependencies=("optional.service",), paths=("/var/custom-bus",)
+            "generic.service",
+            edges=(UnitEdge("wants", "optional.service"),),
+            paths=("/var/custom-bus",),
         ),
         UnitTopology("optional.service"),
     ]
@@ -453,7 +458,7 @@ def test_overlapping_core_path_owners_protect_their_prerequisites(chained: bool)
         nodes.append(
             UnitTopology(
                 "second.service",
-                dependencies=("optional.service",),
+                edges=(UnitEdge("wants", "optional.service"),),
                 paths=("/var/second-core/runtime",),
             )
         )
@@ -502,7 +507,9 @@ def test_shared_core_dropins_also_protect_prerequisites(path: str, prerequisite:
     if prerequisite:
         nodes = (
             UnitTopology("optional.service"),
-            UnitTopology("generic.service", paths=(path,), dependencies=("optional.service",)),
+            UnitTopology(
+                "generic.service", paths=(path,), edges=(UnitEdge("wants", "optional.service"),)
+            ),
         )
     with pytest.raises(PluginValidationError):
         parse_manifest(
@@ -577,7 +584,9 @@ def test_dynamic_core_configuration_namespaces_protect_owners_and_prerequisites(
         nodes[2] = UnitTopology("optional.service")
         nodes.append(
             UnitTopology(
-                "generic.service", dependencies=("optional.service",), paths=(config_path,)
+                "generic.service",
+                edges=(UnitEdge("wants", "optional.service"),),
+                paths=(config_path,),
             )
         )
     with pytest.raises(PluginValidationError):
@@ -728,7 +737,9 @@ def test_protected_template_alias_instances_and_their_prerequisites_are_protecte
         UnitTopology("bus@instance.service"),
     ]
     if prerequisite:
-        nodes[1] = UnitTopology("bus@instance.service", dependencies=("optional.service",))
+        nodes[1] = UnitTopology(
+            "bus@instance.service", edges=(UnitEdge("wants", "optional.service"),)
+        )
         nodes.append(UnitTopology("optional.service"))
     with pytest.raises(PluginValidationError):
         parse_manifest(
@@ -747,7 +758,9 @@ def test_verified_physical_core_process_names_cannot_be_allowlisted(stem: str, u
     allowed = Replacement(target, "systemd", identity, "fake_stock")
     nodes = [UnitTopology(identity)]
     if use == "prerequisite":
-        nodes.append(UnitTopology(f"{stem}.service", dependencies=("optional.service",)))
+        nodes.append(
+            UnitTopology(f"{stem}.service", edges=(UnitEdge("wants", "optional.service"),))
+        )
     with pytest.raises(PluginValidationError):
         parse_manifest(
             encoded(document),
@@ -769,7 +782,7 @@ def test_vendor_ui_binary_mutation_scope_and_its_prerequisites_are_protected(
             UnitTopology(
                 "generic.service",
                 paths=("/data/switch-ui/switch-ui",),
-                dependencies=("optional.service",),
+                edges=(UnitEdge("wants", "optional.service"),),
             ),
         ]
     with pytest.raises(PluginValidationError):
@@ -878,7 +891,7 @@ def configuration_owner_fixture(
                 UnitTopology(
                     "namespace_owner.service",
                     paths=(mutation_path,),
-                    dependencies=("optional.service",),
+                    edges=(UnitEdge("wants", "optional.service"),),
                 ),
                 UnitTopology("optional.service"),
             )
@@ -980,7 +993,13 @@ def test_dynamic_configuration_protection_respects_unit_type(
         f"{stem}.{unit_type}.d",
         prerequisite=prerequisite,
     )
-    if protected_type == unit_type or (protected_type == "service" and unit_type != "mount"):
+    # Without a prerequisite the replacement itself would own another unit's
+    # namespace, which its per-unit mutation scope refuses regardless of type.
+    if (
+        not prerequisite
+        or protected_type == unit_type
+        or (protected_type == "service" and unit_type != "mount")
+    ):
         with pytest.raises(PluginValidationError):
             parse_manifest(raw, qualified)
     else:
@@ -997,7 +1016,7 @@ def test_unrelated_configuration_remains_eligible_with_protected_prerequisite(
 ) -> None:
     component = f"unrelated{':owner' if colon else '-owner'}.{suffix}.d"
     raw, qualified = configuration_owner_fixture(
-        f"fixture-core.{suffix}", f"fixture-alias.{suffix}", component
+        f"fixture-core.{suffix}", f"fixture-alias.{suffix}", component, prerequisite=True
     )
     assert parse_manifest(raw, qualified).replaces == (
         Replacement("optional", "systemd", "optional.service", "fake_stock"),
@@ -1063,3 +1082,122 @@ def test_configuration_support_does_not_expand_replacement_dependency_grammar(
     )
     with pytest.raises(PluginValidationError):
         parse_manifest(encoded(document), qualified)
+
+
+_RESERVED_IDS = (
+    "bridge",
+    "voice",
+    "wifi_watchdog",
+    "bus_watchdog",
+    "ha_mirror",
+    "hue_ca",
+    "message_bus",
+    "gangbox_peripherals",
+    "display_watchdog",
+)
+
+
+@pytest.mark.parametrize("plugin_id", _RESERVED_IDS)
+def test_core_component_and_protected_names_are_not_plugin_ids(plugin_id: str) -> None:
+    document = manifest_document()
+    document["id"] = plugin_id
+    document["ownership"]["topics"] = [f"plugins/{plugin_id}"]
+    with pytest.raises(PluginValidationError):
+        parse_manifest(encoded(document), policy())
+
+
+def test_every_core_component_id_is_reserved() -> None:
+    from custom_components.brilliant_mqtt import const
+    from custom_components.brilliant_mqtt.plugin_manifest import RESERVED_PLUGIN_IDS
+
+    components = {
+        value
+        for name, value in vars(const).items()
+        if name.startswith("COMPONENT_") and isinstance(value, str)
+    }
+    assert components
+    assert components <= RESERVED_PLUGIN_IDS
+
+
+@pytest.mark.parametrize(
+    "conflicts", [["Not An ID!"], ["demo"], ["other", "other"], ["bridge"], [""]]
+)
+def test_conflicts_are_distinct_foreign_plugin_ids(conflicts: list[str]) -> None:
+    document = manifest_document()
+    document["conflicts"] = conflicts
+    with pytest.raises(PluginValidationError):
+        parse_manifest(encoded(document), policy())
+
+
+def test_conflicting_plugin_id_is_accepted() -> None:
+    document = manifest_document()
+    document["conflicts"] = ["other_display_owner"]
+    assert parse_manifest(encoded(document), policy()).id == "demo"
+
+
+def _display_document(
+    *, takeover: bool, hardware: list[str], surfaces: list[str], replaces: bool
+) -> dict[str, Any]:
+    document = manifest_document()
+    document["capabilities"]["display_takeover"] = takeover
+    document["capabilities"]["hardware"] = hardware
+    document["ownership"]["surfaces"] = surfaces
+    if replaces:
+        document["replaces"] = [replacement()]
+    return document
+
+
+_DISPLAY_TOPOLOGY = (UnitTopology("optional.service"),)
+_DISPLAY_ALLOWED = Replacement("optional", "systemd", "optional.service", "fake_stock")
+
+
+@pytest.mark.parametrize(
+    ("takeover", "hardware", "surfaces", "replaces"),
+    [
+        # Screen hardware or surfaces without a declared takeover.
+        (False, ["display"], [], False),
+        (False, ["backlight"], [], True),
+        (False, ["touchscreen"], [], True),
+        (False, [], ["screen_power"], True),
+        # Takeover without a stock replacement to hand the screen back to.
+        (True, ["display", "backlight", "touchscreen"], ["screen_power"], False),
+        # Takeover that owns no display or no screen surface.
+        (True, [], ["screen_power"], True),
+        (True, ["backlight", "touchscreen"], ["screen_power"], True),
+        (True, ["display"], [], True),
+    ],
+)
+def test_display_declarations_must_be_consistent(
+    takeover: bool, hardware: list[str], surfaces: list[str], replaces: bool
+) -> None:
+    document = _display_document(
+        takeover=takeover, hardware=hardware, surfaces=surfaces, replaces=replaces
+    )
+    with pytest.raises(PluginValidationError):
+        parse_manifest(
+            encoded(document),
+            policy(replacement_allowlist=frozenset({_DISPLAY_ALLOWED}), topology=_DISPLAY_TOPOLOGY),
+        )
+
+
+def test_display_takeover_with_stock_replacement_is_accepted() -> None:
+    document = _display_document(
+        takeover=True,
+        hardware=["display", "backlight", "touchscreen"],
+        surfaces=["screen_power", "screen_brightness", "screen_idle", "screensaver", "gestures"],
+        replaces=True,
+    )
+    result = parse_manifest(
+        encoded(document),
+        policy(replacement_allowlist=frozenset({_DISPLAY_ALLOWED}), topology=_DISPLAY_TOPOLOGY),
+    )
+    assert result.replaces == (_DISPLAY_ALLOWED,)
+
+
+@pytest.mark.parametrize("suffix", _CONFIGURATION_SUFFIXES)
+def test_replacement_cannot_own_an_unrelated_unit_namespace(suffix: str) -> None:
+    raw, qualified = configuration_owner_fixture(
+        f"fixture-core.{suffix}", f"fixture-alias.{suffix}", f"unrelated-owner.{suffix}.d"
+    )
+    with pytest.raises(PluginValidationError):
+        parse_manifest(raw, qualified)
