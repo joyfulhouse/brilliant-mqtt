@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import types
@@ -256,8 +257,13 @@ class TestVirtualSliderSpec:
 
 
 class TestHostedVirtualPeripheralAdapterContract:
+    @pytest.mark.parametrize("rooms", [(), ("room-1",)])
+    @pytest.mark.parametrize("failure", [None, OSError, asyncio.CancelledError])
     async def test_adapter_follows_panel_hosting_contract_and_deletes_on_shutdown(
-        self, monkeypatch: pytest.MonkeyPatch
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        rooms: tuple[str, ...],
+        failure: type[BaseException] | None,
     ) -> None:
         deleted_calls: list[tuple[Any, str, int]] = []
         shutdown_called = False
@@ -319,6 +325,10 @@ class TestHostedVirtualPeripheralAdapterContract:
                 assert "intensity" in vars_map
                 assert instance.name == "vs_dimmer_test"
                 assert instance.peripheral_type == 1
+                if rooms:
+                    assert vars_map["room_assignment"].default_value.room_ids == list(rooms)
+                if failure:
+                    raise failure()
 
             async def shutdown(self) -> None:
                 nonlocal shutdown_called
@@ -344,8 +354,11 @@ class TestHostedVirtualPeripheralAdapterContract:
             "peripherals.lib.peripheral_service.conditional_peripheral_host"
         )
         mod_chost.__dict__["ConditionalPeripheralHost"] = FakeConditionalPeripheralHost
+        mod_room = types.ModuleType("thrift_types.configuration.ttypes")
+        mod_room.__dict__["RoomAssignment"] = types.SimpleNamespace
 
         for name, mod in (
+            ("thrift_types.configuration.ttypes", mod_room),
             ("lib", types.ModuleType("lib")),
             ("lib.startables", types.ModuleType("lib.startables")),
             ("lib.startables.startable", mod_startable),
@@ -370,15 +383,21 @@ class TestHostedVirtualPeripheralAdapterContract:
             peripheral_type=1,
             initial_variables={"on": 1, "intensity": 1000},
             settable_variables=frozenset({"on", "intensity"}),
+            room_ids=rooms,
         )
 
         async def _noop(k: str, v: Any) -> None:
             pass
 
         adapter = HostedVirtualPeripheralAdapter(vspec, _noop)
-        await adapter.start()
-        await adapter.set_variable("intensity", 550)
-        assert internal_updates == [("intensity", 550, True)]
+        if failure:
+            with pytest.raises(failure):
+                await adapter.start()
+            assert shutdown_called
+        else:
+            await adapter.start()
+            await adapter.set_variable("intensity", 550)
+            assert internal_updates == [("intensity", 550, True)]
 
         await adapter.shutdown()
         assert len(deleted_calls) == 1

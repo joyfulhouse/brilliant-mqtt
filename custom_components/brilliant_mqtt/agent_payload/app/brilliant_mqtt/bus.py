@@ -2038,6 +2038,15 @@ class HostedVirtualPeripheralAdapter(VirtualPeripheralHostProtocol):
                     default_value=default_val,
                     push_func=_make_push(k) if is_settable else None,
                 )
+            if spec.room_ids:
+                from thrift_types.configuration.ttypes import RoomAssignment
+
+                specs["room_assignment"] = VariableSpec(
+                    RoomAssignment,
+                    True,
+                    default_value=RoomAssignment(room_ids=list(spec.room_ids)),
+                    push_func=_make_push("room_assignment"),
+                )
             return specs
 
         class _DynamicVirtualPeripheral(Peripheral):
@@ -2091,12 +2100,15 @@ class HostedVirtualPeripheralAdapter(VirtualPeripheralHostProtocol):
             raise_errors_for_lost_user_configured_data=False,
             message_bus_address_override=None,
         )
+        self._host = host
         try:
             await host.start()
         except BaseException:
-            self._instance = None
+            try:
+                await asyncio.wait_for(self.shutdown(), timeout=5.0)
+            except Exception:
+                logger.exception("failed to roll back virtual peripheral %s", startable_id)
             raise
-        self._host = host
 
     async def set_variable(self, name: str, value: Any) -> None:
         instance = self._instance
