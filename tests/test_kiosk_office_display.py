@@ -21,11 +21,11 @@ import pytest
 from brilliant_kiosk_client import ACK, DOWN, FRAME, FRAME_BYTES, INPUT, RETURN, UP, FrameReader
 from brilliant_kiosk_client.touch import EVENT, MT_X, MT_Y, TRACKING
 from brilliant_kiosk_recovery import helper, launcher_supervision, office_display
-from brilliant_kiosk_recovery.helper import KioskError, StockImage
+from brilliant_kiosk_recovery.helper import KioskError, Release, StockImage
 from brilliant_kiosk_recovery.launcher import worker_service
 from brilliant_kiosk_recovery.launcher_build import build
 from brilliant_kiosk_recovery.office_display import Binding, Handles, Office
-from tests.test_kiosk_helper import BASELINE, FIRST, RELEASES
+from tests.test_kiosk_helper import BASELINE, FIRST, RELEASES, SECOND
 from tests.test_kiosk_launcher import EXAMPLE, Supervision
 
 _ADD_SEALS = 1033
@@ -339,3 +339,52 @@ def test_only_helper_seal_contains_display_and_bounded_decoders() -> None:
             )
             assert ("brilliant_kiosk_client/touch.py" in archive.namelist()) == (role == "helper")
             assert "brilliant_kiosk_client/__main__.py" not in archive.namelist()
+
+
+@pytest.mark.parametrize("staging", [3.95, 4.05])
+def test_failed_update_staging_keeps_committed_display(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch, staging: float
+) -> None:
+    """Staging yields before the stream or the renderer's acknowledgement window ends."""
+    lab.active()
+    lab.frames = True
+    lab.next_frame = lab.sim.now + 2.0
+    lab.send_frame()
+    acknowledged: list[float] = []
+    send = office_display.OfficeDisplay._send
+
+    def audited(display: office_display.OfficeDisplay, kind: int, *point: int) -> None:
+        send(display, kind, *point)
+        if kind == ACK:
+            acknowledged.append(lab.sim.now)
+
+    monkeypatch.setattr(office_display.OfficeDisplay, "_send", audited)
+    lab.service.tick()
+    lab.service.idle()
+    armed: list[float] = []
+    lab.service.helper.arm_timer = armed.append
+
+    def slow_self_test(release: Release) -> bool:
+        if staging >= armed[-1]:
+            lab.sim.sleep(armed[-1] + 0.05)  # SIGALRM delivery is never instantaneous
+            raise TimeoutError
+        lab.sim.sleep(staging)
+        return False
+
+    monkeypatch.setattr(lab.sim.rig.panel, "self_test", slow_self_test)
+    request = lab.sim.rig.request("update", SECOND)
+    transaction = str(request["transaction_id"])
+    lab.service.command("prepare", transaction)
+    job = lab.service.jobs / transaction
+    (job / "request").write_text(json.dumps(request))
+    shutil.copytree(lab.sim.rig.tree, job / "tree")
+    lab.service.command("submit", transaction)
+    lab.service.tick()
+    assert lab.service.command("result", transaction) == {"failed": transaction}
+    assert lab.sim.now - acknowledged[-1] < 4.0 and not lab.released
+    for _ in range(3):
+        lab.service.idle()
+        lab.service.tick()
+    record = lab.sim.worker.read()
+    assert record.phase == "active" and record.current == FIRST.manifest_sha256
+    assert not lab.released and lab.sim.rig.panel.events.count("start") == 1
