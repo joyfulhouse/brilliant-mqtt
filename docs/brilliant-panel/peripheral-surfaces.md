@@ -99,7 +99,7 @@ The `ble_mesh` virtual device has 40 peripherals:
 - 11 LIGHT;
 - 1 GENERIC_ON_OFF;
 - 8 ALWAYS_ON;
-- 20 SWITCH_CONFIGURATION.
+- 20 SWITCH_CONFIGURATION (wire type 72, not type 20).
 
 The 20 load peripherals share motion scoring and power-related variables in addition to normal load control. The bridge publishes them once through a priority-elected mesh leader to avoid 14 duplicates.
 
@@ -151,6 +151,11 @@ check of both wall-to-HA state and HA-to-load control are still needed.
 Mesh motion required special handling. The firmware's `movement_detected` latch did not behave as a useful live sensor in testing. The bridge derives motion from `motion_score`, gates it on `enable_motion_score`, and reconciles the desired reporting state.
 
 ### SWITCH_CONFIGURATION
+
+Scoped slider write verification requires `switch_config:<id>` with type 72
+on both the admitted mesh member and its read-back. A verification read
+cannot admit a new member or complete a pending mesh inventory. Type 20 is
+MOTION_DETECTION_CONFIGURATION, not a switch binding.
 
 Configuration fields include:
 

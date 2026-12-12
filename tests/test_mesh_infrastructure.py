@@ -30,7 +30,7 @@ async def test_infrastructure_unissued_revocation_preserves_issued_completion(
     rig = capacity_rig
     pid = "switch_config:abc"
     config = _load()
-    config.peripheral_type = 20
+    config.peripheral_type = 72
     config.variables = {"slider_config": _RawVariable(encode_slider_config("ble_mesh", "abc"))}
     assert rig.raw.peripherals is not None
     rig.raw.peripherals[pid] = config
@@ -98,7 +98,7 @@ async def test_controller_contains_expected_internal_revocation_without_cancelli
     rig = capacity_rig
     pid = "switch_config:abc"
     config = _load()
-    config.peripheral_type = 20
+    config.peripheral_type = 72
     config.variables = {"slider_config": _RawVariable(encode_slider_config("ble_mesh", "abc"))}
     assert rig.raw.peripherals is not None
     rig.raw.peripherals[pid] = config
@@ -156,7 +156,7 @@ async def test_actual_controller_binds_settled_nonentity_infrastructure(
     pid = "switch_config:abc"
     original_value = encode_slider_config("ble_mesh", "abc")
     config = _load()
-    config.peripheral_type = 20
+    config.peripheral_type = 72
     config.variables = {"slider_config": _RawVariable(original_value)}
     assert rig.raw.peripherals is not None
     rig.raw.peripherals[pid] = config
@@ -224,7 +224,7 @@ async def test_actual_controller_standby_does_not_write_mesh_infrastructure(
     rig = capacity_rig
     pid = "switch_config:abc"
     config = _load()
-    config.peripheral_type = 20
+    config.peripheral_type = 72
     original = encode_slider_config("ble_mesh", "abc")
     config.variables = {"slider_config": _RawVariable(original)}
     assert rig.raw.peripherals is not None

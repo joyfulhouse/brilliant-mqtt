@@ -40,6 +40,7 @@ from brilliant_mqtt.protocols import (
     VirtualPeripheralHostProtocol,
     VirtualPeripheralSpec,
 )
+from brilliant_mqtt.slider_config import SWITCH_CONFIGURATION_TYPE
 from brilliant_mqtt.write_admission import (
     AdmissionTicket,
     SettleOutcome,
@@ -1444,7 +1445,8 @@ class RpcBusAdapter:
             slider = (
                 verify_slider
                 and peripheral_id.startswith("switch_config:")
-                and raw.peripheral_type == 20
+                and peripheral_id != "switch_config:"
+                and raw.peripheral_type == SWITCH_CONFIGURATION_TYPE
             )
             if not self._mesh_inventory(
                 MeshInventory(
@@ -1454,6 +1456,8 @@ class RpcBusAdapter:
                     phase="slider_read" if slider else "scoped_read",
                 )
             ):
+                return None
+            if verify_slider and not slider:
                 return None
         return replace(
             normalize_peripheral(device_id, peripheral_id, raw),

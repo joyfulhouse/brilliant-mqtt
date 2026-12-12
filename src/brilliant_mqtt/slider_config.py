@@ -6,6 +6,8 @@ import base64
 import binascii
 import struct
 
+SWITCH_CONFIGURATION_TYPE = 72
+
 _T_STOP = 0
 _T_BOOL = 2
 _T_BYTE = 3

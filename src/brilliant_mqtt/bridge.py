@@ -47,7 +47,7 @@ from brilliant_mqtt.model import (
 from brilliant_mqtt.motion_derive import MotionDeriver
 from brilliant_mqtt.protocols import BusClient, CommandSubscribeError, MqttClient
 from brilliant_mqtt.retained_topics import RetainedTopicLedger
-from brilliant_mqtt.slider_config import decode_slider_config_target
+from brilliant_mqtt.slider_config import SWITCH_CONFIGURATION_TYPE, decode_slider_config_target
 from brilliant_mqtt.wired_feedback import (
     Begin,
     Capture,
@@ -601,7 +601,7 @@ class Bridge:
                     self._mesh_read = None
                 self._decide_mesh_availability()
                 return True
-        elif evidence.phase == "slider_read" and self._mesh_read is not None:
+        elif evidence.phase == "slider_read":
             # A healthy read preserves existing slider writes and their read-back.
             # Scoped verification grants no membership and cannot finish delivery.
             if len(evidence.peripheral_ids) != 1:
@@ -611,7 +611,7 @@ class Bridge:
             return (
                 current is not None
                 and current.device_id == _MESH_DEVICE_ID
-                and current.peripheral_type == 20
+                and current.peripheral_type == SWITCH_CONFIGURATION_TYPE
                 and self._mesh_capture_current(current)
                 and self._mesh_can_write(pid)
             )
@@ -1001,7 +1001,11 @@ class Bridge:
     def _mesh_slider_target(self, pid: str) -> str:
         """Classify only the exact paired config. Never expose or route to its IDs."""
         config = self._devices.get(f"switch_config:{pid}")
-        if config is None or config.device_id != _MESH_DEVICE_ID or config.peripheral_type != 72:
+        if (
+            config is None
+            or config.device_id != _MESH_DEVICE_ID
+            or config.peripheral_type != SWITCH_CONFIGURATION_TYPE
+        ):
             return "missing"
         slider = config.variables.get("slider_config")
         if not slider or not slider.value:

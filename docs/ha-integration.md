@@ -538,10 +538,22 @@ movement before acting. Set `settle_window_s` to change this delay, or to
 zero for immediate feedback (the dimmer default). Tap classification has a
 separate `tap_window_s` of 0.45 seconds by default.
 
+Use the **Action** entity or the non-retained MQTT topic
+`brilliant/<panel>/virtual_slider/<slider_id>/event` for automations. The
+`event_type` is `single_tap`, `double_tap`, `triple_tap`, `quadruple_tap`
+or `quintuple_tap` for a tap sequence. Classification waits for a quiet
+window after the last tap; it is not a measurement of hardware latency.
+If the switch reports hardware doubles via a scene, set `scene_double_tap`
+to its scene ID. A double scene followed by one raw tap within the window
+counts as a triple. Set `scene_single_tap` only when a scene supplies the
+single taps **instead of** raw toggles. Startup and older scene timestamps
+are ignored. Re-selecting the active mode does not interrupt a sequence.
+
 Virtual modes keep the hosted input on even when its MQTT light is off.
 An off signal within 750 ms of slider movement is treated as bottom contact
-and selects minimum brightness or step 1. Gesture mode still returns to
-center. This behavior does not force a physical relay on. Confirm load
+and selects minimum brightness or step 1. Switching between virtual modes
+does not reset this window. Gesture mode still returns to center.
+This behavior does not force a physical relay on. Confirm load
 behavior on the actual installation before relying on continuous power.
 
 ## Services
