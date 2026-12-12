@@ -487,23 +487,28 @@ class _SliderClassifier:
             await self._sleep(settle)
         except asyncio.CancelledError:
             return
+        # Settled input is classified. Later input, feedback or mode changes
+        # must not cancel it while the spring-back write or event is in flight.
+        if self._intensity_timer is asyncio.current_task():
+            self._intensity_timer = None
         await self._emit_locked_intensity(raw_val)
 
     async def _emit_locked_intensity(self, raw_val: int, *, bottom_contact: bool = False) -> None:
         st = self._state
         previous = st.step
         st.set_position(self._spec, raw_val, dragging=True)
+        target = st.raw_intensity
         # Bottom contact arrives as "on", so the host still has the last drag value.
-        if bottom_contact or raw_val != st.raw_intensity:
-            await self._set_variable("intensity", st.raw_intensity)
+        write_back = bottom_contact or raw_val != target
+        # Classify before the write: a mode change or feedback during the
+        # awaited write must not reinterpret input that settled in this mode.
+        event: str | None
         if st.mode is SliderMode.GESTURE_50:
-            if raw_val == st.raw_intensity:
-                return
-            event = "swipe_up" if raw_val > st.raw_intensity else "swipe_down"
+            event = None
+            if raw_val != target:
+                event = "swipe_up" if raw_val > target else "swipe_down"
         elif st.mode is SliderMode.STEPPED:
-            if previous == st.step:
-                return
-            event = f"step_{st.step}"
+            event = None if previous == st.step else f"step_{st.step}"
         else:
             # Keep existing dimmer automations that listen for steps and swipes.
             delta = raw_val - self._baseline_raw
@@ -514,8 +519,10 @@ class _SliderClassifier:
             elif abs(delta) >= self._spec.step_delta_threshold:
                 event = f"step_{st.step}"
                 self._baseline_raw = raw_val
-        if self._intensity_timer is asyncio.current_task():
-            self._intensity_timer = None
+        if write_back:
+            await self._set_variable("intensity", target)
+        if event is None:
+            return
         st.last_event = event
         st.event_seq += 1
         await self._on_classified(event)
