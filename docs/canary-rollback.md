@@ -406,3 +406,63 @@ flow only. They do not replace the `last_error` saved by background recovery. A
 shell that cannot be built for an invalid or reassigned address reports
 `recovery_connection_failed`; only key or pin evidence reports
 `panel_identity_mismatch`.
+
+## Interrupted update and writer ownership (#219, #285)
+
+An explicit update owns one panel while it waits. The first fleet-lock acquisition
+starts a shared five-attempt, 120-second budget. Only classified transient failures
+before authentication and during a successful connection's non-enrolling identity
+probe can back off. An authentication failure, pin change, expired deadline,
+unload, cancellation or changed candidate ends the attempt. HA rechecks the owner,
+credential, component selection and pin, compares the requested version, ordinal
+and digests, and compares the read-only probe to admission. MQTT availability
+cannot commit a deployment. The observer requires matching panel, version and
+fresh deployment ID, and a generation check must still succeed before commit.
+
+The private per-owner HA file under `.storage/brilliant_mqtt.update.*` records the
+request, candidate, audit ID, consumed attempts, deadline and stage. A verified
+write precedes dispatch. Restart never restores permission to send an update.
+A subsequent explicit update creates a new budget. The provisioning journal and
+retained baseline remain authoritative for restoration. Preserve them through
+transport loss, cancellation and failed persistence. Do not replay a swap or
+activation, discard an unverified capture, or reuse an override. If the durable
+stage is `publishing`, even an apparently successful admission can have a missing
+acknowledgement. `update_audit_uncertain` blocks a new update. Preserve that
+record and obtain operator review of the same audit ID in the panel's private
+release records and any retained baseline. There is no automatic audit reset.
+For `update_state_failed`, resolve HA storage integrity first. Runtime panel
+diagnostics report stage, attempt, scheduled retry and classified failure.
+
+### Panel exclusion
+
+Both SSH adapters run each command and external SFTP server under the same
+supervisor. It locks the private directory `/run/brilliant-mqtt-writer` with
+Linux `flock` for at most five seconds of acquisition time. The descriptor
+remains held while the child runs, including through a lost channel. A new
+session observes the current generation under lock. Each dispatch must match it
+under that same lock and publishes BUSY before launching a child in a separate
+session. Only a settled child can publish its randomly chosen successor. A stale
+or delayed dispatch fails before the child runs. The local sender consumes its
+token even on timeout. Recovery can only advance after acquiring the same lock
+and matching the current generation. A timeout never authorizes lock-breaking.
+
+If the supervisor dies or the child is signalled, BUSY can survive until a panel
+restart. Preserve all evidence, investigate outstanding service jobs and seek
+operator recovery. Never delete or replace the lock directory. The panel's
+volatile run directory resets at boot, with the kernel boot ID as the initial
+generation. HA still requires journal reconciliation. A session close alone
+does not establish settlement. Older integrations, direct administrative shell
+commands and independently queued systemd jobs are outside this protocol.
+Do not mix writers during a rollout.
+
+### Validation boundary
+
+Off-device tests exercise a real delayed swap, a live-session timeout model,
+SIGHUP, a stale dispatch after restore, interrupted publication, persistence
+failure, and cancellation. No live pilot evidence is recorded here. Before
+rollout, qualify the external SFTP server path and session teardown, Python and
+flock support, CPU, peak memory, free space, command latency, pending systemd
+jobs and reboot recovery on the designated pilot. Exercise intermittent SSH at
+capture, transfer, restart and health verification. Record the pilot evidence
+separately, including the journal and verified restoration outcome. Network
+root-cause investigation remains independent.

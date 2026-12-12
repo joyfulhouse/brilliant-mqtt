@@ -458,6 +458,8 @@ def installed_identities(
     root: Path,
     unit_root: Path = Path("/etc/systemd/system"),
     env_path: Path = Path("/etc/brilliant-mqtt.env"),
+    *,
+    enroll: bool = True,
 ) -> dict[str, dict[str, object] | None]:
     """Hash the live selection and enroll legacy installs without claiming age."""
     selector = _panel_release_selector(root) if os.path.lexists(root / "current") else None
@@ -525,7 +527,7 @@ def installed_identities(
             previous.get(key) == identity[key] for key in ("digest", "layout")
         ):
             identity["release_ordinal"] = previous.get("release_ordinal")
-        if previous != identity:
+        if enroll and previous != identity:
             private_record(root, component, identity)
         output[component] = identity
     if selector is not None:

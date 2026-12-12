@@ -214,13 +214,23 @@ async def _identity_source() -> str:
     return await asyncio.to_thread(Path(bundle_manifest.__file__).read_text)
 
 
-async def _read_release_identities(shell: PanelShell) -> dict[str, ReleaseIdentity | None]:
+async def _read_release_identities(
+    shell: PanelShell, *, probe: bool = False
+) -> dict[str, ReleaseIdentity | None]:
     command = _identity_command(
         await _identity_source(),
-        f"print(json.dumps(installed_identities(Path({PANEL_VAR_DIR!r}))))",
+        f"print(json.dumps(installed_identities(Path({PANEL_VAR_DIR!r})"
+        + (", enroll=False" if probe else "")
+        + ")))",
         "BRILLIANT_RELEASE_IDENTITY_READ",
     )
-    result = await _provisioning_run(shell, command, "release_identity_read_failed")
+    if probe:
+        # Preserve transport exceptions only on the non-enrolling, retryable read.
+        result = await shell.run(command)
+        if result.exit_status != 0:
+            raise PanelOpError("release_identity_read_failed")
+    else:
+        result = await _provisioning_run(shell, command, "release_identity_read_failed")
     try:
         if len(result.stdout) > 16384:
             raise ValueError
@@ -326,8 +336,12 @@ async def _admit_identities(
     transaction: str | None = None,
     *,
     allow_pre_ordinal_upgrade: bool = False,
+    probe: dict[str, ReleaseIdentity | None] | None = None,
+    before_audit: Callable[[], Awaitable[None]] | None = None,
 ) -> ReleaseAdmission:
     installed = await _read_release_identities(shell)
+    if probe is not None and installed != probe:
+        raise PanelOpError("release_identity_changed")
     selected = tuple(dict.fromkeys(("bridge", *components)))
     if any(key not in candidate for key in selected):
         raise PanelOpError("release_identity_invalid: selected component missing from payload")
@@ -359,6 +373,8 @@ async def _admit_identities(
             if override is None:
                 raise ReleaseIdentityBlocked(binding) from None
             changes[component] = True
+    if before_audit is not None and (override is not None or automatic):
+        await before_audit()
     if override is not None:
         # Atomic no-replace publication consumes the transaction even if subsequent
         # mutation fails. A retry needs a new explicit, freshly bound approval.
@@ -406,6 +422,9 @@ async def release_transaction(
     transaction_id: UUID | None = None,
     allow_pre_ordinal_upgrade: bool = False,
     code_policy: CodePolicy = "admit",
+    expected_candidate: dict[str, ReleaseIdentity] | None = None,
+    probe: dict[str, ReleaseIdentity | None] | None = None,
+    before_audit: Callable[[], Awaitable[None]] | None = None,
 ) -> AsyncIterator[ReleaseAdmission]:
     """Admit every selected writer before CA/config writes; never retain an override.
 
@@ -416,14 +435,19 @@ async def release_transaction(
     """
     if _RELEASE_ADMISSION.get() is not None:
         raise PanelOpError("release_transaction_nested")
-    admission = await _admit_release(
+    candidate = await candidate_identities(local_payload_dir)
+    if expected_candidate is not None and candidate != expected_candidate:
+        raise PanelOpError("release_candidate_changed")
+    admission = await _admit_identities(
         shell,
-        local_payload_dir,
+        candidate,
         panel,
         components,
         override,
         transaction_id.hex if transaction_id is not None else None,
         allow_pre_ordinal_upgrade=allow_pre_ordinal_upgrade,
+        probe=probe,
+        before_audit=before_audit,
     )
     admission.code_policy = code_policy
     token = _RELEASE_ADMISSION.set(admission)
@@ -939,7 +963,7 @@ async def _provisioning_run(
                 if not closing.cancelled():
                     closing.exception()
                 # The shared operation lock must not be released while a remote
-                # restore could still write. Shell close bounds and fences exit.
+                # restore could still write. The next panel generation fences reuse.
                 while not settlement.done():
                     try:
                         await asyncio.shield(settlement)

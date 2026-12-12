@@ -38,7 +38,7 @@ from custom_components.brilliant_mqtt.manager import (
     _classify_transient_connect_failure,
     _HostKeyChanged,
 )
-from custom_components.brilliant_mqtt.shell import PanelShell
+from custom_components.brilliant_mqtt.shell import PanelShell, RunResult
 from tests.fakes import FakeShell
 from tests.test_init import ENTRY_DATA
 
@@ -663,3 +663,116 @@ async def test_backoff_releases_fleet_lock_but_admits_no_concurrent_panel_writer
     assert spies.admissions == 1
     assert spies.baselines == 1
     await manager.async_shutdown()
+
+
+@pytest.mark.parametrize("failure", [TimeoutError(), asyncssh.ConnectionLost("lost")])
+async def test_only_non_enrolling_probe_retries(
+    hass: HomeAssistant,
+    payload_dir: Path,
+    clock: _Clock,
+    shells: _Shells,
+    spies: _Spies,
+    failure: Exception,
+) -> None:
+    class LostProbe(FakeShell):
+        async def run(self, command: str) -> RunResult:
+            assert "enroll=False" in command
+            raise failure
+
+    shells.scripted.append(LostProbe())
+    manager = _manager(hass)
+    await manager.async_update_agent()
+    assert shells.connects == [1, 1]
+    assert not shells.created[0].connected
+    assert clock.sleeps == [5.0]
+    assert spies == _Spies(1, 1)
+    await manager.async_shutdown()
+
+
+@pytest.mark.parametrize("change", ["version", "ordinal", "digest", "password", "pin"])
+async def test_retry_refuses_changed_candidate_or_owner(
+    hass: HomeAssistant,
+    payload_dir: Path,
+    clock: _Clock,
+    shells: _Shells,
+    spies: _Spies,
+    change: str,
+) -> None:
+    from custom_components.brilliant_mqtt.const import CONF_ROOT_PASSWORD, DATA_SSH_HOST_KEY
+
+    shells.scripted.append(FakeShell(connect_error=_UNREACHABLE))
+    manager = _manager(hass)
+
+    def substitute(_delay: float) -> None:
+        if change in {"pin", "password"}:
+            field_name = DATA_SSH_HOST_KEY if change == "pin" else CONF_ROOT_PASSWORD
+            manager.store.update_data({**manager.store.data, field_name: "changed"})
+        else:
+            paths = {"version": "VERSION", "ordinal": "RELEASE_ORDINAL", "digest": "app/new.py"}
+            (payload_dir / paths[change]).write_text("2")
+
+    clock.on_sleep = substitute
+    with pytest.raises(HomeAssistantError):
+        await manager.async_update_agent()
+    assert shells.connects == [1]
+    assert spies == _Spies()
+    assert not shells.mutated
+
+
+async def test_audit_reply_loss_survives_manager_restart(
+    hass: HomeAssistant,
+    payload_dir: Path,
+    clock: _Clock,
+    shells: _Shells,
+    spies: _Spies,
+) -> None:
+    import json
+
+    from tests.test_release_identity import _legacy_bridge_shell
+
+    shell = _legacy_bridge_shell(payload_dir)
+    original = shell.run
+
+    async def lose_reply(command: str) -> RunResult:
+        result = await original(command)
+        if "BRILLIANT_RELEASE_IDENTITY_WRITE" in command:
+            raise TimeoutError
+        return result
+
+    shells.scripted.append(shell)
+    manager = _manager(hass)
+    with patch.object(shell, "run", side_effect=lose_reply), pytest.raises(HomeAssistantError):
+        await manager.async_update_agent()
+    assert len(shell.identity_uploads) == 1
+    transaction = json.loads(shell.identity_uploads[0][1])["transaction"]
+    state = await hass.async_add_executor_job(
+        lambda: next(Path(hass.config.path(".storage")).glob("brilliant_mqtt.update.*"))
+    )
+    record = json.loads(state.read_text())
+    assert record["stage"] == "publishing"
+    assert record["audit"] == transaction
+    assert record["attempt"] == 1
+    assert "password" not in state.read_text()
+    restarted = PanelManager(hass, manager.store, manager.fleet, asyncio.Lock())
+    with pytest.raises(HomeAssistantError) as raised:
+        await restarted.async_update_agent()
+    assert "update_audit_uncertain" in str(raised.value.translation_placeholders)
+    assert json.loads(state.read_text()) == record
+    assert shells.connects == [1]
+    assert spies.baselines == 0 and not clock.sleeps
+
+
+async def test_failed_intent_persistence_stops_before_connection(
+    hass: HomeAssistant,
+    payload_dir: Path,
+    shells: _Shells,
+) -> None:
+    from custom_components.brilliant_mqtt.update_intent import UpdateIntent
+
+    manager = _manager(hass)
+    with patch.object(UpdateIntent, "_persist", side_effect=OSError("private detail")):
+        with pytest.raises(HomeAssistantError) as raised:
+            await manager.async_update_agent()
+    assert "update_state_failed" in str(raised.value.translation_placeholders)
+    assert "private detail" not in str(raised.value.translation_placeholders)
+    assert not shells.created
