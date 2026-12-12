@@ -1,0 +1,100 @@
+"""Host-side wire contract, without a browser, network or display."""
+
+import socket
+import struct
+import zlib
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tools.build_kiosk_client import bundle
+from tools.kiosk_renderer import INPUT, Assignment, Renderer, frame
+
+
+def assignment() -> dict[str, Any]:
+    return dict(
+        panel="hall", path="/dashboard-wall/0", css_width=360, css_height=640, device_scale_factor=2
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        "/admin",
+        "/config/0",
+        "//other/a",
+        "/lovelace/x/y",
+        "/lovelace/x?key=1",
+        "/lovelace/%2f",
+        "/lovelace/../",
+        "https://elsewhere",
+    ],
+)
+def test_refuse_non_dashboard_paths(path: str) -> None:
+    with pytest.raises(ValueError):
+        Assignment.parse({**assignment(), "path": path})
+
+
+def test_room_and_origin_must_be_pinned() -> None:
+    room = Assignment.parse(assignment())
+    assert room.url("https://ha.example:8123") == "https://ha.example:8123/dashboard-wall/0"
+    for origin in (
+        "http://ha.example",
+        "https://user@ha.example",
+        "https://ha.example/other",
+        "https://ha.example?query=1",
+        "https://ha.example#other",
+    ):
+        with pytest.raises(ValueError):
+            room.url(origin)
+    with pytest.raises(ValueError):
+        Assignment.parse({**assignment(), "css_width": 360.0})
+
+
+def test_frame_is_full_resolution_and_bounded() -> None:
+    pixels = bytes((17, 48, 96, 255)) * (720 * 1280)
+    packet = frame(9, pixels)
+    assert struct.unpack("!4sQI", packet[:16]) == (b"BFR1", 9, len(packet) - 16)
+    assert zlib.decompress(packet[16:]) == pixels
+    with pytest.raises(ValueError):
+        frame(1, pixels[:-1])
+
+
+def test_touch_requires_current_ack_and_ordered_down_up() -> None:
+    left, right = socket.socketpair()
+    events: list[tuple[int, int, int]] = []
+    with left, right:
+        renderer = Renderer(left, lambda kind, x, y: events.append((kind, x, y)))
+        renderer.sequence = 4
+        renderer.pending = True
+        for sequence, kind, x, y in [
+            (4, 1, 10, 20),
+            (4, 0, 0, 0),
+            (3, 1, 10, 20),
+            (4, 2, 10, 20),
+            (4, 1, 360, 20),
+        ]:
+            if (sequence, kind) == (4, 0):
+                renderer.receive(INPUT.pack(b"BIN1", sequence, kind, x, y))
+            else:
+                with pytest.raises(ValueError):
+                    renderer.receive(INPUT.pack(b"BIN1", sequence, kind, x, y))
+        assert not events
+        for kind in (1, 2, 3):
+            assert renderer.receive(INPUT.pack(b"BIN1", 4, kind, 140, 215))
+        assert not renderer.receive(INPUT.pack(b"BIN1", 4, 5, 0, 0))
+        assert events == [(kind, 140, 215) for kind in (1, 2, 3)]
+
+
+def test_bundle_reproducible_without_cache_or_unreviewed_files(tmp_path: Path) -> None:
+    client = tmp_path / "brilliant_kiosk_client"
+    client.mkdir()
+    for filename in ("__init__.py", "__main__.py"):
+        (client / filename).write_bytes(b"")
+    (client / "temp.log").write_text("not distributed")
+    first, inventory = bundle(client)
+    assert first == bundle(client)[0]
+    assert inventory["size_bytes"] == len(first)
+    assert [item["mode"] for item in inventory["files"]] == [0o755, 0o644, 0o644]
