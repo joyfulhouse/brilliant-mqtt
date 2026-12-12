@@ -62,8 +62,8 @@ followed by `key=value` lines:
 | `panel_python_present`, `panel_python_version` | The firmware Python at `/data/switch-embedded/env/bin/python3` |
 | `release_tag` | The firmware `release_tag` from `/etc/release_info.json` |
 | `site_packages_dir` | The active firmware interpreter's site-packages directory, found with isolated `python3 -I -B` using `sysconfig` and `sys.path`; `missing` if absent, `unknown` if ambiguous or the probe fails. Inactive version directories are ignored. |
-| `bus_library_import` | Whether `RPCObserver` imports (`ok`, `failed: …`, `failed: timed out`). The library is imported only (isolated `python3 -I -B`), never connected. The import is bounded at 20 s unless `timeout_mode=unbounded`. |
-| `bus_library_so_count`, `bus_library_elf_sample`, `bus_library_elf_class`, `bus_library_elf_machine`, `bus_library_elf_arch` | How many native `.so` files are under the bus library's `lib/` package (`unknown` without `find`), and the ELF class/machine of one sampled `.so` (`2`/`183` = AArch64, `1`/`40` = 32-bit ARM). The sample is the first `lib/message_bus_api/*.so`, else the first `.so` under `lib/`; its path is reported relative to site-packages. Without `od` the ELF fields are `unknown`. |
+| `bus_library_import` | Whether `RPCObserver` imports (`ok`, `failed: exit …`, `failed: timed out`). Failures report only the exit status and, when recognized, the exception type, not the message or traceback. The isolated `python3 -I -B` import never connects and is bounded at 20 s unless `timeout_mode=unbounded`. |
+| `bus_library_so_count`, `bus_library_elf_sample`, `bus_library_elf_class`, `bus_library_elf_machine`, `bus_library_elf_arch` | Count of `.so` files under `lib/` (`unknown` without `find`) and a sample relative to site-packages: the first `lib/message_bus_api/*.so`, else the first `.so` under `lib/`. Class/machine `2`/`183` = AArch64, `1`/`40` = 32-bit ARM. Missing `od`, a short ELF header, or unsupported byte order yields `unknown`. |
 | `bus_socket_present` | Whether `/var/run/brilliant/server_socket` is a Unix socket (`-S`); no connection is made |
 | `message_bus_enabled`, `message_bus_active` | `systemctl is-enabled` / `is-active message_bus.service` |
 | `var_mount_*`, `data_mount_*`, `var_free_kib`, `data_free_kib` | Filesystem type and allowlisted access mode (`ro`/`rw`, or `unknown`) for `/var` and `/data` (the last entry for each path in `/proc/mounts`), and free space. Other options, including network addresses and private paths, are omitted. |
@@ -91,26 +91,35 @@ check before continuing Add panel to installation or running Update/redeploy.
 
 ## Qualification gates
 
-Official aarch64 qualification requires all five gates on a designated i350
-pilot. The experimental opt-in allows evidence collection before every gate
-is complete; it does not waive the remaining gates:
+Record the panel firmware tag and integration/agent versions for each result
+on the designated i350. Distinguish **not tested** from **passed**. Neither
+the armv7l office pilot nor a synthetic diagnostic qualifies aarch64. The
+experimental opt-in does not waive these gates:
 
 1. **Diagnostic passes.** The diagnostic reports `bus_library_import=ok`, an
    AArch64 bus library, a present bus socket, an enabled and active
    `message_bus.service`, an rw mount reported for `/var` with enough free space, and a
    `release_tag` that matches the integration's firmware pattern
    (`_FIRMWARE_VERSION` in `custom_components/brilliant_mqtt/panel_inspection.py`,
-   currently `^v[0-9]+(?:\.[0-9]+){3}$`).
+   currently `^v[0-9]+(?:\.[0-9]+){3}$`). Check the sample path as well as
+   the architecture. A fallback `.so` outside `lib/message_bus_api` does not
+   establish the bus library's architecture. Even a matching header does not
+   prove that the sampled file was loaded or that the bus schema matches.
 2. **`/var` survives OTA.** A file placed in `/var` is still there after a
    firmware update on the pilot. The bridge, its units and its rollback
-   baselines all live in `/var`. See [`/var` persistence](var-persistence.md).
+   baselines all live in `/var`. Record the before/after firmware tags and
+   whether the same marker, units and baseline survived. An `rw` mount or
+   a reboot on unchanged firmware is not OTA evidence. See
+   [`/var` persistence](var-persistence.md).
 3. **The bus schema matches.** A read-only bus-schema dump (device and variable
    names, types and ranges) matches what the bridge maps. See
    [PoC findings](../reference/poc-findings.md) and the
    [message-bus API](../reference/message-bus-api.md).
 4. **Designated-panel pilot.** On the pilot, verify discovery, telemetry,
    commands, LWT, the stale-stream watchdog, the systemd resource caps, the
-   Wi-Fi and bus watchdogs, and rollback. Have the rollback paths ready before
+   Wi-Fi and bus watchdogs, and rollback. Record HA Control separately;
+   core discovery with HA Control off does not verify it. Voice remains
+   armv7l-only. Have the rollback paths ready before
    you start:
    [INSTALL.md → Uninstall / rollback](../../INSTALL.md#uninstall--rollback),
    [deployment → Rollback](../reference/deployment.md#rollback) and

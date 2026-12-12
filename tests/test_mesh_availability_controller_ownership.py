@@ -34,7 +34,7 @@ async def test_session_applies_deferred_controller_after_online_acceptance_witho
     harness.write_release.set()
     adapter = RpcBusAdapter(extra_device_ids=("ble_mesh",))
     config = _load()
-    config.peripheral_type = 20
+    config.peripheral_type = 72
     config.variables = {"slider_config": _RawVariable(encode_slider_config("ble_mesh", "abc"))}
     raw = _RawDevice("ble_mesh", {"load": _load(), "switch_config:abc": config})
 

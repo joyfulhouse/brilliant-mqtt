@@ -73,6 +73,9 @@ def parse_catalog(
     releases: set[tuple[str, str]] = set()
     required_digests: set[str] = set()
     minimum_versions: dict[str, str] = {}
+    # One plugin ID has one reviewed publisher identity; one artifact is one release.
+    publishers: dict[str, tuple[str, str]] = {}
+    artifacts: set[str] = set()
     parsed: list[PluginManifest] = []
     for item in sequence(document["entries"]):
         record = object_fields(
@@ -113,6 +116,11 @@ def parse_catalog(
         if plugin_id in minimum_versions and minimum_versions[plugin_id] != minimum:
             raise PluginValidationError("inconsistent_minimum_safe_version")
         minimum_versions[plugin_id] = minimum
+        if publishers.setdefault(plugin_id, (publisher, key_id)) != (publisher, key_id):
+            raise PluginValidationError("inconsistent_plugin_publisher")
+        if artifact_digest in artifacts:
+            raise PluginValidationError("duplicate_plugin_artifact")
+        artifacts.add(artifact_digest)
         if (
             (plugin_id, release_version) in releases
             or manifest_digest in required_digests
@@ -158,7 +166,12 @@ def verify_artifact_bytes(manifest: PluginManifest, raw: bytes) -> None:
 
 
 def configured_plugin_catalog(options: Mapping[str, object]) -> PluginCatalog | None:
-    """Internal opt-in only. No user-facing selection or catalog entries yet."""
+    """Only a literal opt-in exposes the reviewed integration catalog."""
     if options.get(OPT_PLUGINS_ENABLED, DEFAULT_PLUGINS_ENABLED) is not True:
         return None
-    return PluginCatalog(1, ())
+    from .plugin_bundled import load_catalog
+
+    try:
+        return load_catalog()
+    except PluginValidationError:
+        return None

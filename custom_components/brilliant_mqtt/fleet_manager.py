@@ -72,7 +72,7 @@ from .entry_data import (
     PanelConfigStore,
     _panel_agent_cadences,
 )
-from .manager import PanelManager, async_delete_panel_issues
+from .manager import PanelManager, async_core_code_policy, async_delete_panel_issues
 from .migration import planned_subentry_id
 from .panel_health import PanelHealthObserver
 from .panel_inspection import async_inspect_panel
@@ -87,6 +87,21 @@ from .panel_provisioner import (
     stored_snapshot_from_panel,
 )
 from .plugin_catalog import configured_plugin_catalog
+from .plugin_lifecycle import (
+    PluginError,
+    PluginJournal,
+    PluginOperation,
+    PluginState,
+    choices,
+    release_for,
+)
+from .plugin_registry import (
+    apply_plugin,
+    flag_unsettled_recovery,
+    preserve_recovery_issue,
+    record_bundled_trust,
+    recovery_issue,
+)
 from .provisioning_journal import (
     ProvisioningJournal,
     ProvisioningJournalError,
@@ -1778,6 +1793,7 @@ class FleetManager:
         failures = await _async_drain(manager.async_shutdown() for manager in removed)
         for manager in removed:
             try:
+                await preserve_recovery_issue(self.hass, manager.panel)
                 async_delete_panel_issues(self.hass, manager.management_id)
             except BaseException as error:
                 failures.append(error)
@@ -1907,6 +1923,7 @@ class FleetManager:
                 if config is not None
             }
             self._panels.update(managers)
+            defer_plugins = self._defer_setup_panel_contact
             if self._defer_setup_panel_contact:
                 for manager in managers.values():
                     manager.defer_setup_panel_contact = True
@@ -1926,6 +1943,8 @@ class FleetManager:
                     self.runtime_setup_issue_id,
                 )
                 await self._async_complete_pending_handoff()
+                if not legacy and not defer_plugins:
+                    await self._async_review_plugins()
                 self._update_unsub = self.entry.add_update_listener(self._async_entry_updated)
                 self._mqtt_unsub = mqtt.async_subscribe_connection_status(
                     self.hass, self._async_broker_status
@@ -1954,6 +1973,7 @@ class FleetManager:
         del hass
         if entry is not self.entry or self._shutting_down:
             return
+        self.plugin_catalog = configured_plugin_catalog(entry.options)
         try:
             reload_required = await self._async_reconcile()
         except ConfigEntryNotReady:
@@ -2218,6 +2238,97 @@ class FleetManager:
         if record is not None:
             raise EntryDataError("panel_rebind_blocked_by_panel_onboarding")
 
+    async def _async_review_plugins(self) -> None:
+        """Never start on boot. Reconcile interrupted or withdrawn releases to stock."""
+        catalog = self.plugin_catalog
+        if not await record_bundled_trust(self.hass, self._ssh_lock):
+            catalog = self.plugin_catalog = None
+        for panel_id, panel in self._panel_configs.items():
+            try:
+                state = await PluginJournal(self.hass, panel.panel).load()
+                if state.pending or (state.active and not release_for(catalog, state.current)):
+                    recovery_issue(self.hass, panel.panel, True)
+                    operation = PluginOperation(state, "recover")
+                    self.entry.async_create_background_task(
+                        self.hass,
+                        self._async_restore_plugin(panel_id, panel, operation),
+                        "brilliant-mqtt-plugin-recovery",
+                    )
+            except PluginError:
+                recovery_issue(self.hass, panel.panel, True)
+
+    async def _async_restore_plugin(
+        self, panel_id: str, panel: PanelConfig, operation: PluginOperation
+    ) -> None:
+        try:
+            await self.async_manage_plugin(panel_id, panel, operation)
+        except PluginError:
+            recovery_issue(self.hass, panel.panel, True)
+
+    async def async_manage_plugin(
+        self, panel_id: str, panel: PanelConfig, operation: PluginOperation
+    ) -> PluginState:
+        """Keep both admission locks through journal settlement and pinned shell close."""
+        from .migration_coordinator import migration_blocks_entry_writes
+
+        catalog = self.plugin_catalog
+        result: PluginState | None = None
+
+        def authorized() -> bool:
+            self._rebind_snapshot(panel_id, panel)
+            return (
+                not migration_blocks_entry_writes(self.hass)
+                and panel_id in self._runtime_owned_panel_ids
+                and panel.panel == operation.before.panel_id
+                and (
+                    not operation.target
+                    or (
+                        catalog is not None
+                        and self.plugin_catalog == catalog
+                        and configured_plugin_catalog(self.entry.options) == catalog
+                    )
+                )
+            )
+
+        async def run() -> None:
+            nonlocal result
+            await self._async_assert_rebind_journal_clear()
+            journal = PluginJournal(self.hass, panel.panel)
+            state = await journal.load()
+            if (
+                not authorized()
+                or operation.before != state
+                or operation not in choices(catalog, state)
+                or not state.bound_to(panel.identity_fingerprint)
+            ):
+                raise PluginError("plugin_selection_changed")
+            identity = HostIdentity(panel.ssh_host_key, panel.identity_fingerprint)
+            shell = AsyncsshShell(panel.host, panel.root_password, identity.public_key)
+            try:
+                await shell.connect()
+                if (
+                    operation.target
+                    and await async_core_code_policy(self.hass, shell, panel.panel) == "frozen"
+                ):
+                    raise PluginError("plugin_core_transaction_pending")
+                result = await apply_plugin(
+                    self.hass, shell, identity.fingerprint, operation, catalog, authorized
+                )
+            finally:
+                async with asyncio.timeout(15):
+                    await shell.close()
+
+        async with self._lifecycle_lock, self._ssh_lock:
+            try:
+                await _async_settle_cleanup(run())
+                if result is None:
+                    raise PluginError("plugin_operation_unverified")
+                recovery_issue(self.hass, panel.panel, result.recovered)
+                return result
+            except Exception:
+                await flag_unsettled_recovery(self.hass, panel.panel)
+                raise PluginError("plugin_operation_unverified") from None
+
     async def async_rebind_panel(
         self,
         subentry_id: str,
@@ -2231,6 +2342,11 @@ class FleetManager:
         async with self._lifecycle_lock, self._ssh_lock:
             await self._async_assert_rebind_journal_clear()
             fleet, manager, subentry = self._rebind_snapshot(subentry_id, expected)
+            try:
+                if (await PluginJournal(self.hass, expected.panel).load()).blocks_core:
+                    raise EntryDataError("panel_rebind_unavailable")
+            except PluginError:
+                raise EntryDataError("panel_rebind_unavailable") from None
             if await _async_duplicate_fingerprint(
                 self.hass,
                 candidate.fingerprint,

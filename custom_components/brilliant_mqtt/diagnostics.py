@@ -56,6 +56,7 @@ from .const import (
 )
 from .entry_data import EntryDataError, PanelConfig
 from .ha_control import HaControlPlane
+from .plugin_lifecycle import PluginError, PluginJournal
 from .provisioning_journal import ProvisioningJournal
 
 _TO_REDACT = {
@@ -288,6 +289,26 @@ async def async_get_config_entry_diagnostics(
         }
         for panel_id, panel in panels.items()
     }
+    for panel_id, panel in panels.items():
+        slug = getattr(panel, "panel", None)
+        if not isinstance(slug, str):
+            continue
+        try:
+            plugin = await PluginJournal(hass, slug).load()
+        except PluginError:
+            panel_diagnostics[panel_id]["plugin"] = {"recovery_required": True}
+        else:
+            if plugin.plugin_id:
+                panel_diagnostics[panel_id]["plugin"] = {
+                    "id": plugin.plugin_id,
+                    "active": plugin.active,
+                    "current_version": plugin.current_version,
+                    "previous_version": plugin.previous_version,
+                    "catalog_revision": plugin.revision,
+                    "pending": plugin.pending,
+                    "recovered": plugin.recovered,
+                    "cleanup_pending": plugin.cleanup_pending,
+                }
     fleet_diagnostics = {
         "panel_count": len(panel_diagnostics),
         "online_panel_count": sum(

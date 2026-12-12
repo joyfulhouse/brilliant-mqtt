@@ -1042,18 +1042,17 @@ async def _async_settle_storage(
     cancellation: asyncio.CancelledError | None = None
     while not task.done():
         try:
-            await asyncio.shield(task)
+            await asyncio.wait({task})
         except asyncio.CancelledError as error:
             if cancellation is None:
                 cancellation = error
-            if task.done():
-                break
-        except BaseException:
-            break
     result: object = None
     failure: BaseException | None = None
     try:
         result = task.result()
+    except asyncio.CancelledError as error:
+        cancellation = cancellation or error
+        failure = error
     except BaseException as error:
         failure = error
     return _StorageSettlement(
@@ -1690,6 +1689,9 @@ class ProvisioningJournal:
         phase: ProvisioningPhase,
         *,
         last_error: StoredJournalError | None = None,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         """Persist one approved non-terminal phase edge before returning it."""
         if not isinstance(phase, ProvisioningPhase):
@@ -1698,6 +1700,8 @@ class ProvisioningJournal:
             raise _invalid()
         async with self._coordinator.lock:
             record = await self._async_current(transaction_id)
+            if expected is not None:
+                await self._async_assert_action(expected, authorize, expected_active)
             if phase not in _TRANSITIONS[record.phase]:
                 raise ProvisioningJournalError("invalid_journal_transition")
             updated = replace(record, phase=phase, last_error=last_error)

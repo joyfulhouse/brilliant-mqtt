@@ -17,12 +17,21 @@ from .phase_record import (
 
 
 @dataclass
+class _StorageFence:
+    """Dead evidence must be at least as new as a post-unsafe live write."""
+
+    writer: tuple[str, int, str]
+    unsafe_at: float
+    rearmed_at: float | None = None
+
+
+@dataclass
 class BusFailureObserver:
     """One watchdog's bounded evidence of revoked writer attribution."""
 
     _revoked: PhaseRecord | None = None
     _leased: tuple[PhaseRecord, tuple[int, int]] | None = None
-    _storage_disqualified: PhaseRecord | None = None
+    _storage_fence: _StorageFence | None = None
 
 
 def _read_phase_record_and_lease(
@@ -86,23 +95,20 @@ def bus_failure_age(
     if observer is not None:
         writer = (record.boot_id, record.pid, record.process_generation)
         if not writable:
-            observer._storage_disqualified = record
-        disqualified = observer._storage_disqualified
-        if disqualified is not None and writer == (
-            disqualified.boot_id,
-            disqualified.pid,
-            disqualified.process_generation,
-        ):
+            observer._storage_fence = _StorageFence(writer, sampled_at)
+        fence = observer._storage_fence
+        if fence is not None and writer == fence.writer:
             if (
                 writable
                 and live_generation == record.process_generation
                 and leased
-                and record != disqualified
+                and record.bus_updated_at > fence.unsafe_at
+                and (fence.rearmed_at is None or record.bus_updated_at > fence.rearmed_at)
             ):
-                observer._storage_disqualified = None
-            elif live_generation is None:
-                # Live leases remain evidence; a remount alone cannot certify
-                # a dead writer's recovery was recorded during unsafe storage.
+                fence.rearmed_at = record.bus_updated_at
+            elif live_generation is None and (
+                fence.rearmed_at is None or record.bus_updated_at < fence.rearmed_at
+            ):
                 return None
         revoked = observer._revoked
         same_writer = revoked is not None and writer == (

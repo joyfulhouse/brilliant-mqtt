@@ -367,6 +367,69 @@ Zero systemd restarts does not mean zero MQTT sessions or native-bus failures.
 A mean native RPC duration across maintenance and interactive writes is not an
 isolated slider-latency measurement.
 
+### Compare recorded display traces offline
+
+For #164, keep one private JSON record per **paired** wired and mesh case.
+Do not reconstruct samples from the historical summaries above. With the
+project environment installed, run from the repository root:
+
+```sh
+uv run --offline --frozen python tools/check_responsiveness.py < "$paired_trace"
+```
+
+The [checker](../../tools/check_responsiveness.py) reads stdin only. Exit 2
+means invalid input; exit 0 means a report was produced, **not** a pass.
+See the [synthetic fixtures](../../tests/test_check_responsiveness.py) for
+the exact shape. Use these keys only:
+
+| Field | Evidence |
+| --- | --- |
+| `kind`, `limit_ms` | `step`: one ON, ON with brightness (including zero), or OFF, 3000 ms. `burst`: ten ON with brightness requests, 5000 ms. `partial`: brightness alone then ON alone, with a limit declared before the run. |
+| `max_gap_ms` | Predeclared maximum spacing between observed samples, no greater than the limit and shorter than 10 s. Record actual resolution and clock uncertainty separately. |
+| `network`, `peers` | Each `clear`, `fault` or `unknown` for the measured interval, backed by separate evidence. Not an assessment of long-term recovery. |
+| `wired` | Object with `requests` and `primary` arrays. |
+| `mesh` | Same keys plus `independent` (separate entity samples or `null`) and `accepted_ms` (final native acceptance on the mesh trace clock, including late acceptance, or `null` if unavailable). Never substitute an API response or an estimated timestamp. |
+
+Each array contains strictly ordered `[ms, state, brightness]` rows. Use
+nonnegative integer offsets from one monotonic origin per load, `"ON"`,
+`"OFF"` or `null` (absent/unknown), and integer HA brightness 0–255 or
+`null`. Keep unknown states even when brightness is present. Use only fresh,
+comparable entity samples; never fill gaps with retained or interpolated data.
+Start with a known state different from the target before the first request.
+The checker rejects a target already observed before the last request or
+an observation tied with it. Preserve rejected cases as inconclusive.
+
+Match the ordered payloads on both paths. Check the actual request spans,
+cadence, starting conditions and observer scaling before comparing results.
+`first_match_ms` is measured from the **last request**, not acceptance. A
+partial match must retain the earlier brightness. Read `within_limit` and
+`stable_10s` separately: a late match still misses, and a mismatch or unknown
+within 10 s loses observed stability. A missing match after the limit is a
+miss; `null` flags insufficient evidence. `mesh_hold_covered` checks only
+that sampling extended 80 s beyond acceptance, not that the write succeeded.
+Keep the actual status/deadline history and any re-arm with the original trace.
+Report misses even if `confounded` is true; unknown health leaves attribution
+inconclusive. No row proves actuation, restoration or release readiness.
+
+### Separate operator evidence
+
+- **#173:** The [October recovery record](../live-issue-investigation-2026-10-23.md#2026-10-26-follow-up-on-ap-recovery)
+  lacks the announced 48-hour watch. Account for each half-hour interval per
+  affected panel and an unaffected control: broadcast reception, broker-host
+  connectivity, gaps, recurrence and trigger coverage. Record fresh
+  panel-to-broker MQTT sessions and command delivery separately. Reverse TCP
+  success or a shorter generic watch cannot establish this.
+- **#225:** Retain the private owner-to-peer correlation, peer service/uptime,
+  discovery and path evidence alongside leader forwarding failures, detached
+  RPC outcomes and recovery times. Confirm forwarding on the affected owners
+  and repeat the paired traces under established peer health. Neither a
+  display miss during the intentional hold nor #173 establishes a peer cause.
+- **#164:** Keep each pair linked privately to the exact candidate, rollback,
+  resources, restoration and soak record. Do not transfer fixed-layout results
+  to release-link conversion. Record partial and independent-target coverage,
+  disposition of the primary miss and separate physical evidence or
+  `unmeasured` before sign-off and any baseline finalization.
+
 ## Finalizing baselines and handling failures
 
 Keep every panel's retained baseline until the rehearsal and responsiveness

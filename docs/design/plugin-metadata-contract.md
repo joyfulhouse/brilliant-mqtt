@@ -1,13 +1,51 @@
 # Plugin metadata contract, version 1
 
-This covers the first two offline slices of Phase 2 of [the component-plugin design](component-plugins.md)
-([#283](https://github.com/joyfulhouse/brilliant-mqtt/issues/283)). It supplies
-pure metadata checks in `plugin_manifest.py` and `plugin_catalog.py`, plus an
-internal integration option, `plugins_enabled`, which defaults to `false` and
-accepts only the boolean `true` as opt-in. `FleetManager.plugin_catalog` is
-`None` while disabled and an empty catalog while enabled. No option is exposed
-in forms, no plugin component is registered, and no catalog entries ship.
-Neither state can install, enable, update or execute a plugin.
+The [component-plugin design](component-plugins.md) separates catalog validation
+from per-panel activation. Configure > Advanced > Managed plugins exposes the
+default-off `plugins_enabled` option. Switching it on only exposes the catalog.
+No real releases, inventories or firmware qualifications ship. Opening the
+form or opting in does not contact a panel.
+
+## Managed lifecycle
+
+Reopen Managed plugins, choose a panel, then review a specific operation,
+publisher, pinned release, permissions, stock targets and resource profile.
+The manager compares the reviewed selection to the live fleet and journal
+inside the shared lifecycle and SSH locks. Only one installed plugin is
+permitted per panel. All starts require fresh confirmation, an eligible
+adapter probe and verified inventory. The transport uses the existing host
+key, never automatic repinning. Installed or pending plugin state stays bound
+to the identity that started it; only after verified removal may an explicit
+rebind manage the panel under its new pin. A change of boot or firmware requires
+stock recovery before a new explicit activation. No boot or repair path starts code.
+
+`plugin_bundled.py` holds reviewed bytes and policy. `plugin_registry.py`
+maps exact manifest digests to reviewed inventories and statically maps
+plugin/adapter names to trusted integration code. HTTPS downloads cannot
+redirect or exceed the catalog byte count. The HA private trust store retains
+revision, catalog digest, publisher/key bindings, minimum safe versions and
+revocations independently of release rollback and purge. Every fleet setup
+records the bundled catalog, opted in or not, so an integration rollback cannot
+revive a revocation that an interim release recorded. A previous release
+must still be in the accepted catalog. A missing or invalid catalog cannot
+authorize a start; stock recovery remains available.
+
+`plugin_lifecycle.py` records intent before the adapter may mutate stock.
+The adapter owns on-panel persistence, service isolation, resource and
+privacy enforcement, independent rescue and verified stock restoration.
+HA checks transaction, generation, ownership, boot and release in the reply
+and probes again before committing. A lost or ambiguous response preserves
+the pending journal. A refusal before intent is recorded raises no repair
+issue; pending, recovered or unreadable journals do. On setup, pending
+operations and withdrawn active releases request stock handback, never a
+replay of activation. A repair issue
+survives entry removal for re-adoption with the same identity. Core update,
+uninstall and rebind require completed plugin removal. Disable keeps the
+verified release, remove requires cleanup proof, and purge additionally
+clears preferences. Unconfirmed cleanup cannot authorize a new start.
+
+`ha/tests/test_plugin_flow.py` and `ha/tests/test_plugin_lifecycle.py` exercise
+the HA path offline. They do not qualify an adapter, firmware or pilot panel.
 
 ## Manifest
 
@@ -17,7 +55,10 @@ any level fail validation. Input is strict UTF-8 JSON, at most 65,536 bytes,
 with duplicate object keys, non-JSON numeric constants and nesting deeper than
 16 levels refused. Lists have at most 128 items and string lists reject repeats.
 Metadata strings are printable ASCII, nonempty and at most 2,048 characters;
-IDs match `[a-z][a-z0-9_]{0,63}`. Schema and API versions must be integer `1`
+IDs match `[a-z][a-z0-9_]{0,63}`. A plugin ID cannot be an existing component
+ID (`bridge`, `voice`, `wifi_watchdog`, `bus_watchdog`, `ha_mirror`, `hue_ca`),
+a protected core name in that grammar, or contain `watchdog`. `conflicts` is a
+list of distinct plugin IDs under the same rule and cannot name the plugin itself. Schema and API versions must be integer `1`
 (booleans do not count). Release versions are exact `major.minor.patch` decimal
 triples without leading zeroes; aliases, ranges and prerelease tags are refused
 in this first contract.
@@ -60,6 +101,10 @@ Capabilities are declarations, not runtime grants or recorded consent:
 - Bus reads may contain `own_panel_summary`; writes may contain
   `own_wired_on_intensity`. They declare semantic scope and create no bus path.
 - Hardware is limited to `display`, `backlight` and `touchscreen`.
+- Display ownership is one declaration. With `display_takeover` false, hardware
+  and screen surfaces are empty. With it true, the manifest must replace a stock
+  unit, include `display` hardware and own at least one screen surface, so
+  disable, rollback and uninstall always have a stock owner to hand back to.
 - Media disk bytes and lifetime seconds must both be integer zero.
 
 Ownership surfaces are the screen surfaces listed in section 3; topics are
@@ -107,8 +152,9 @@ Every release record has exactly:
 | `minimum_safe_version` | Exact minimum release version for this plugin ID |
 
 Catalogs use the same strict JSON, size, list and nesting bounds as manifests.
-A repeated ID/version or manifest digest is refused. All records for one plugin
-ID must agree on its minimum safe version; a release below that version or
+A repeated ID/version, manifest digest or artifact digest is refused. All
+records for one plugin ID must agree on its publisher, publisher/key ID and
+minimum safe version; a release below that version or
 matching any revocation is refused. The supplied digest-to-manifest-byte map
 must match the catalog exactly. Semantically equivalent JSON with different
 whitespace does not match a pin. `verify_artifact_bytes` compares exact bytes
@@ -159,10 +205,35 @@ without altering or staging the vendor executable. The verified mandatory
 `gangbox_peripherals` and `faceplate_peripheral` process names are protected;
 test wrappers using service suffixes do not claim such stock units exist.
 
-The guard checks each replacement's identity and symbolic target, resolves its
-aliases and full dependency closure, and also protects every prerequisite of
-a protected core node. Unknown edges, duplicate/ambiguous aliases and cycles
-fail closed. Protected bus/supervisor/process, bridge, helper/rescue and
+Topology edges are either untyped `dependencies` or typed `UnitEdge(kind, unit)`
+records. A typed edge is recorded once, on the unit that declares the systemd
+property, with kind `requires`, `requisite`, `wants`, `binds_to`, `part_of`,
+`upholds`, `after`, `before`, `conflicts`, `propagates_stop_to`, `on_success`,
+`on_failure` or `triggers`. Unknown kinds, unknown targets, reverse-form
+properties such as `required_by`, self-edges and cycles over all edges fail
+closed.
+
+The guard checks each replacement's identity and symbolic target, and also
+protects every target of every edge from a protected core node, typed or not,
+including ordering. It then computes the replacement's stop impact: the
+target, units reached through its untyped dependencies or its `conflicts`,
+`propagates_stop_to`, `on_success`, `on_failure` and `triggers` edges, and
+units whose untyped dependencies or `requires`, `requisite`, `binds_to`,
+`part_of` or `conflicts` edges name an affected unit, repeated until closed.
+Every affected unit must use the replacement grammar and be outside the
+protected closure. Typed prerequisites and ordering of the target itself, such
+as default `basic.target` dependencies shared with the bus, do not widen the
+impact because stopping, disabling or masking a unit does not stop them, and
+need not use the replacement grammar. Untyped dependencies remain conservative,
+so a profile that has not typed its edges still refuses shared prerequisites.
+
+Each affected unit may own only its own configuration: its unit file, its
+`.d` directory and single-level `*.conf` drop-ins, and its own links inside
+another unit's `.wants`, `.requires` or `.upholds` directory, beneath the
+persistent or runtime unit directories. Generator and transient output,
+manager configuration such as `system.conf` and `system.conf.d`, generators,
+presets, `/var/run` aliases, template files, other units' namespaces and
+non-unit adapter configuration are refused. The deny rules below still apply. Protected bus/supervisor/process, bridge, helper/rescue and
 watchdog names cannot be overridden by a replacement allowlist. Unit templates
 and instances are compared by base name. Unit files and drop-ins, bus/firmware
 paths, bridge state/runtime paths and recovery paths are protected, including
@@ -192,7 +263,6 @@ expanded. An unrelated template instance is not protected by that rule.
 No replacement path beneath `/var/brilliant-mqtt` is permitted in this slice;
 future plugin-owned release storage is not a stock replacement target.
 
-These checks validate metadata only. They make no claim about local recovery,
-firmware compatibility, resource enforcement, consent, runtime isolation or
-stock handback. Helpers/rescue, journals, HA mediation and all panel execution
-remain out of scope. No pilot is selected or contacted and no plugin is enabled.
+Metadata checks alone do not qualify local recovery, firmware compatibility,
+resource enforcement, runtime isolation or stock handback. An adapter must
+independently prove those properties before a release can be approved.

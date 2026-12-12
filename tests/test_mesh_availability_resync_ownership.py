@@ -32,7 +32,7 @@ async def test_resync_without_hot_poll_applies_normal_binding_once_after_online_
     harness.write_release.set()
     adapter = RpcBusAdapter(extra_device_ids=("ble_mesh",))
     config = _load()
-    config.peripheral_type = 20
+    config.peripheral_type = 72
     config.variables = {"slider_config": _RawVariable(encode_slider_config("ble_mesh", "abc"))}
     raw = _RawDevice("ble_mesh", {"load": _load(), "switch_config:abc": config})
 

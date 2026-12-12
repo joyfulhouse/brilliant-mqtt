@@ -1,6 +1,6 @@
 [project]
 name = "brilliant-mqtt"
-version = "0.15.0"
+version = "0.16.0"
 description = "Bridge Brilliant Control panels' message bus to MQTT / Home Assistant"
 readme = "README.md"
 license = "MIT"
@@ -74,4 +74,5 @@ packages = [
     "src/brilliant_bus_watchdog",
     "src/brilliant_ha_mirror",
     "src/brilliant_hue_ca",
+    "src/brilliant_kiosk_recovery",
 ]

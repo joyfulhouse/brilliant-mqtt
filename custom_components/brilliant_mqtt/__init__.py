@@ -566,6 +566,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: BrilliantMqttConfigEntr
 
 async def async_remove_entry(hass: HomeAssistant, entry: BrilliantMqttConfigEntry) -> None:
     """Delete owned issues, then settle any exact uncommitted panel handoff."""
+    from .plugin_registry import preserve_recovery_issue
+
     if entry.entry_id in migration_removing(hass):
         # A legacy sibling consolidated into the fleet: its panel keeps the same
         # management ID, so the panel-owned issues now belong to the fleet runtime.
@@ -582,6 +584,9 @@ async def async_remove_entry(hass: HomeAssistant, entry: BrilliantMqttConfigEntr
     } or {entry.entry_id}
     for management_id in management_ids:
         async_delete_panel_issues(hass, management_id)
+    for subentry in entry.subentries.values():
+        if isinstance(panel := subentry.data.get(CONF_PANEL), str):
+            await preserve_recovery_issue(hass, panel)
     ir.async_delete_issue(hass, DOMAIN, f"broker_unavailable_{entry.entry_id}")
     ir.async_delete_issue(hass, DOMAIN, f"runtime_setup_failed_{entry.entry_id}")
     ir.async_delete_issue(hass, DOMAIN, f"fleet_storage_{entry.entry_id}")

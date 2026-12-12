@@ -99,7 +99,7 @@ The `ble_mesh` virtual device has 40 peripherals:
 - 11 LIGHT;
 - 1 GENERIC_ON_OFF;
 - 8 ALWAYS_ON;
-- 20 SWITCH_CONFIGURATION.
+- 20 SWITCH_CONFIGURATION (wire type 72, not type 20).
 
 The 20 load peripherals share motion scoring and power-related variables in addition to normal load control. The bridge publishes them once through a priority-elected mesh leader to avoid 14 duplicates.
 
@@ -117,8 +117,18 @@ For #307, the five motion entities are consistent with an ALWAYS_ON mesh load.
 The report has no native capture establishing its type or writability.
 Mesh LIGHT (27), OUTLET (40), GENERIC_ON_OFF (45) and ALWAYS_ON (46) require
 their own externally settable `on` reading of `0` or `1` for primary control.
-Only LIGHT with writable `intensity` can expose brightness. Wired ALWAYS_ON
-gangs remain monitoring-only.
+Only LIGHT with writable `intensity` can expose brightness. A missing
+`dimmable` flag retains the legacy intensity-based behavior; a flag that is
+present but null, invalid or disabled suppresses brightness without removing
+binary control. Copied mirror entries cannot turn brightness back on. Wired
+ALWAYS_ON gangs remain monitoring-only.
+
+If a load changes between LIGHT and SWITCH during one mesh leadership term,
+the next discovery reconcile clears the previous retained primary config
+before publishing its replacement. This keeps the motion entities and the
+same command topic. A hot poll alone updates state, not discovery; the default
+resync interval is five minutes. This cleanup uses the primary topic observed
+by this leader, not a guess about what a previous leader published.
 
 For a motion-only device, inspect its retained `brilliant/mesh/<id>/state`.
 Share only the `mesh_load` object. It gives the native `type`, why `on` cannot
@@ -131,9 +141,21 @@ has its own light or switch mapping, `unmapped_mesh` means it lacks one, and
 never creates an alias or forwards commands. No names, target IDs or slider
 blobs are included in the diagnostic.
 
+For #307, include the installed **panel agent** version as well as the HA
+integration version. `mesh_load` was added in agent 0.15.0; an older agent's
+missing diagnostic is not evidence that `on` is absent. A paired slider or
+power reading on another gang is not proof of a writable local load. If no
+primary appears after resync, the affected load's diagnostic and a reporter
+check of both wall-to-HA state and HA-to-load control are still needed.
+
 Mesh motion required special handling. The firmware's `movement_detected` latch did not behave as a useful live sensor in testing. The bridge derives motion from `motion_score`, gates it on `enable_motion_score`, and reconciles the desired reporting state.
 
 ### SWITCH_CONFIGURATION
+
+Scoped slider write verification requires `switch_config:<id>` with type 72
+on both the admitted mesh member and its read-back. A verification read
+cannot admit a new member or complete a pending mesh inventory. Type 20 is
+MOTION_DETECTION_CONFIGURATION, not a switch binding.
 
 Configuration fields include:
 

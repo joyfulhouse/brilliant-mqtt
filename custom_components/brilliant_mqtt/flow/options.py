@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -42,12 +43,17 @@ from ..const import (
     DEFAULT_TRUST_HOST_KEY_CHANGES,
     OPT_AUTO_REPAIR,
     OPT_OFFLINE_GRACE_MINUTES,
+    OPT_PLUGINS_ENABLED,
     OPT_REPAIR_COOLDOWN_MINUTES,
     OPT_TRUST_HOST_KEY_CHANGES,
 )
 from ..entry_data import EntryDataError, FleetConfig, PanelConfig, effective_hue_ca_cert
 from ..errors import OperationError
+from ..fleet_manager import FleetManager
 from ..migration_coordinator import migration_blocks_entry_writes
+from ..plugin_catalog import configured_plugin_catalog
+from ..plugin_lifecycle import PluginError, PluginJournal, PluginOperation, choices, release_for
+from ..plugin_manifest import parse_document
 from . import gateway
 from .schemas import (
     BROKER_MENU_OPTIONS,
@@ -92,6 +98,11 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
         self._scenes_expected: tuple[object, ...] | None = None
         self._defaults_expected: dict[str, Any] | None = None
         self._hue_ca_expected: tuple[object, ...] | None = None
+        self._plugin_options: dict[str, Any] | None = None
+        self._plugin_panel: tuple[str, PanelConfig] | None = None
+        self._plugin_operations: dict[str, PluginOperation] = {}
+        self._plugin_selection: PluginOperation | None = None
+        self._plugin_task: asyncio.Task[str] | None = None
         self._abort_idle_panel_flows = False
         self._offered_idle_panel_flow_ids: frozenset[str] = frozenset()
 
@@ -617,7 +628,7 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
                     return self.async_abort(reason="parent_changed")
                 return self.async_create_entry(
                     title="",
-                    data=normalized,
+                    data={**current, **normalized},
                 )
         return self.async_show_form(
             step_id="fleet_defaults",
@@ -716,8 +727,185 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
             return self.async_abort(reason="invalid_parent")
         return self.async_show_menu(
             step_id="advanced",
-            menu_options=("mesh_priorities",),
+            menu_options=("mesh_priorities", "plugins"),
         )
+
+    async def async_step_plugins(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Opting in only exposes pinned selections; never start code from a toggle."""
+        entry = self._exact_registered_entry()
+        if entry is None or migration_blocks_entry_writes(self.hass):
+            return self.async_abort(reason="invalid_parent")
+        topology = self._panel_topology(entry)
+        if topology is None:
+            return self.async_abort(reason="invalid_parent")
+        if self._plugin_options is None:
+            self._plugin_options = dict(entry.options)
+        if self._plugin_options != entry.options:
+            return self.async_abort(reason="parent_changed")
+        enabled = entry.options.get(OPT_PLUGINS_ENABLED) is True
+        panels = dict(topology)
+        if user_input is None:
+            return self.async_show_form(
+                step_id="plugins",
+                data_schema=vol.Schema(
+                    {
+                        vol.Required(OPT_PLUGINS_ENABLED, default=enabled): bool,
+                        vol.Optional("panel"): vol.In({key: panel.name for key, panel in topology}),
+                    }
+                ),
+            )
+        if user_input.get(OPT_PLUGINS_ENABLED) is not enabled:
+            if type(user_input.get(OPT_PLUGINS_ENABLED)) is not bool:
+                return self.async_abort(reason="invalid_flow_state")
+            if enabled:
+                async with _fleet_lock(self.hass):
+                    try:
+                        for panel in panels.values():
+                            state = await PluginJournal(self.hass, panel.panel).load()
+                            if state.pending or state.active:
+                                return self.async_abort(reason="plugin_disable_first")
+                    except PluginError:
+                        return self.async_abort(reason="plugin_failed")
+            if self._plugin_options != entry.options or self._panel_topology(entry) != topology:
+                return self.async_abort(reason="parent_changed")
+            return self.async_create_entry(
+                title="", data={**entry.options, OPT_PLUGINS_ENABLED: not enabled}
+            )
+        key = user_input.get("panel")
+        if not isinstance(key, str) or key not in panels:
+            return self.async_abort(reason="plugin_select_panel")
+        self._plugin_panel = (key, panels[key])
+        return await self.async_step_plugin_action()
+
+    async def async_step_plugin_action(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        entry = self._exact_registered_entry()
+        if entry is None or not self._plugin_panel or entry.options != self._plugin_options:
+            return self.async_abort(reason="parent_changed")
+        if user_input is not None:
+            token = user_input.get("action")
+            if not isinstance(token, str) or token not in self._plugin_operations:
+                return self.async_abort(reason="invalid_flow_state")
+            self._plugin_selection = self._plugin_operations[token]
+            return await self.async_step_plugin_confirm()
+        _, panel = self._plugin_panel
+        try:
+            state = await PluginJournal(self.hass, panel.panel).load()
+        except PluginError:
+            return self.async_abort(reason="plugin_failed")
+        catalog = configured_plugin_catalog(entry.options)
+        labels: dict[str, str] = {}
+        for operation in choices(catalog, state):
+            release = release_for(catalog, operation.target)
+            label = f"{release.id} {release.version}" if release else state.plugin_id
+            token = f"{operation.action}:{operation.target}"
+            labels[token] = f"{operation.action.title()} {label}"
+            self._plugin_operations[token] = operation
+        if not labels:
+            return self.async_abort(reason="plugin_unavailable")
+        return self.async_show_form(
+            step_id="plugin_action",
+            data_schema=vol.Schema({vol.Required("action"): vol.In(labels)}),
+            description_placeholders={
+                "panel": panel.name,
+                "current": state.current_version or "-",
+                "previous": state.previous_version or "-",
+                "status": state.pending or ("active" if state.active else "stock"),
+            },
+        )
+
+    async def async_step_plugin_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        entry = self._exact_registered_entry()
+        operation = self._plugin_selection
+        if (
+            entry is None
+            or not operation
+            or not self._plugin_panel
+            or self._plugin_task
+            or self._plugin_panel not in (self._panel_topology(entry) or ())
+            or entry.options != self._plugin_options
+            or migration_blocks_entry_writes(self.hass)
+        ):
+            return self.async_abort(reason="parent_changed")
+        panel_id, panel = self._plugin_panel
+        catalog = configured_plugin_catalog(entry.options)
+        if operation not in choices(catalog, operation.before):
+            return self.async_abort(reason="parent_changed")
+        release = release_for(catalog, operation.target)
+        if user_input == {"confirm": True} and user_input["confirm"] is True:
+            manager = getattr(entry, "runtime_data", None)
+            if not isinstance(manager, FleetManager):
+                return self.async_abort(reason="invalid_parent")
+
+            async def apply() -> str:
+                try:
+                    result = await manager.async_manage_plugin(panel_id, panel, operation)
+                except PluginError:
+                    return "plugin_failed"
+                return "plugin_stock_restored" if result.recovered else "plugin_complete"
+
+            self._plugin_task = self.hass.async_create_task(
+                apply(), "brilliant-mqtt-plugin-operation", eager_start=False
+            )
+            return await self.async_step_plugin_progress()
+        details = "Restore stock ownership before cleanup. Purge also removes preferences."
+        if release:
+            document = parse_document(release.raw)
+            details = json.dumps(
+                {
+                    key: document[key]
+                    for key in (
+                        "id",
+                        "publisher",
+                        "version",
+                        "compatibility",
+                        "capabilities",
+                        "replaces",
+                        "conflicts",
+                        "ownership",
+                        "runtime",
+                        "health_profile",
+                    )
+                },
+                indent=2,
+            )
+        return self.async_show_form(
+            step_id="plugin_confirm",
+            data_schema=vol.Schema({vol.Required("confirm", default=False): bool}),
+            description_placeholders={
+                "panel": panel.panel,
+                "action": operation.action,
+                "plugin": release.id if release else operation.before.plugin_id,
+                "pin": operation.target or "stock",
+                "details": details,
+            },
+            errors={"confirm": "invalid_value"} if user_input is not None else {},
+        )
+
+    async def async_step_plugin_progress(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        task = self._plugin_task
+        if task is None:
+            return self.async_abort(reason="invalid_flow_state")
+        if not task.done():
+            return self.async_show_progress(
+                step_id="plugin_progress", progress_action="plugin_change", progress_task=task
+            )
+        return self.async_show_progress_done(next_step_id="plugin_result")
+
+    async def async_step_plugin_result(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        task = self._plugin_task
+        if task is None or not task.done() or task.cancelled():
+            return self.async_abort(reason="invalid_flow_state")
+        return self.async_abort(reason=task.result())
 
     async def async_step_mesh_priorities(
         self,

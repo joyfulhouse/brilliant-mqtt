@@ -33,7 +33,7 @@ async def test_new_slider_retries_backup_after_uncertain_acquisition(
     load = _RawPeripheral()
     load.peripheral_type = 27
     config = _RawPeripheral(original, "slider_config")
-    config.peripheral_type = 20
+    config.peripheral_type = 72
     members = {"load": load, "switch_config:abc": config}
     raw = _RawDevice("ble_mesh", members)
 

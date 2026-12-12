@@ -14,7 +14,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 
-from brilliant_mqtt import __version__
+from brilliant_mqtt import __version__, screen_handoff
 from brilliant_mqtt.commands import VarSet, translate_aux, translate_command
 from brilliant_mqtt.desired_state import RECONCILED_VARS, DesiredState
 from brilliant_mqtt.diagnostics import ResponseDiagnostics
@@ -29,11 +29,13 @@ from brilliant_mqtt.discovery import (
 )
 from brilliant_mqtt.mapping import (
     AUX_SPECS,
+    SCREEN_VARS,
     EntityDescriptor,
     _discovery_object_id,
     entities_for,
     has_calibrated_motion_thresholds,
     payload_fields,
+    screen_variable,
 )
 from brilliant_mqtt.mesh_pending import MeshPending, PendingMeshWrite
 from brilliant_mqtt.model import (
@@ -47,7 +49,7 @@ from brilliant_mqtt.model import (
 from brilliant_mqtt.motion_derive import MotionDeriver
 from brilliant_mqtt.protocols import BusClient, CommandSubscribeError, MqttClient
 from brilliant_mqtt.retained_topics import RetainedTopicLedger
-from brilliant_mqtt.slider_config import decode_slider_config_target
+from brilliant_mqtt.slider_config import SWITCH_CONFIGURATION_TYPE, decode_slider_config_target
 from brilliant_mqtt.wired_feedback import (
     Begin,
     Capture,
@@ -212,6 +214,7 @@ class Bridge:
         motion_native_passthrough: bool = False,
         motion_default_high_threshold: int | None = None,
         motion_default_low_threshold: int | None = None,
+        screen_hooks: screen_handoff.ScreenHooks | None = None,
     ) -> None:
         self._bus = bus
         self._mqtt = mqtt
@@ -317,11 +320,27 @@ class Bridge:
         self._mesh_pending_bindings: dict[str, _MeshReservation] = {}
         # One successful primary cleanup per continuously monitored mesh member.
         self._mesh_primary_cleared: set[str] = set()
+        self._mesh_primary_topics: dict[str, str] = {}
         self._mesh_invalid_through = -1
         self._mesh_inventory_source = bus.capture_generation
         self._mesh_availability: str | None = None
         self._mesh_decision = "offline"
         self._mesh_revision = self._next_generation()
+
+        self.screen: screen_handoff.ScreenHandoff | None = None
+        if screen_hooks is not None:
+            if panel == _MESH_PANEL:
+                raise ValueError("screen handoff is panel-local")
+            self.screen = screen_handoff.ScreenHandoff(
+                screen_hooks,
+                panel,
+                bus,
+                mqtt,
+                self._devices,
+                owned_topics,
+                wall_clock,
+                self._echo_state,
+            )
 
         bus.on_change(self._on_change, want_device=self._include)
         bus.on_mesh_inventory(
@@ -492,6 +511,7 @@ class Bridge:
             )
         self._subscribed.update(topics)
         self._mesh_primary_cleared.discard(peripheral_id)
+        self._mesh_primary_topics.pop(peripheral_id, None)
         self._mesh_pending_bindings.pop(peripheral_id, None)
         self._command_generation.pop(peripheral_id, None)
         for topic in topics:
@@ -599,7 +619,7 @@ class Bridge:
                     self._mesh_read = None
                 self._decide_mesh_availability()
                 return True
-        elif evidence.phase == "slider_read" and self._mesh_read is not None:
+        elif evidence.phase == "slider_read":
             # A healthy read preserves existing slider writes and their read-back.
             # Scoped verification grants no membership and cannot finish delivery.
             if len(evidence.peripheral_ids) != 1:
@@ -609,7 +629,7 @@ class Bridge:
             return (
                 current is not None
                 and current.device_id == _MESH_DEVICE_ID
-                and current.peripheral_type == 20
+                and current.peripheral_type == SWITCH_CONFIGURATION_TYPE
                 and self._mesh_capture_current(current)
                 and self._mesh_can_write(pid)
             )
@@ -940,6 +960,29 @@ class Bridge:
     def _is_mesh_monitor(device: BrilliantDevice) -> bool:
         return device.device_id == _MESH_DEVICE_ID and device.kind is DeviceKind.ALWAYS_ON
 
+    async def _publish_mesh_config(
+        self, device: BrilliantDevice, descriptor: EntityDescriptor, topic: str, payload: str
+    ) -> bool:
+        pid = device.peripheral_id
+        primary = descriptor.component in ("light", "switch") and descriptor.command_var is None
+        previous = self._mesh_primary_topics.get(pid)
+        replacing = primary and previous is not None and previous != topic
+
+        async def publish() -> None:
+            if primary:
+                current = self._mesh_route_member(device)
+                if current is None or current.kind is not device.kind:
+                    return
+                if replacing and previous is not None:
+                    await self._async_publish_retained(previous, "")
+                    current = self._mesh_route_member(device)
+                    if current is None or current.kind is not device.kind:
+                        return
+                self._mesh_primary_topics[pid] = topic
+            await self._async_publish_retained(topic, payload)
+
+        return await self._mesh_broker_operation(device, publish, cleanup=replacing)
+
     async def _clear_mesh_primary(self, device: BrilliantDevice) -> None:
         # An older leader/version may have retained either primary even when
         # this session has never seen a writable load. Keep all auxiliary topics.
@@ -971,11 +1014,16 @@ class Bridge:
             self._by_cmd_topic.pop(command, None)
         if current():
             self._mesh_primary_cleared.add(pid)
+            self._mesh_primary_topics.pop(pid, None)
 
     def _mesh_slider_target(self, pid: str) -> str:
         """Classify only the exact paired config. Never expose or route to its IDs."""
         config = self._devices.get(f"switch_config:{pid}")
-        if config is None or config.device_id != _MESH_DEVICE_ID or config.peripheral_type != 72:
+        if (
+            config is None
+            or config.device_id != _MESH_DEVICE_ID
+            or config.peripheral_type != SWITCH_CONFIGURATION_TYPE
+        ):
             return "missing"
         slider = config.variables.get("slider_config")
         if not slider or not slider.value:
@@ -1282,6 +1330,12 @@ class Bridge:
                     continue
                 device = updated
             descriptors = entities_for(device, self._panel)
+            if self.screen is not None:
+                descriptors = [
+                    entity
+                    for entity in descriptors
+                    if not screen_variable(device, entity.command_var)
+                ]
             if not descriptors and not self._is_mesh_monitor(device):
                 self._remember_device(device)
                 continue
@@ -1323,14 +1377,9 @@ class Bridge:
                     discovery_topic = config_topic(descriptor)
                     discovery_payload = config_payload(descriptor, sw_version=sw_version)
                     if device.device_id == _MESH_DEVICE_ID:
-
-                        async def publish_config(
-                            target_topic: str = discovery_topic,
-                            target_payload: str = discovery_payload,
-                        ) -> None:
-                            await self._async_publish_retained(target_topic, target_payload)
-
-                        if not await self._mesh_broker_operation(device, publish_config):
+                        if not await self._publish_mesh_config(
+                            device, descriptor, discovery_topic, discovery_payload
+                        ):
                             if mesh_read is not None:
                                 mesh_read[1].pop(device.peripheral_id, None)
                             break
@@ -1376,6 +1425,8 @@ class Bridge:
                         return
                     self._subscribed.add(topic)
 
+        if self.screen is not None:
+            await self.screen.reconcile(sw_version)
         logger.info(
             "reconcile: %d devices -> %d entities, %d command topics registered",
             n_devices,
@@ -1505,6 +1556,7 @@ class Bridge:
         self._mesh_empty_ok = False
         self._mesh_pending_bindings.clear()
         self._mesh_primary_cleared.clear()
+        self._mesh_primary_topics.clear()
         self._mesh_invalid_through = max(self._mesh_invalid_through, self._bus.capture_sequence)
         topics = list(self._by_cmd_topic)
         for peripheral_id in self._command_generation:
@@ -1669,6 +1721,12 @@ class Bridge:
                 continue
             drifted: list[VarSet] = []
             for var, want in wanted.items():
+                if (
+                    self.screen is not None
+                    and screen_variable(device, var)
+                    and not self.screen.allows(device, var)
+                ):
+                    continue
                 cur = device.variables.get(var)
                 if cur is None:
                     key = (device.peripheral_id, var)
@@ -1722,12 +1780,18 @@ class Bridge:
             writes += 1
             generation = self._command_generation.get(device.peripheral_id)
             try:
-                await self._bus.set_variables(
-                    device.device_id,
-                    device.peripheral_id,
-                    drifted,
-                    write_class=WriteClass.MAINTENANCE,
-                )
+                if self.screen is not None and any(
+                    screen_variable(device, item.name) for item in drifted
+                ):
+                    if not await self.screen.write_native(device, drifted, WriteClass.MAINTENANCE):
+                        continue
+                else:
+                    await self._bus.set_variables(
+                        device.device_id,
+                        device.peripheral_id,
+                        drifted,
+                        write_class=WriteClass.MAINTENANCE,
+                    )
                 if not self._feedback_alive(lifecycle):
                     return
             except WriteCancelled:
@@ -1811,6 +1875,13 @@ class Bridge:
         topic would stay stale until the value changed again.
         """
         peripheral_id = device.peripheral_id
+        if (
+            self.screen is not None
+            and device.device_id != _MESH_DEVICE_ID
+            and device.kind in SCREEN_VARS
+        ):
+            await self.screen.publish_native(peripheral_id, force=force)
+            return
         wired_primary = self._is_wired_primary(device)
         if wired_primary and (not self._wired_feedback_enabled or not self._included(device)):
             return
@@ -2143,6 +2214,8 @@ class Bridge:
                 kind=previous.kind,
                 peripheral_type=previous.peripheral_type,
                 variables=variables,
+                capture_unknown=(device.capture_unknown - {"dimmable"})
+                | (previous.capture_unknown & {"dimmable"}),
             )
         if self._wired_feedback_enabled:
             self._observe_privacy(device)

@@ -1819,6 +1819,16 @@ class PanelManager:
         finally:
             self._repairing = False
 
+    async def _async_require_plugin_handback(self) -> None:
+        from .plugin_lifecycle import PluginError, PluginJournal
+
+        try:
+            if not (await PluginJournal(self.hass, self.panel).load()).blocks_core:
+                return
+        except PluginError:
+            pass
+        raise PanelOpError("plugin_handback_required")
+
     @asynccontextmanager
     async def _async_canary_update(self, shell: PanelShell, version: str) -> AsyncIterator[UUID]:
         from .fleet_manager import _get_recovery_provisioner
@@ -1826,6 +1836,7 @@ class PanelManager:
         from .panel_provisioner import PanelProvisioningError
         from .provisioning_journal import StoredFleetProfile, StoredPanelRequest
 
+        await self._async_require_plugin_handback()
         key = shell.pinned_host_key()
         if key is None:
             raise PanelOpError("baseline_identity_missing")
@@ -1918,7 +1929,7 @@ class PanelManager:
             await shell.reconnect_for_transfer(pin)
             if _connect_retry_clock() >= intent.deadline:
                 raise TimeoutError
-            await shell.put_bytes(archive, panel_ops._STAGING_TARBALL, 0o600)
+            await shell.replay_archive(archive)
             self.update_status.pop("error", None)
 
     async def async_update_agent(
@@ -2175,6 +2186,7 @@ class PanelManager:
                 self._escalate(summary)
                 raise self._translated_failure("uninstall_failed", summary) from None
             try:
+                await self._async_require_plugin_handback()
                 await panel_ops.uninstall(shell)
             except (OSError, asyncssh.Error, PanelOpError) as err:
                 summary = _safe_failure_summary(

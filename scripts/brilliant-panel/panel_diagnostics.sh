@@ -151,8 +151,13 @@ if [ -x "$PANEL_PYTHON" ]; then
     elif timed_out "$import_rc"; then
         kv bus_library_import "failed: timed out"
     else
-        last=$(printf '%s\n' "$import_err" | tail -n 1 | first_line)
-        kv bus_library_import "failed: exit $import_rc: $(or_unknown "$last")"
+        last=$(printf '%s\n' "$import_err" | tail -n 1)
+        case ${last%%:*} in
+            ImportError | ModuleNotFoundError | OSError | RuntimeError | SyntaxError)
+                reason=": ${last%%:*}" ;;
+            *) reason= ;;
+        esac
+        kv bus_library_import "failed: exit $import_rc$reason"
     fi
 else
     kv bus_library_import "skipped: panel python missing"
@@ -193,22 +198,37 @@ if [ -n "$SP" ] && [ -d "$SP/lib" ]; then
     fi
     if [ -n "$sample" ]; then
         elf_sample=$(printf '%s\n' "${sample#"$SP"/}" | first_line)
-        magic=$(od -An -t x1 -N 4 "$sample" </dev/null 2>/dev/null | tr -cd '0-9a-f')
-        if [ "$magic" = 7f454c46 ]; then
-            elf_class=$(od -An -t u1 -j 4 -N 1 "$sample" </dev/null 2>/dev/null | tr -cd '0-9')
-            elf_machine=$(od -An -t u1 -j 18 -N 2 "$sample" </dev/null 2>/dev/null |
-                awk '{ print $1 + 256 * $2 }')
-            case "$elf_class/$elf_machine" in
-                2/183) elf_arch=aarch64 ;;
-                1/40) elf_arch=arm32 ;;
-                *) elf_arch=other ;;
-            esac
-        else
-            elf_class=unknown
-            elf_machine=unknown
-            # Only a magic we actually read proves "not ELF"; no od means unknown.
-            if [ -n "$magic" ]; then elf_arch=not_elf; else elf_arch=unknown; fi
-        fi
+        # Require the full ELF32/64 header and little-endian ET_DYN before
+        # decoding e_machine at offsets 18-19. A missing high byte is not zero.
+        # Any byte read that contradicts the magic proves not_elf, even if short.
+        header=$(od -An -v -t u1 -N 64 "$sample" </dev/null 2>/dev/null | awk '
+            { for (idx = 1; idx <= NF; idx++) byte[count++] = $idx }
+            END {
+                split("127 69 76 70", magic, " ")
+                for (idx = 0; idx < 4 && idx < count; idx++) {
+                    if (byte[idx] != magic[idx + 1]) {
+                        print "not_elf"
+                        exit
+                    }
+                }
+                if (count < 4) exit
+                if (byte[4] != 1 && byte[4] != 2) exit
+                if (count < (byte[4] == 1 ? 52 : 64)) exit
+                if (byte[5] != 1 || byte[6] != 1 || byte[16] != 3 || byte[17] != 0) exit
+                print byte[4] "/" (byte[18] + 256 * byte[19])
+            }')
+        elf_class=unknown
+        elf_machine=unknown
+        case $header in
+            2/183) elf_arch=aarch64 ;;
+            1/40) elf_arch=arm32 ;;
+            */*) elf_arch=other ;;
+            not_elf) elf_arch=not_elf ;;
+            *) elf_arch=unknown ;;
+        esac
+        case $header in
+            */*) elf_class=${header%/*}; elf_machine=${header#*/} ;;
+        esac
     elif [ "$have_find" = 0 ]; then
         elf_sample=unknown
         elf_class=unknown

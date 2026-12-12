@@ -538,10 +538,22 @@ movement before acting. Set `settle_window_s` to change this delay, or to
 zero for immediate feedback (the dimmer default). Tap classification has a
 separate `tap_window_s` of 0.45 seconds by default.
 
+Use the **Action** entity or the non-retained MQTT topic
+`brilliant/<panel>/virtual_slider/<slider_id>/event` for automations. The
+`event_type` is `single_tap`, `double_tap`, `triple_tap`, `quadruple_tap`
+or `quintuple_tap` for a tap sequence. Classification waits for a quiet
+window after the last tap; it is not a measurement of hardware latency.
+If the switch reports hardware doubles via a scene, set `scene_double_tap`
+to its scene ID. A double scene followed by one raw tap within the window
+counts as a triple. Set `scene_single_tap` only when a scene supplies the
+single taps **instead of** raw toggles. Startup and older scene timestamps
+are ignored. Re-selecting the active mode does not interrupt a sequence.
+
 Virtual modes keep the hosted input on even when its MQTT light is off.
 An off signal within 750 ms of slider movement is treated as bottom contact
-and selects minimum brightness or step 1. Gesture mode still returns to
-center. This behavior does not force a physical relay on. Confirm load
+and selects minimum brightness or step 1. Switching between virtual modes
+does not reset this window. Gesture mode still returns to center.
+This behavior does not force a physical relay on. Confirm load
 behavior on the actual installation before relying on continuous power.
 
 ## Services
@@ -626,7 +638,12 @@ shipped restart delays (5 seconds for the bridge, 10 seconds for the watchdogs),
 so a restart in that window normally shows up as an `auto-restart` sample
 (the span from the previous round's start through the current round's end must
 not exceed 4 seconds). It stops after about a second once two consecutive rounds
-show every service stopped, and it is hard-bounded at 40 seconds and 32 rounds.
+show every service stopped. If a unit is still `activating` at the end of the
+normal window, the sampler can wait for startup within the same 40 seconds and
+32 rounds. This requires all other units to be settled or also activating,
+with no auto-restart or change in any sampled restart counter. The sampler
+keeps the original observations; a unit still in transition at the cap fails
+the probe.
 Each install or update on an existing panel takes two
 snapshots, about 27 seconds. A service whose last sample is `active` or
 `reloading` counts as running; `inactive` or `failed` counts as stopped. A unit

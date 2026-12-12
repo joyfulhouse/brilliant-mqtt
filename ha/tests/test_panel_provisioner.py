@@ -302,11 +302,11 @@ async def test_concrete_release_provider_uses_bundled_payload_and_broker_seam(
     )
 
     assert bundle.local_payload_dir.endswith("/custom_components/brilliant_mqtt/agent_payload")
-    assert bundle.version == "0.15.0"
+    assert bundle.version == "0.16.0"
     assert bundle.transaction_id == _TRANSACTION_ID
     assert bundle.mqtt_ca == _CA_BYTES
     assert bundle.mqtt_ca_path == (
-        f"/var/brilliant-mqtt/releases/0.15.0--{_TRANSACTION_ID.hex}/mqtt-ca.pem"
+        f"/var/brilliant-mqtt/releases/0.16.0--{_TRANSACTION_ID.hex}/mqtt-ca.pem"
     )
     parsed = panel_ops.parse_env(bundle.environment)
     assert parsed["BRILLIANT_PANEL"] == "office"
@@ -664,6 +664,9 @@ class _FakeJournal:
         phase: ProvisioningPhase,
         *,
         last_error: StoredJournalError | None = None,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         self.events.append(("journal_transition", phase.value))
         if phase is ProvisioningPhase.PENDING_CONFIG_COMMIT:
@@ -2142,6 +2145,51 @@ async def test_settle_classifies_dependency_cancellation_as_child_failure() -> N
     owner = asyncio.current_task()
     assert owner is not None
     assert owner.cancelling() == 0
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+async def test_settle_distinguishes_pending_cancel_from_earlier_delivery(delivered: bool) -> None:
+    async def attempt() -> None:
+        owner = asyncio.current_task()
+        assert owner is not None
+        owner.cancel("before entry")
+        if delivered:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.sleep(0)
+        result = await _settle(asyncio.sleep(0))
+        assert (result.cancellation is None) is delivered
+        assert result.error is None
+
+    await asyncio.create_task(attempt())
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+async def test_settle_consumes_late_failure_after_cancel(failure: type[BaseException]) -> None:
+    loop = asyncio.get_running_loop()
+    original = loop.get_exception_handler()
+    contexts: list[dict[str, Any]] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def operation() -> None:
+        started.set()
+        await release.wait()
+        raise failure("late child failure")
+
+    loop.set_exception_handler(lambda _loop, context: contexts.append(context))
+    try:
+        task = asyncio.create_task(_settle(operation()))
+        await started.wait()
+        task.cancel("owner")
+        await asyncio.sleep(0)
+        release.set()
+        outcome = await task
+        await asyncio.sleep(0)
+        assert outcome.cancellation is not None and outcome.cancellation.args == ("owner",)
+        assert isinstance(outcome.error, failure)
+        assert not contexts
+    finally:
+        loop.set_exception_handler(original)
 
 
 async def test_settle_preserves_latest_repeated_caller_cancellation() -> None:
