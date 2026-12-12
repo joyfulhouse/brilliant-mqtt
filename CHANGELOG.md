@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The read-only i350 diagnostic no longer treats truncated or wrong-endian
   ELF headers as AArch64 evidence or includes exception messages in bus import
   failures. Experimental per-panel opt-in is unchanged (#155).
+- After observing read-only or unknown marker storage, the bus watchdog no
+  longer treats a restored older marker as fresh crash evidence (#143).
 
 ## [0.15.0] - 2026-12-12
 

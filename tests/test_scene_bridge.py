@@ -14,6 +14,7 @@ from uuid import UUID
 
 import pytest
 
+from brilliant_mqtt import bus as bus_module
 from brilliant_mqtt import scene_bridge as scene_bridge_module
 from brilliant_mqtt import scene_state
 from brilliant_mqtt.bus import RpcBusAdapter
@@ -3368,6 +3369,43 @@ async def test_poll_confirms_mode_change_when_push_was_missed(tmp_path: Path) ->
 
     await clock.advance_ms(COMMAND_TTL_MS + 1)
     assert len(_published(mqtt, mode_result_topic(command_id))) == 1
+    await bridge.async_shutdown()
+
+
+async def test_mode_noop_looking_receipt_and_late_mirror_cannot_confirm(
+    tmp_path: Path,
+) -> None:
+    prefix = {"no_op": True, "diagnostic": "x" * bus_module._RECEIPT_MAX_CHARS}
+    satisfied = bus_module._normalize_receipt({**prefix, "outcome": "already_equal"})
+    dropped = bus_module._normalize_receipt({**prefix, "outcome": "not_applied"})
+    assert "no_op" in satisfied and satisfied == dropped
+
+    bridge, bus, mqtt, clock, _ = await _started(
+        tmp_path,
+        execution=_execution(mode_id="home", mode_at_ms=_NOW_MS - 2),
+        mode_ids=("away", "home"),
+    )
+    bus.set_variables_receipt = satisfied
+    command_id = "44444444-4444-4444-8444-444444444444"
+    command = _command(command_id, "mode", "away")
+    topic = mode_result_topic(command_id)
+    await mqtt.inject(mode_command_topic(_PANEL), command)
+    await _wait_for_bus_commands(bus, 1)
+    await bridge.poll_executions([_execution(mode_id="away", mode_at_ms=_NOW_MS - 1)])
+    assert bridge._mode_watermarks[_PANEL] == (_NOW_MS - 1, "away")
+    assert not _published(mqtt, topic)
+    await clock.advance_ms(COMMAND_TTL_MS)
+    await _wait_for_publish(mqtt, topic)
+    delivery = bridge._delivery_task
+    assert delivery is not None
+    await asyncio.wait_for(delivery, timeout=2)
+    result = _payload(_published(mqtt, topic)[0])
+    assert result["accepted"] is False and result["error"] == "timeout"
+
+    await mqtt.inject(mode_command_topic(_PANEL), command)
+    await _wait_for_publish(mqtt, topic, count=2)
+    assert _payload(_published(mqtt, topic)[1]) == result
+    assert len(bus.commands) == 1
     await bridge.async_shutdown()
 
 
