@@ -11,7 +11,7 @@ from pathlib import Path
 from types import FrameType
 from uuid import UUID
 
-from .kiosk_helper import KioskHelper, durable_write, require
+from .helper import KioskHelper, durable_write, require
 
 
 def _expired(signum: int, frame: FrameType | None) -> None:

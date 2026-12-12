@@ -72,7 +72,8 @@ def _state(data: dict[str, object], panel_id: str) -> int:
     _require(data["panel_id"] == panel_id)
     _uuid(data["boot_id"])
     identifier(data["firmware_profile"])
-    if data["owner"] == "stock":
+    # repair_required: an interrupted or unverified handback; never reported as stock.
+    if data["owner"] in ("stock", "repair_required"):
         _require(data["manifest_sha256"] == "")
     else:
         _require(data["owner"] == "brilliant-mqtt")
@@ -164,7 +165,7 @@ class KioskAdapter:
                 break
             await asyncio.sleep(2)
         result = object_fields(response, _RESULT)
-        _require(_state(result, panel_id) > prior)
+        _require(_state(result, panel_id) > prior and result["owner"] != "repair_required")
         _require(all(result[key] == request[key] for key in _IDENTITY | {"transaction_id"}))
         _require(type(result["cleanup_complete"]) is bool and result["healthy"] is True)
         _require(type(result["recovered"]) is bool)

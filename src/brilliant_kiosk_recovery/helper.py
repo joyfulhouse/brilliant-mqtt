@@ -84,6 +84,15 @@ class StockImage:
         require(self.active is True and self.enabled is True)
         require(self.bus_pid > 0 and self.bridge_pid > 0)
 
+    def state(self) -> StockImage:
+        """Restorable stock state. Core PIDs are live identity, never restorable values."""
+        return replace(self, bus_pid=0, bridge_pid=0)
+
+    def with_core(self, live: StockImage) -> StockImage:
+        """Bind this stock state to the core processes running at transaction start."""
+        require(live.bus_pid > 0 and live.bridge_pid > 0)
+        return replace(self, bus_pid=live.bus_pid, bridge_pid=live.bridge_pid)
+
 
 @dataclass(frozen=True)
 class Evidence:
@@ -257,10 +266,17 @@ class KioskHelper:
             "architecture": os.uname().machine,
             "python": ".".join(platform.python_version_tuple()[:2]),
             "generation": record.generation,
-            "owner": "brilliant-mqtt" if record.active else "stock",
+            "owner": self._owner(record),
             "manifest_sha256": record.active,
             "eligible": self.eligible(record),
         }
+
+    @staticmethod
+    def _owner(record: Record) -> str:
+        """Only a committed phase names an owner; anything else is unverified."""
+        if record.active:
+            return "brilliant-mqtt"
+        return "stock" if record.phase == "stock" else "repair_required"
 
     def _check_health(self, record: Record) -> None:
         stock = record.baseline
@@ -317,7 +333,7 @@ class KioskHelper:
     def _restore(self, record: Record, action: str) -> Record:
         stock = record.baseline
         live = self.fw.identity()
-        require(live.panel_id == record.identity.panel_id and self.fw.exclusive_manager())
+        require(live.panel_id == record.identity.panel_id)
         require(stock is not None)
         assert stock is not None
         if action in {"remove", "purge"}:
@@ -328,10 +344,15 @@ class KioskHelper:
             self.fw.fence(record.generation)
             self.fw.drain()
             require(self.fw.drained())
+            # Another writer: plugin fenced, stock untouched, durable repair (no race).
+            require(self.fw.exclusive_manager())
             require(
                 live.firmware_profile == record.identity.firmware_profile and bool(live.boot_id)
             )
             if live.boot_id == record.identity.boot_id:
+                # Core may legitimately have restarted since the baseline was taken; it
+                # must not restart during this handback (checked by exact equality).
+                stock = stock.with_core(self.fw.snapshot())
                 self.fw.restore(stock)
                 require(self.fw.snapshot() == stock)
             else:
@@ -362,7 +383,18 @@ class KioskHelper:
     def monitor(self) -> None:
         """Called at startup and at least once per second by the rescue owner."""
         record = self.read()
-        if record.phase == "recovery_required" or record.baseline is None:
+        if record.phase == "recovery_required":
+            return
+        if record.baseline is None:
+            # No stock suppression is owned: follow reboots/OTA without any mutation.
+            live = self.fw.identity()
+            if (
+                record.phase == "stock"
+                and record.identity != live
+                and record.identity.panel_id == live.panel_id
+                and all(asdict(live).values())
+            ):
+                self.save(replace(record, identity=live))
             return
         if record.phase == "stock" and record.identity == self.fw.identity():
             return
@@ -416,7 +448,8 @@ class KioskHelper:
             release.verify(tree)
             release.verify(self.fw.stage(release, tree))
             require(self.fw.self_test(release))
-            stock = record.baseline or self.fw.snapshot()
+            live_stock = self.fw.snapshot()
+            stock = record.baseline.with_core(live_stock) if record.baseline else live_stock
             stock.check()
             if not record.active:
                 require(self.fw.snapshot() == stock)
@@ -436,7 +469,7 @@ class KioskHelper:
             **asdict(result.identity),
             "transaction_id": transaction,
             "generation": result.generation,
-            "owner": "brilliant-mqtt" if result.active else "stock",
+            "owner": self._owner(result),
             "manifest_sha256": result.active,
             "healthy": True,
             "recovered": recovered,

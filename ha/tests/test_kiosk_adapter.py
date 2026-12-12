@@ -163,6 +163,7 @@ async def test_unreviewed_request(shell: Shell, tmp_path: Path, key: str, value:
         ("recovered", True),
         ("cleanup_complete", 1),
         ("owner", "stock"),
+        ("owner", "repair_required"),
     ],
 )
 async def test_terminal_evidence_required(
@@ -201,3 +202,17 @@ async def test_stock_allowed_when_release_revoked(shell: Shell, action: str) -> 
     shell.result.update(owner="stock", manifest_sha256="", cleanup_complete=False)
     assert await KioskAdapter(shell).apply(shell.request, None) == shell.result
     assert not shell.dir_uploads
+
+
+async def test_unverified_handback_probe_allows_only_stock_repair(
+    shell: Shell, tmp_path: Path
+) -> None:
+    shell.probe.update(owner="repair_required", eligible=False)
+    adapter = KioskAdapter(shell)
+    assert (await adapter.probe("pilot"))["owner"] == "repair_required"
+    with pytest.raises(KioskAdapterError):
+        await adapter.apply(shell.request, tmp_path)
+    assert not shell.uploads
+    shell.request.update(action="recover", manifest_sha256="", version="", artifact_sha256="")
+    shell.result.update(owner="stock", manifest_sha256="")
+    assert await adapter.apply(shell.request, None) == shell.result

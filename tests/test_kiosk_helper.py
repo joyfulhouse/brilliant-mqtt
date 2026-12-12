@@ -11,8 +11,8 @@ from uuid import uuid4
 
 import pytest
 
-from brilliant_mqtt import kiosk_helper
-from brilliant_mqtt.kiosk_helper import (
+from brilliant_kiosk_recovery import helper as kiosk_helper
+from brilliant_kiosk_recovery.helper import (
     UNIT,
     Cleanup,
     Evidence,
@@ -23,7 +23,7 @@ from brilliant_mqtt.kiosk_helper import (
     Release,
     StockImage,
 )
-from brilliant_mqtt.kiosk_service import KioskService
+from brilliant_kiosk_recovery.service import KioskService
 
 BOOT = str(uuid4())
 IDENTITY = Identity("pilot", "reviewed", BOOT)
@@ -81,7 +81,7 @@ class Panel:
 
     def prove_restore(self, stock: StockImage) -> bool:
         self.events.append("prove_restore")
-        return self.rescue and stock == BASELINE
+        return self.rescue and stock.state() == BASELINE.state()
 
     def stage(self, release: Release, tree: Path) -> Path:
         sealed = tree.parent / release.manifest_sha256
@@ -109,7 +109,14 @@ class Panel:
     def stop_stock(self, stock: StockImage) -> None:
         assert not self.running and self.routes == "none"
         self.events.append("stop_stock")
-        self.stock = replace(stock, active=False, enabled=False)
+        # Core PIDs are live process identity; a stock adapter can never restore them.
+        self.stock = replace(
+            stock,
+            active=False,
+            enabled=False,
+            bus_pid=self.stock.bus_pid,
+            bridge_pid=self.stock.bridge_pid,
+        )
         if self.crash:
             raise SystemExit
 
@@ -136,7 +143,8 @@ class Panel:
         )
 
     def core_ok(self, stock: StockImage, *, offline: bool) -> bool:
-        return self.stock.bus_pid == stock.bus_pid and (offline or self.broker)
+        live = (self.stock.bus_pid, self.stock.bridge_pid)
+        return live == (stock.bus_pid, stock.bridge_pid) and (offline or self.broker)
 
     def route_kiosk(self, generation: int) -> None:
         assert self.running and generation == self.generation
@@ -146,7 +154,8 @@ class Panel:
     def restore(self, stock: StockImage) -> None:
         assert not self.running and self.routes == "none"
         self.events.append("restore")
-        self.stock = replace(stock, runtime="wrong") if self.corrupt_restore else stock
+        restored = replace(stock, bus_pid=self.stock.bus_pid, bridge_pid=self.stock.bridge_pid)
+        self.stock = replace(restored, runtime="wrong") if self.corrupt_restore else restored
 
     def restore_persistent(self, persistent: str) -> None:
         self.events.append("restore_persistent")
@@ -156,7 +165,7 @@ class Panel:
         return self.stock.active and not self.running
 
     def route_stock(self, routes: str, generation: int) -> bool:
-        assert self.stock_ready() and routes == BASELINE.routes
+        assert self.stock_ready() and routes == BASELINE.routes and generation == self.generation
         self.events.append("route_stock")
         self.routes = "stock"
         return self.clean
@@ -417,3 +426,96 @@ def test_detached_mailbox_and_interrupted_handoff(rig: Rig, crash: bool) -> None
         service.tick()
         assert service.command("result", transaction)["owner"] == "brilliant-mqtt"
     assert not (job / "tree").exists()
+
+
+def _restart_core(rig: Rig, bus_pid: int | None = None, bridge_pid: int | None = None) -> None:
+    stock = rig.panel.stock
+    rig.panel.stock = replace(
+        stock,
+        bus_pid=stock.bus_pid if bus_pid is None else bus_pid,
+        bridge_pid=stock.bridge_pid if bridge_pid is None else bridge_pid,
+    )
+
+
+@pytest.mark.parametrize(("bus", "bridge"), [(None, 77), (88, 99)])
+def test_core_restart_while_active_still_hands_back_with_native_routes(
+    rig: Rig, bus: int | None, bridge: int | None
+) -> None:
+    rig.run("install", FIRST)
+    _restart_core(rig, bus, bridge)
+    rig.helper.monitor()
+    record = rig.helper.read()
+    assert record.phase == "stock" and not record.cleanup_pending
+    assert rig.panel.stock.state() == BASELINE.state() and rig.panel.routes == "stock"
+    assert rig.run("enable", FIRST)["owner"] == "brilliant-mqtt"
+    _restart_core(rig, bridge_pid=123)
+    assert rig.run("disable")["owner"] == "stock" and rig.panel.routes == "stock"
+
+
+def test_core_restart_after_disable_does_not_strand_enable(rig: Rig) -> None:
+    rig.run("install", FIRST)
+    rig.run("disable")
+    _restart_core(rig, bridge_pid=55)
+    assert rig.run("enable", FIRST)["owner"] == "brilliant-mqtt"
+
+
+def test_core_restart_during_handback_is_not_reported_as_restored(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.run("install", FIRST)
+    restore = rig.panel.restore
+
+    def restart_during(stock: StockImage) -> None:
+        restore(stock)
+        _restart_core(rig, bridge_pid=500)
+
+    monkeypatch.setattr(rig.panel, "restore", restart_during)
+    with pytest.raises(KioskError, match="recovery_required"):
+        rig.run("disable")
+    assert rig.helper.read().phase == "recovery_required"
+
+
+def test_lost_exclusive_manager_fences_once_and_records_repair(rig: Rig) -> None:
+    rig.run("install", FIRST)
+    rig.panel.manager = False
+    with pytest.raises(KioskError, match="recovery_required"):
+        rig.helper.monitor()
+    assert not rig.panel.running and rig.panel.routes == "none"
+    assert "restore" not in rig.panel.events
+    assert rig.helper.read().phase == "recovery_required"
+    rig.helper.monitor()
+    assert rig.panel.events.count("fence") == 2
+
+
+@pytest.mark.parametrize("change", ["boot_id", "firmware_profile"])
+def test_reinstall_after_purge_and_reboot_or_ota(rig: Rig, change: str) -> None:
+    rig.run("install", FIRST)
+    rig.run("purge")
+    new = str(uuid4()) if change == "boot_id" else "reviewed_next"
+    rig.panel.live = replace(IDENTITY, **{change: new})
+    rig.helper.releases.update(
+        {("pilot", rig.panel.live.firmware_profile, FIRST.manifest_sha256): FIRST}
+    )
+    rig.helper.monitor()
+    assert rig.helper.read().identity == rig.panel.live
+    assert rig.helper.probe()["eligible"] is True
+    assert rig.run("install", FIRST)["owner"] == "brilliant-mqtt"
+
+
+@pytest.mark.parametrize("action", ["disable", "recover"])
+def test_nothing_to_restore_without_baseline(rig: Rig, action: str) -> None:
+    with pytest.raises(KioskError):
+        rig.run(action)
+    assert not rig.panel.events
+
+
+def test_probe_never_reports_unverified_handback_as_stock(rig: Rig) -> None:
+    rig.run("install", FIRST)
+    rig.panel.corrupt_restore = True
+    with pytest.raises(KioskError):
+        rig.run("disable")
+    probe = rig.helper.probe()
+    assert probe["owner"] == "repair_required" and probe["manifest_sha256"] == ""
+    rig.panel.corrupt_restore = False
+    assert rig.run("recover")["owner"] == "stock"
+    assert rig.helper.probe()["owner"] == "stock"
