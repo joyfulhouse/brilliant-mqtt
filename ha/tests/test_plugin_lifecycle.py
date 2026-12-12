@@ -130,6 +130,42 @@ async def test_install_update_rollback_disable_enable_remove_purge(hass: HomeAss
     assert rig.fetch.await_count == 4
 
 
+async def test_unverified_owner_only_accepts_stock_recovery(hass: HomeAssistant) -> None:
+    rig = Rig(hass)
+    rig.helper.live.update(owner="repair_required")
+    with pytest.raises(PluginError):
+        await rig.run("install")
+    rig.helper.live.update(owner="stock")
+    await rig.run("install")
+    await rig.run("update")
+    rig.helper.live.update(owner="repair_required", manifest_sha256="")
+    for action in ("rollback", "disable", "remove", "purge"):
+        with pytest.raises(PluginError):
+            await rig.run(action)
+    assert len(rig.helper.calls) == 2
+    rig.helper.live.update(eligible=False)
+    recovered = await rig.run("recover")
+    assert not recovered.active and recovered.recovered
+    assert rig.helper.calls[-1]["manifest_sha256"] == ""
+    rig.helper.live.update(owner="repair_required", eligible=True)
+    with pytest.raises(PluginError):
+        await rig.run("enable")
+    rig.helper.live.update(manifest_sha256=rig.second.manifest_sha256)
+    with pytest.raises(PluginError):
+        await rig.run("recover")
+    assert len(rig.helper.calls) == 3
+
+
+async def test_repair_required_never_counts_as_restored(hass: HomeAssistant) -> None:
+    rig = Rig(hass)
+    await rig.run("install")
+    rig.helper.live.update(owner="repair_required", manifest_sha256="", eligible=False)
+    rig.helper.reply = {"owner": "repair_required"}
+    with pytest.raises(PluginError):
+        await rig.run("recover")
+    assert (await rig.journal.load()).pending == "recover"
+
+
 @pytest.mark.parametrize(
     ("key", "value"),
     [
