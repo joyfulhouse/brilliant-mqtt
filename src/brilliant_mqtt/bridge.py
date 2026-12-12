@@ -317,6 +317,7 @@ class Bridge:
         self._mesh_pending_bindings: dict[str, _MeshReservation] = {}
         # One successful primary cleanup per continuously monitored mesh member.
         self._mesh_primary_cleared: set[str] = set()
+        self._mesh_primary_topics: dict[str, str] = {}
         self._mesh_invalid_through = -1
         self._mesh_inventory_source = bus.capture_generation
         self._mesh_availability: str | None = None
@@ -492,6 +493,7 @@ class Bridge:
             )
         self._subscribed.update(topics)
         self._mesh_primary_cleared.discard(peripheral_id)
+        self._mesh_primary_topics.pop(peripheral_id, None)
         self._mesh_pending_bindings.pop(peripheral_id, None)
         self._command_generation.pop(peripheral_id, None)
         for topic in topics:
@@ -940,6 +942,29 @@ class Bridge:
     def _is_mesh_monitor(device: BrilliantDevice) -> bool:
         return device.device_id == _MESH_DEVICE_ID and device.kind is DeviceKind.ALWAYS_ON
 
+    async def _publish_mesh_config(
+        self, device: BrilliantDevice, descriptor: EntityDescriptor, topic: str, payload: str
+    ) -> bool:
+        pid = device.peripheral_id
+        primary = descriptor.component in ("light", "switch") and descriptor.command_var is None
+        previous = self._mesh_primary_topics.get(pid)
+        replacing = primary and previous is not None and previous != topic
+
+        async def publish() -> None:
+            if primary:
+                current = self._mesh_route_member(device)
+                if current is None or current.kind is not device.kind:
+                    return
+                if replacing and previous is not None:
+                    await self._async_publish_retained(previous, "")
+                    current = self._mesh_route_member(device)
+                    if current is None or current.kind is not device.kind:
+                        return
+                self._mesh_primary_topics[pid] = topic
+            await self._async_publish_retained(topic, payload)
+
+        return await self._mesh_broker_operation(device, publish, cleanup=replacing)
+
     async def _clear_mesh_primary(self, device: BrilliantDevice) -> None:
         # An older leader/version may have retained either primary even when
         # this session has never seen a writable load. Keep all auxiliary topics.
@@ -971,6 +996,7 @@ class Bridge:
             self._by_cmd_topic.pop(command, None)
         if current():
             self._mesh_primary_cleared.add(pid)
+            self._mesh_primary_topics.pop(pid, None)
 
     def _mesh_slider_target(self, pid: str) -> str:
         """Classify only the exact paired config. Never expose or route to its IDs."""
@@ -1323,14 +1349,9 @@ class Bridge:
                     discovery_topic = config_topic(descriptor)
                     discovery_payload = config_payload(descriptor, sw_version=sw_version)
                     if device.device_id == _MESH_DEVICE_ID:
-
-                        async def publish_config(
-                            target_topic: str = discovery_topic,
-                            target_payload: str = discovery_payload,
-                        ) -> None:
-                            await self._async_publish_retained(target_topic, target_payload)
-
-                        if not await self._mesh_broker_operation(device, publish_config):
+                        if not await self._publish_mesh_config(
+                            device, descriptor, discovery_topic, discovery_payload
+                        ):
                             if mesh_read is not None:
                                 mesh_read[1].pop(device.peripheral_id, None)
                             break
@@ -1505,6 +1526,7 @@ class Bridge:
         self._mesh_empty_ok = False
         self._mesh_pending_bindings.clear()
         self._mesh_primary_cleared.clear()
+        self._mesh_primary_topics.clear()
         self._mesh_invalid_through = max(self._mesh_invalid_through, self._bus.capture_sequence)
         topics = list(self._by_cmd_topic)
         for peripheral_id in self._command_generation:
@@ -2143,6 +2165,8 @@ class Bridge:
                 kind=previous.kind,
                 peripheral_type=previous.peripheral_type,
                 variables=variables,
+                capture_unknown=(device.capture_unknown - {"dimmable"})
+                | (previous.capture_unknown & {"dimmable"}),
             )
         if self._wired_feedback_enabled:
             self._observe_privacy(device)
