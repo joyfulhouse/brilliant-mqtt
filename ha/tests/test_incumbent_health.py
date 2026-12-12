@@ -93,6 +93,65 @@ async def test_failed_restart_recovers_despite_cancel(
     assert calls == ["systemctl restart brilliant-mqtt", "systemctl start brilliant-mqtt"]
 
 
+@pytest.mark.parametrize("release", [False, True])
+async def test_cancel_after_restart_recovers_before_unlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release: bool
+) -> None:
+    shell = RehearsalShell(tmp_path)
+    shell.install(release=release)
+    before = await panel_ops.snapshot_panel(shell)
+    incumbent = await panel_ops._read_release_identities(shell)
+    monkeypatch.setenv(pilot.PILOT_ENV, PIN)
+    harness = _Harness()
+    waiting = asyncio.Event()
+    recovering = asyncio.Event()
+    resume = asyncio.Event()
+    lock = asyncio.Lock()
+    run = shell.run
+
+    async def lose_health(*_args: object) -> None:
+        await run("systemctl stop brilliant-mqtt")
+        waiting.set()
+        await asyncio.Event().wait()
+
+    async def hold_recovery(command: str) -> RunResult:
+        if command == "systemctl start brilliant-mqtt":
+            recovering.set()
+            await resume.wait()
+        return await run(command)
+
+    monkeypatch.setattr(harness.observer, "async_wait", lose_health)
+    monkeypatch.setattr(shell, "run", hold_recovery)
+
+    async def attempt() -> None:
+        async with lock:
+            admission = panel_ops.ReleaseAdmission(
+                shell, {}, incumbent, {"bridge": True}, uuid4().hex
+            )
+            with panel_ops._RELEASE_ADMISSION.set(admission):
+                await pilot.async_rehearse(
+                    shell, before, PIN, "office", harness.observer_factory, 90
+                )
+
+    async with asyncio.timeout(30):
+        task = asyncio.create_task(attempt())
+        await waiting.wait()
+        task.cancel()
+        await recovering.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert lock.locked()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        async with lock:
+            assert (await run("systemctl is-active brilliant-mqtt")).exit_status == 0
+    assert shell.commands.count("systemctl restart brilliant-mqtt") == 1
+    assert shell.commands.count("systemctl start brilliant-mqtt") == 1
+    assert not (shell.panel / ".rollback").exists()
+    assert ("health_close",) in harness.events
+
+
 async def test_disabled_unmatched_or_absent_skip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

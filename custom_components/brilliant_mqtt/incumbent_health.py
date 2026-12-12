@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 PILOT_ENV = "BRILLIANT_INCUMBENT_PILOT_FINGERPRINT"
 _ACK_SECONDS = 20.0
 _LOGGER = logging.getLogger(__name__)
+_DRAINING: set[asyncio.Task[object]] = set()
 
 
 def _rotation(snapshot: PanelSnapshot, deployment: str) -> tuple[str, PanelSnapshot]:
@@ -88,6 +89,8 @@ async def _bounded[T](operation: Awaitable[T], seconds: float) -> T:
         raise PanelOpError("health_failed")
     finally:
         if not task.done():
+            _DRAINING.add(task)
+            task.add_done_callback(_DRAINING.discard)
             task.cancel()
 
 
@@ -99,35 +102,40 @@ async def _check_cancellation() -> None:
         raise asyncio.CancelledError
 
 
-async def _restart(shell: PanelShell) -> None:
-    """Delay caller cancellation through restart and any necessary start."""
-
-    async def acknowledged(action: str) -> bool:
+async def _settled_ack(shell: PanelShell, action: str) -> bool:
+    async def acknowledged() -> bool:
         try:
             result = await _bounded(shell.run(f"systemctl {action} {SERVICE_NAME}"), _ACK_SECONDS)
             return result.exit_status == 0
         except (Exception, asyncio.CancelledError):
             return False
 
-    async def settle() -> bool:
-        if await acknowledged("restart"):
-            return True
-        if not await acknowledged("start"):
-            _LOGGER.warning("Incumbent bridge recovery unconfirmed, check service before retry")
-        return False
-
-    await _check_cancellation()
-    task = asyncio.create_task(settle())
+    task = asyncio.create_task(acknowledged())
     cancellation = None
     while not task.done():
         try:
-            await asyncio.shield(task)
+            await asyncio.wait({task})
         except asyncio.CancelledError as error:
             cancellation = error
+    success = not task.cancelled() and task.result()
+    if action == "start" and not success:
+        _LOGGER.warning("Incumbent bridge recovery unconfirmed, check service before retry")
     if cancellation is not None:
         raise cancellation
-    if not task.result():
-        raise PanelOpError("health_failed")
+    return success
+
+
+async def _restart(shell: PanelShell, verify: Callable[[], Awaitable[None]] | None = None) -> None:
+    """Settle the one restart and recover even if health observation is cancelled."""
+    await _check_cancellation()
+    try:
+        if not await _settled_ack(shell, "restart"):
+            raise PanelOpError("health_failed")
+        if verify is not None:
+            await verify()
+    except BaseException:
+        await _settled_ack(shell, "start")
+        raise
 
 
 async def async_rehearse(
@@ -168,15 +176,18 @@ async def async_rehearse(
         if result.exit_status != 0:
             raise PanelOpError("baseline_changed")
         observer.mark_activation_started(bridge.version, deployment)
-        await _restart(shell)
-        seconds = min(health_seconds, 90.0)
-        evidence = await _bounded(observer.async_wait(bridge.version, seconds), seconds)
-        if (
-            evidence.panel != panel
-            or evidence.agent_version != bridge.version
-            or evidence.deployment_id != deployment
-        ):
-            raise PanelOpError("health_failed")
+
+        async def verify() -> None:
+            seconds = min(health_seconds, 90.0)
+            evidence = await _bounded(observer.async_wait(bridge.version, seconds), seconds)
+            if (
+                evidence.panel != panel
+                or evidence.agent_version != bridge.version
+                or evidence.deployment_id != deployment
+            ):
+                raise PanelOpError("health_failed")
+
+        await _restart(shell, verify)
         observed = await _bounded(panel_ops.snapshot_panel(shell), _ACK_SECONDS)
         if observed != expected:
             raise PanelOpError("baseline_changed")
