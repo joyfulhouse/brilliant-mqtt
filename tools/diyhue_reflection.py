@@ -34,6 +34,7 @@ def distribution(values: list[int]) -> Distribution:
 
 @dataclass
 class Stage:
+    samples: int
     matches: int
     superseded: int
     timeouts: int
@@ -69,6 +70,7 @@ def analyze(stream: BinaryIO, stages: Sequence[str], *, end_ms: int, timeout_ms:
     if "settled" in stages and "display" not in stages:
         raise ValueError("settled requires display observations")
 
+    recorded: set[tuple[int, int]] = set()
     current: dict[int, Change] = {}
     last_read: dict[int, int] = {}
     intervals: list[int] = []
@@ -88,7 +90,7 @@ def analyze(stream: BinaryIO, stages: Sequence[str], *, end_ms: int, timeout_ms:
             else:
                 unresolved[stage] += 1
 
-    previous = events = regressions = 0
+    previous = regressions = 0
     for line, raw in enumerate(iter(lambda: stream.readline(65), b""), 1):
         match = ROW.fullmatch(raw)
         if line > MAX_ROWS or not match:
@@ -109,10 +111,12 @@ def analyze(stream: BinaryIO, stages: Sequence[str], *, end_ms: int, timeout_ms:
             if active:
                 finish(active, now, replaced=True)
             current[light] = Change(number, now)
-            events += 1
+            recorded.add((light, number))
             continue
-        if stage not in delays or number > (active.number if active else 0):
-            raise ValueError(f"undeclared stage or future change at row {line}")
+        if stage not in delays:
+            raise ValueError(f"undeclared stage at row {line}")
+        if number and (light, number) not in recorded:
+            raise ValueError(f"unknown change for this light at row {line}")
         if stage == "read":
             if light in last_read:
                 intervals.append(now - last_read[light])
@@ -132,9 +136,15 @@ def analyze(stream: BinaryIO, stages: Sequence[str], *, end_ms: int, timeout_ms:
 
     for change in current.values():
         finish(change, end_ms, replaced=False)
+    events = len(recorded)
     results = {
         stage: Stage(
-            len(values), superseded[stage], timeouts[stage], unresolved[stage], distribution(values)
+            samples=events - superseded[stage],
+            matches=len(values),
+            superseded=superseded[stage],
+            timeouts=timeouts[stage],
+            unresolved=unresolved[stage],
+            delay_ms=distribution(values),
         )
         for stage, values in delays.items()
     }

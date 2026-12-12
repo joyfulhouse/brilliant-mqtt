@@ -189,10 +189,11 @@ uv run --offline --frozen python -m tools.diyhue_reflection \
   < tests/fixtures/diyhue_reflection.csv
 ```
 
-The fixture has four HA changes on two lights. Two API matches take 250 ms
-each. One change is superseded and one is still pending at the end. The
-first display match takes 425 ms. A regression invalidates the first
-settlement, so the retained settlement takes 700 ms. All times are invented.
+The fixture has four HA changes on two lights. One change is superseded
+before an API match, leaving three API samples: two matches at 250 ms
+each and one still pending at the end. The first display match takes
+425 ms. A regression invalidates the first settlement, so the retained
+settlement takes 700 ms. All times are invented.
 
 For an independently collected trace, use one synchronized observation
 window per mode and panel. Supply only stages covered throughout the window.
@@ -213,8 +214,10 @@ strictly increasing change numbers per light, each up to nine digits.
 | `settled` | Explicit confirmation under a predeclared stability rule, after a matching display |
 
 Correlate observations before replay. Use the HA change number only for a
-verified match of mapped value and availability. Use zero for a mismatch
-or pre-window state. Keep mismatches to capture panel read intervals and
+verified match of mapped value and availability. Every positive reference
+must name an earlier `ha` row for that light. A delayed observation may
+refer to a superseded change, but not to a skipped number. Use zero for a
+mismatch or pre-window state. Keep mismatches to capture panel read intervals and
 display regressions. Exclude ambiguous traces from qualification, including
 repeated values that cannot be attributed reliably. The tool cannot verify
 clock alignment, matching, coverage or the stability rule.
@@ -223,10 +226,16 @@ Each stage keeps its first match through the inclusive timeout. An observed
 display regression clears settlement while preserving first display time.
 Unmatched changes count as superseded if replaced on the same light before
 the deadline, timed out once the deadline passes, or unresolved if the
-window ends early. The sample count after coalescing is events minus
-superseded for that stage. Median, nearest-rank p95 and maximum use matches
-only. Read intervals pool consecutive reads per light, including mismatches.
+window ends early. Each stage reports its own coalesced denominator:
+`samples = events - superseded = matches + timeouts + unresolved`.
+Median, nearest-rank p95 and maximum use matches only. Read intervals
+pool consecutive reads per light, including mismatches.
 Empty distributions have null timings. Omitted stages remain unmeasured.
+
+The [recorded event-mode result](https://github.com/joyfulhouse/brilliant-mqtt/issues/153#issuecomment-6432242990)
+is 136/136 API samples from 187 HA events, not a trace to replay. The
+[legacy windows](../live-issue-investigation-2026-10-23.md#153-deployed-upstream-reflection-behavior)
+had no eligible changes. Zero samples give no latency estimate or speedup.
 
 Use identical rules and comparable workloads in both modes. Record clock
 uncertainty, coverage and sampling cadence separately. Observer GETs can
