@@ -724,6 +724,7 @@
       "plugin_select_panel": "Select a panel to manage its plugins.",
       "dashboard_no_panels": "Add a physical panel with a verified identity before assigning a dashboard.",
       "plugin_disable_first": "Disable active plugins and finish pending recovery before opting out.",
+      "dashboard_disable_first": "This panel's kiosk is active, recovering or awaiting cleanup. To change or clear its dashboard, open Managed plugins, disable the kiosk and finish any recovery or cleanup, then retry. An active kiosk can only be re-pinned to another reviewed client with the same path.",
       "plugin_complete": "The panel verified the plugin operation.",
       "plugin_stock_restored": "Stock ownership was verified. No plugin is active. Review the panel before another activation.",
       "plugin_failed": "The operation could not be verified. Check Repairs and reopen Managed plugins to recover stock ownership before retrying.",

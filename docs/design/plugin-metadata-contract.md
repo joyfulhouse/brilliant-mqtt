@@ -33,7 +33,9 @@ then select a reviewed client in **Assign a dashboard**. Saving the pin still
 does not install anything. Reopen **Managed plugins**, select that same panel,
 check the path, permissions and exact manifest digest, and explicitly confirm.
 Re-pin before a manual update or rollback. Disable before changing the path or
-clearing a plan. Recovery and removal do not require a plan or a catalog.
+clearing a plan. Recovery and removal do not require a plan or a catalog. On
+setup, an active client whose panel review or build receipt was withdrawn
+requests stock handback, as a withdrawn catalog release does.
 
 The integration release must review the `ha_kiosk` manifest and artifact
 size/digest, and include the exact build receipt bytes under the manifest
