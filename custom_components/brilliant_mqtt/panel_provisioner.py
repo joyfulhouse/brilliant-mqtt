@@ -67,6 +67,7 @@ from .panel_ops import (
 )
 from .provisioning_journal import (
     PROVISIONING_ERROR_CODES,
+    ActiveExpectation,
     ProvisioningJournalError,
     ProvisioningOperation,
     ProvisioningPhase,
@@ -82,7 +83,14 @@ from .provisioning_journal import (
     _redact_text,
     ownerless_journal_recovery_allowed,
 )
-from .shell import HostIdentity, PanelProcess, PanelShell, recovery_connect_failure_code
+from .shell import (
+    AsyncsshShell,
+    HostIdentity,
+    PanelProcess,
+    PanelShell,
+    RunResult,
+    recovery_connect_failure_code,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _PROOF_REASON_LIMIT = 180
@@ -341,6 +349,63 @@ class PanelProvisioningError(RuntimeError):
         if self.storage_reason is not None:
             fields.append(f"storage_reason={self.storage_reason!r}")
         return f"PanelProvisioningError({', '.join(fields)})"
+
+
+class _GuardedShell:
+    """Admit each transport call; process settlement and closure remain unconditional."""
+
+    def __init__(self, shell: PanelShell, check: Callable[[], Awaitable[None]]) -> None:
+        self._shell = shell
+        self._check = check
+        # Helpers translate errors and attempt cleanup; a refused grant stays revoked.
+        self.refusal_code: str | None = None
+        if isinstance(shell, AsyncsshShell):
+            shell.guard_uploads(self._admit)
+
+    async def _admit(self) -> None:
+        if self.refusal_code is not None:
+            raise PanelProvisioningError(self.refusal_code)
+        try:
+            await self._check()
+        except ProvisioningJournalError:
+            self.refusal_code = "canary_record_changed"
+            raise PanelProvisioningError(self.refusal_code) from None
+        except PanelProvisioningError as error:
+            self.refusal_code = error.code
+            raise
+
+    async def connect(self) -> None:
+        await self._admit()
+        await self._shell.connect()
+
+    async def close(self) -> None:
+        await self._shell.close()
+
+    async def run(self, command: str) -> RunResult:
+        await self._admit()
+        return await self._shell.run(command)
+
+    async def start(self, command: str) -> PanelProcess:
+        await self._admit()
+        return await self._shell.start(command)
+
+    async def put_bytes(self, data: bytes, remote_path: str, mode: int) -> None:
+        await self._admit()
+        await self._shell.put_bytes(data, remote_path, mode)
+
+    async def put_dir(self, local_dir: str, remote_dir: str) -> None:
+        await self._admit()
+        await self._shell.put_dir(local_dir, remote_dir)
+
+    async def put_file(self, local_path: str, remote_path: str, mode: int) -> None:
+        await self._admit()
+        await self._shell.put_file(local_path, remote_path, mode)
+
+    def pinned_host_key(self) -> str | None:
+        return self._shell.pinned_host_key()
+
+    def connect_reached_auth(self) -> bool:
+        return self._shell.connect_reached_auth()
 
 
 def _invalid_request() -> PanelProvisioningError:
@@ -730,6 +795,13 @@ class _Journal(Protocol):
     async def async_begin_ownerless_unactivated_discard(
         self, expected: RetainedRollback
     ) -> RetainedRollback: ...
+    async def async_assert_action(
+        self,
+        expected: RetainedRollback,
+        active: ProvisioningRecord | None,
+        authorize: Callable[[], None],
+    ) -> None: ...
+
     async def async_retained_records(self) -> tuple[RetainedRollback, ...]: ...
     async def async_retained(self, transaction_id: UUID) -> RetainedRollback | None: ...
     async def async_retained_state(
@@ -738,11 +810,44 @@ class _Journal(Protocol):
         state: str,
         *,
         evidence: str | None = None,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> None: ...
-    async def async_begin_restore(self, transaction_id: UUID, root_password: str) -> None: ...
-    async def async_remove_retained(self, transaction_id: UUID) -> None: ...
-    async def async_complete_cleanup(self, transaction_id: UUID) -> None: ...
-    async def async_complete_absent_rollback(self, transaction_id: UUID) -> None: ...
+    async def async_begin_restore(
+        self,
+        transaction_id: UUID,
+        root_password: str,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
+        manual_action: bool = False,
+    ) -> ProvisioningRecord: ...
+    async def async_remove_retained(
+        self,
+        transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
+    ) -> None: ...
+    async def async_complete_cleanup(
+        self,
+        transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
+    ) -> None: ...
+    async def async_complete_absent_rollback(
+        self,
+        transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
+    ) -> None: ...
     async def async_load(self) -> ProvisioningRecord | None: ...
 
     async def async_create(self, record: ProvisioningRecord) -> ProvisioningRecord: ...
@@ -759,6 +864,10 @@ class _Journal(Protocol):
         self,
         transaction_id: UUID,
         last_error: StoredJournalError,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord: ...
 
     async def async_complete_commit(
@@ -766,11 +875,18 @@ class _Journal(Protocol):
         transaction_id: UUID,
         *,
         subentry_id: str,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord: ...
 
     async def async_clear_committed(
         self,
         transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord: ...
 
     async def async_complete_rollback(
@@ -778,6 +894,9 @@ class _Journal(Protocol):
         transaction_id: UUID,
         *,
         verified: bool,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord: ...
 
 
@@ -932,6 +1051,21 @@ async def _noop_progress(update: ProvisioningProgress) -> None:
     del update
 
 
+class _RecoveryDeferred(Exception):
+    """Queued work no longer owns the admitted transaction."""
+
+
+@dataclass(slots=True)
+class _RecoveryGuard:
+    journal: _Journal
+    active: ProvisioningRecord
+    retained: RetainedRollback
+    authorize: Callable[[], None]
+
+    async def check(self) -> None:
+        await self.journal.async_assert_action(self.retained, self.active, self.authorize)
+
+
 class PanelProvisioner:
     """Serialize and durably orchestrate one panel release transaction."""
 
@@ -969,6 +1103,8 @@ class PanelProvisioner:
         credential_resolver: Callable[[StoredPanelRequest], Awaitable[str | None]] | None = None,
         recovery_authorizer: Callable[[ProvisioningRecord], Awaitable[None]] | None = None,
         retained_owner_exists: Callable[[RetainedRollback], Awaitable[bool]] | None = None,
+        retained_deferred: Callable[[RetainedRollback], bool] | None = None,
+        bind_owner: Callable[[ProvisioningRecord], Callable[[], None]] | None = None,
     ) -> None:
         self._lock = operation_lock
         self._journal = journal
@@ -991,6 +1127,8 @@ class PanelProvisioner:
         self._credential_resolver = credential_resolver
         self._recovery_authorizer = recovery_authorizer
         self._retained_owner_exists = retained_owner_exists
+        self._retained_deferred = retained_deferred
+        self._bind_owner = bind_owner
         if (
             not isinstance(operation_lock, asyncio.Lock)
             or not isinstance(health_timeout, (int, float))
@@ -1141,9 +1279,9 @@ class PanelProvisioner:
             return result
 
     @asynccontextmanager
-    async def _async_install_lock(self) -> AsyncIterator[None]:
+    async def _async_install_lock(self, *, fail_fast: bool = False) -> AsyncIterator[None]:
         try:
-            async with asyncio.timeout(INSTALL_LOCK_TIMEOUT_SECONDS):
+            async with asyncio.timeout(0 if fail_fast else INSTALL_LOCK_TIMEOUT_SECONDS):
                 await self._lock.acquire()
         except TimeoutError:
             raise PanelProvisioningError("transaction_in_progress") from None
@@ -1852,27 +1990,43 @@ class PanelProvisioner:
         progress: ProgressReporter = _noop_progress,
         *,
         expected_record: ProvisioningRecord | None = None,
+        finalization: RetainedRollback | None = None,
+        owner_check: Callable[[], None] | None = None,
         authorize: Callable[[ProvisioningRecord], Awaitable[None]] | None = None,
-    ) -> None:
+    ) -> bool:
         """Settle the one durable transaction before accepting new work."""
         async with self._lock:
             outcome = await _settle(
                 self._async_recover_bounded(
-                    progress, expected_record=expected_record, authorize=authorize
+                    progress,
+                    expected_record=expected_record,
+                    authorize=authorize,
+                    finalization=finalization,
+                    owner_check=owner_check,
                 )
             )
             if outcome.cancellation is not None:
                 raise outcome.cancellation from None
+            if isinstance(outcome.error, _RecoveryDeferred):
+                return False
             if outcome.error is not None:
                 if isinstance(outcome.error, PanelProvisioningError):
                     raise PanelProvisioningError(outcome.error.code)
+                if (
+                    isinstance(outcome.error, ProvisioningJournalError)
+                    and outcome.error.code == "journal_transaction_mismatch"
+                ):
+                    raise PanelProvisioningError("canary_record_changed")
                 raise PanelProvisioningError("recovery_failed")
+            return True
 
     async def _async_recover_bounded(
         self,
         progress: ProgressReporter,
         *,
         expected_record: ProvisioningRecord | None = None,
+        finalization: RetainedRollback | None = None,
+        owner_check: Callable[[], None] | None = None,
         authorize: Callable[[ProvisioningRecord], Awaitable[None]] | None = None,
     ) -> None:
         try:
@@ -1880,7 +2034,9 @@ class PanelProvisioner:
                 if expected_record is None:
                     await self._async_recover_current(progress)
                 else:
-                    await self._async_recover_expected(expected_record, progress, authorize)
+                    await self._async_recover_expected(
+                        expected_record, progress, authorize, finalization, owner_check
+                    )
         except TimeoutError:
             raise PanelProvisioningError("rollback_deadline_exceeded") from None
 
@@ -1889,32 +2045,58 @@ class PanelProvisioner:
         expected: ProvisioningRecord,
         progress: ProgressReporter,
         authorize: Callable[[ProvisioningRecord], Awaitable[None]] | None,
+        finalization: RetainedRollback | None,
+        owner_check: Callable[[], None] | None,
     ) -> None:
         """Revalidate a queued worker's exact transaction under the operation lock."""
+        if owner_check is None and self._bind_owner:
+            owner_check = self._bind_owner(expected)
         current = await self._journal.async_load()
         if current is not None:
-            if current != expected:
-                return
+            if current != expected or finalization is not None:
+                raise _RecoveryDeferred
             if authorize is not None:
                 await authorize(current)
-            await self._async_recover_record(current, progress)
+            await self._async_recover_record(current, progress, owner_check=owner_check)
             return
         retained = await self._journal.async_retained(expected.transaction_id)
-        if retained is None or retained.record != expected or retained.state != "finalizing":
-            return
+        if (
+            retained is None
+            or retained.record != expected
+            or retained.state != "finalizing"
+            or (finalization is not None and retained != finalization)
+        ):
+            raise _RecoveryDeferred
         if retained.finalization_origin is not None:
             raise PanelProvisioningError("ownerless_finalize_reauthentication_required")
         # Retained rows omit the password; finalization resolves fresh credentials
         # from their current pinned owner instead of using active-journal authority.
-        await self._async_finalize(retained)
+        await self._async_finalize(retained, owner_check=owner_check)
 
     async def _async_recover_current(
         self,
         progress: ProgressReporter,
     ) -> None:
         await _report(progress, ProvisioningProgressStage.RECOVERING)
+        current = await self._journal.async_load()
+        if (
+            current is not None
+            and current.last_error is not None
+            and current.last_error.code == "canary_manual_action_required"
+        ):
+            raise PanelProvisioningError("canary_manual_action_required")
         ownerless_pending = False
+        deferred: set[UUID] = set()
         for retained in await self._journal.async_retained_records():
+            if self._retained_deferred is not None and self._retained_deferred(retained):
+                if retained.state in {"finalizing", "restore_requested"}:
+                    raise PanelProvisioningError(
+                        "rollback_credentials_unavailable"
+                        if retained.state == "restore_requested"
+                        else "provisioning_recovery_required"
+                    )
+                deferred.add(retained.record.transaction_id)
+                continue
             if retained.state == "finalizing":
                 if retained.finalization_origin in {"ownerless_restored", "ownerless_unactivated"}:
                     # These markers need fresh flow authority. They must not
@@ -1923,15 +2105,79 @@ class PanelProvisioner:
                     continue
                 await self._async_finalize(retained)
             elif retained.state == "restore_requested":
-                password = retained.compensation_password(await self._journal.async_load())
+                check = self._retained_authorizer(retained)
+                password = retained.compensation_password(current)
                 if password is None:
                     password = await self._resolve_credential(retained.record.panel_request)
-                await self._journal.async_begin_restore(retained.record.transaction_id, password)
+                current = await self._journal.async_begin_restore(
+                    retained.record.transaction_id,
+                    password,
+                    expected=retained,
+                    expected_active=current,
+                    authorize=check,
+                )
         record = await self._journal.async_load()
+        if record != current:
+            raise PanelProvisioningError("provisioning_recovery_required")
         if record is not None:
+            if record.transaction_id in deferred:
+                raise PanelProvisioningError(
+                    "rollback_credentials_unavailable"
+                    if record.operation
+                    in {ProvisioningOperation.ROLLBACK, ProvisioningOperation.ONBOARDING_ROLLBACK}
+                    else "provisioning_recovery_required"
+                )
             await self._async_recover_record(record, progress)
         elif ownerless_pending:
             raise PanelProvisioningError("ownerless_finalize_reauthentication_required")
+
+    def _retained_authorizer(
+        self,
+        retained: RetainedRollback,
+        owner_check: Callable[[], None] | None = None,
+    ) -> Callable[[], None]:
+        if owner_check is None and self._bind_owner is not None:
+            owner_check = self._bind_owner(retained.record)
+
+        def authorize() -> None:
+            self._assert_retained_not_deferred(retained.record, retained)
+            if owner_check is not None:
+                owner_check()
+
+        return authorize
+
+    def _assert_retained_not_deferred(
+        self, record: ProvisioningRecord, retained: RetainedRollback
+    ) -> None:
+        if self._retained_deferred is not None and self._retained_deferred(retained):
+            raise PanelProvisioningError(
+                "rollback_credentials_unavailable"
+                if record.operation
+                in {ProvisioningOperation.ROLLBACK, ProvisioningOperation.ONBOARDING_ROLLBACK}
+                or retained.state == "restore_requested"
+                else "provisioning_recovery_required"
+            )
+
+    async def _async_assert_retained_not_deferred(
+        self, record: ProvisioningRecord
+    ) -> RetainedRollback | None:
+        if self._retained_deferred is None:
+            return None
+        retained = await self._journal.async_retained(record.transaction_id)
+        if retained is not None:
+            self._assert_retained_not_deferred(record, retained)
+            original = replace(
+                record,
+                operation=retained.record.operation,
+                phase=retained.record.phase,
+                last_error=retained.record.last_error,
+                panel_request=replace(
+                    record.panel_request, root_password=retained.record.panel_request.root_password
+                ),
+            )
+            if original != retained.record:
+                raise PanelProvisioningError("provisioning_recovery_required")
+        return retained
 
     async def _async_recover_record(
         self,
@@ -1940,28 +2186,68 @@ class PanelProvisioner:
         *,
         host: str | None = None,
         password: str | None = None,
+        owner_check: Callable[[], None] | None = None,
+        expected: RetainedRollback | None = None,
     ) -> None:
         if not isinstance(record, ProvisioningRecord):
             raise PanelProvisioningError("recovery_failed")
+        if (
+            record.last_error is not None
+            and record.last_error.code == "canary_manual_action_required"
+        ):
+            raise PanelProvisioningError("canary_manual_action_required")
+        retirement: RetainedRollback | None = None
+        guard: _RecoveryGuard | None = None
         if host is None and password is None:
             if self._recovery_authorizer is None:
                 raise PanelProvisioningError("provisioning_recovery_required")
+            if owner_check is None and self._bind_owner is not None:
+                owner_check = self._bind_owner(record)
             await self._recovery_authorizer(record)
+            retirement = await self._async_assert_retained_not_deferred(record)
+            if expected is not None:
+                if retirement is not None and retirement != expected:
+                    raise PanelProvisioningError("canary_record_changed")
+                retirement = expected
+
+        def authorize_retirement() -> None:
+            if retirement is not None:
+                self._assert_retained_not_deferred(record, retirement)
+            if owner_check is not None:
+                owner_check()
+
+        if retirement is not None:
+            guard = _RecoveryGuard(self._journal, record, retirement, authorize_retirement)
+            await guard.check()
+
         if record.phase is ProvisioningPhase.ROLLED_BACK:
-            retained = await self._journal.async_retained(record.transaction_id)
+            retained = (
+                retirement
+                if retirement is not None
+                else await self._journal.async_retained(record.transaction_id)
+            )
             verified = (
                 retained is not None
                 and retained.state == "restored"
                 and retained.recovery_deployment_id is not None
             )
+            await self._async_assert_retained_not_deferred(record)
             await self._journal.async_complete_rollback(
                 record.transaction_id,
                 verified=verified,
+                expected=retirement,
+                expected_active=record,
+                authorize=authorize_retirement,
             )
             await self._repair_reporter.async_clear_rollback_failure(record.transaction_id)
             return
         if record.phase is ProvisioningPhase.COMMITTED:
-            await self._journal.async_clear_committed(record.transaction_id)
+            await self._journal.async_clear_committed(
+                record.transaction_id,
+                expected=retirement,
+                expected_active=record,
+                authorize=authorize_retirement,
+            )
             await self._repair_reporter.async_clear_rollback_failure(record.transaction_id)
             return
         if record.phase is ProvisioningPhase.PENDING_CONFIG_COMMIT:
@@ -1969,9 +2255,13 @@ class PanelProvisioner:
             if lookup.state is TransactionLookupState.FLOW_PENDING:
                 return
             if lookup.state is TransactionLookupState.MATCHED and lookup.subentry_id is not None:
+                await self._async_assert_retained_not_deferred(record)
                 await self._journal.async_complete_commit(
                     record.transaction_id,
                     subentry_id=lookup.subentry_id,
+                    expected=retirement,
+                    expected_active=record,
+                    authorize=authorize_retirement,
                 )
                 await self._repair_reporter.async_clear_rollback_failure(record.transaction_id)
                 return
@@ -1980,8 +2270,8 @@ class PanelProvisioner:
         # Failures caused by flow-supplied access are shown in that flow; they must
         # not replace the background runner's diagnosis of the recorded access.
         record_failures = host is None and password is None
-        staged, snapshot = await self._async_recovery_artifacts(record, record_failures)
-        shell = await self._async_recovery_shell(record, host, password, record_failures)
+        staged, snapshot = await self._async_recovery_artifacts(record, record_failures, guard)
+        shell = await self._async_recovery_shell(record, host, password, record_failures, guard)
         observer: _HealthObserver | None = None
         primary: PanelProvisioningError | None = None
         cancellation: asyncio.CancelledError | None = None
@@ -1997,6 +2287,7 @@ class PanelProvisioner:
                 staged,
                 original_code=original_code,
                 password=password,
+                guard=guard,
             )
 
         try:
@@ -2008,9 +2299,18 @@ class PanelProvisioner:
                 raise
             except Exception as error:
                 raise PanelProvisioningError(recovery_connect_failure_code(error)) from None
+            if record_failures:
+                await self._async_assert_retained_not_deferred(record)
             if record.phase is ProvisioningPhase.STAGED:
                 await self._operations.cleanup_staged(shell, staged)
-                await self._journal.async_complete_cleanup(record.transaction_id)
+                if record_failures:
+                    await self._async_assert_retained_not_deferred(record)
+                await self._journal.async_complete_cleanup(
+                    record.transaction_id,
+                    expected=retirement,
+                    expected_active=record,
+                    authorize=authorize_retirement,
+                )
                 await self._repair_reporter.async_clear_rollback_failure(record.transaction_id)
             elif (
                 record.phase
@@ -2062,11 +2362,13 @@ class PanelProvisioner:
                                 record.transaction_id,
                                 ProvisioningPhase.VERIFYING,
                             )
+                            if guard:
+                                guard.active = record
                         lookup = await self._transaction_lookup(record.transaction_id)
                         if lookup.state is TransactionLookupState.FLOW_ABORTED_OR_ABSENT:
                             await rollback("flow_aborted")
                         else:
-                            await self._journal.async_transition(
+                            record = await self._journal.async_transition(
                                 record.transaction_id,
                                 ProvisioningPhase.PENDING_CONFIG_COMMIT,
                             )
@@ -2077,6 +2379,9 @@ class PanelProvisioner:
                                 await self._journal.async_complete_commit(
                                     record.transaction_id,
                                     subentry_id=lookup.subentry_id,
+                                    expected=retirement,
+                                    expected_active=record,
+                                    authorize=authorize_retirement,
                                 )
                                 await self._repair_reporter.async_clear_rollback_failure(
                                     record.transaction_id
@@ -2084,9 +2389,17 @@ class PanelProvisioner:
         except asyncio.CancelledError as error:
             cancellation = error
         except PanelProvisioningError as error:
-            primary = error
+            primary = (
+                PanelProvisioningError(shell.refusal_code)
+                if isinstance(shell, _GuardedShell) and shell.refusal_code
+                else error
+            )
         except Exception:
-            primary = PanelProvisioningError("recovery_failed")
+            primary = PanelProvisioningError(
+                shell.refusal_code
+                if isinstance(shell, _GuardedShell) and shell.refusal_code
+                else "recovery_failed"
+            )
 
         observer_outcome = await _settle_close(
             observer.async_close if observer is not None else None
@@ -2095,10 +2408,20 @@ class PanelProvisioner:
         if cancellation is not None:
             raise cancellation from None
         if primary is not None:
-            if not restore_started and record_failures:
+            if (
+                not restore_started
+                and record_failures
+                and not (isinstance(shell, _GuardedShell) and shell.refusal_code)
+                and primary.code
+                not in {
+                    "provisioning_recovery_required",
+                    "rollback_credentials_unavailable",
+                    "canary_manual_action_required",
+                }
+            ):
                 # Restore intent never became durable: record why, typed, so the
                 # operator sees an actionable code instead of last_error: null.
-                await self._async_record_recovery_failure(record, primary.code)
+                await self._async_record_recovery_failure(record, primary.code, guard)
             raise primary from None
         if observer_outcome.cancellation is not None:
             raise observer_outcome.cancellation from None
@@ -2108,7 +2431,7 @@ class PanelProvisioner:
             raise PanelProvisioningError("recovery_failed")
 
     async def _async_recovery_artifacts(
-        self, record: ProvisioningRecord, record_failures: bool
+        self, record: ProvisioningRecord, record_failures: bool, guard: _RecoveryGuard | None = None
     ) -> tuple[StagedRelease, PanelSnapshot]:
         """Rebuild the candidate and snapshot only from what the journal recorded.
 
@@ -2131,7 +2454,9 @@ class PanelProvisioner:
             snapshot = self._snapshot_from_stored(record.prior_snapshot)
         except (PanelProvisioningError, PanelOpError, ValueError, TypeError):
             if record_failures:
-                await self._async_record_recovery_failure(record, "recovery_artifact_invalid")
+                await self._async_record_recovery_failure(
+                    record, "recovery_artifact_invalid", guard
+                )
             raise PanelProvisioningError("recovery_artifact_invalid") from None
         return staged, snapshot
 
@@ -2141,10 +2466,15 @@ class PanelProvisioner:
         host: str | None,
         password: str | None,
         record_failures: bool,
+        guard: _RecoveryGuard | None = None,
     ) -> PanelShell:
         request = record.panel_request
+        if record_failures:
+            await self._async_assert_retained_not_deferred(record)
+            if guard:
+                await guard.check()
         try:
-            return self._shell_factory(
+            connected = self._shell_factory(
                 host if host is not None else request.host,
                 password if password is not None else request.root_password,
                 request.public_key,
@@ -2152,8 +2482,17 @@ class PanelProvisioner:
         except Exception as error:
             code = recovery_connect_failure_code(error)
             if record_failures:
-                await self._async_record_recovery_failure(record, code)
+                await self._async_record_recovery_failure(record, code, guard)
             raise PanelProvisioningError(code) from None
+        if guard is not None:
+            return _GuardedShell(connected, guard.check)
+        if record_failures and self._retained_deferred is not None:
+
+            async def check_recovery() -> None:
+                await self._async_assert_retained_not_deferred(record)
+
+            return _GuardedShell(connected, check_recovery)
+        return connected
 
     async def _async_finish_verified_restore(
         self, record: ProvisioningRecord, host: str, password: str
@@ -2192,13 +2531,19 @@ class PanelProvisioner:
         if primary is not None:
             raise primary from None
 
-    async def _async_record_recovery_failure(self, record: ProvisioningRecord, code: str) -> None:
+    async def _async_record_recovery_failure(
+        self, record: ProvisioningRecord, code: str, guard: _RecoveryGuard | None = None
+    ) -> None:
         """Best-effort durable typed error; never changes phase, baseline or journal."""
         if code not in PROVISIONING_ERROR_CODES:
             code = "recovery_failed"
         await _settle(
             self._journal.async_record_error(
-                record.transaction_id, StoredJournalError(stage="recovery", code=code)
+                record.transaction_id,
+                StoredJournalError(stage="recovery", code=code),
+                expected=guard.retained if guard else None,
+                expected_active=record,
+                authorize=guard.authorize if guard else None,
             )
         )
 
@@ -2286,17 +2631,42 @@ class PanelProvisioner:
         *,
         original_code: str,
         password: str | None = None,
+        guard: _RecoveryGuard | None = None,
     ) -> None:
         current = record
         if current.prior_snapshot.baseline is not None:
-            await self._journal.async_retained_state(current.transaction_id, "restore_requested")
-            await self._journal.async_begin_restore(
-                current.transaction_id,
-                password if password is not None else current.panel_request.root_password,
-            )
-            current = await self._journal.async_record_error(
-                current.transaction_id, StoredJournalError(stage="recovery", code=original_code)
-            )
+            access = password if password is not None else current.panel_request.root_password
+            error = StoredJournalError(stage="recovery", code=original_code)
+            if guard is None:
+                await self._journal.async_retained_state(
+                    current.transaction_id, "restore_requested"
+                )
+                await self._journal.async_begin_restore(current.transaction_id, access)
+                current = await self._journal.async_record_error(current.transaction_id, error)
+            else:
+                await self._journal.async_retained_state(
+                    current.transaction_id,
+                    "restore_requested",
+                    expected=guard.retained,
+                    expected_active=current,
+                    authorize=guard.authorize,
+                )
+                guard.retained = replace(guard.retained, state="restore_requested")
+                current = await self._journal.async_begin_restore(
+                    current.transaction_id,
+                    access,
+                    expected=guard.retained,
+                    expected_active=current,
+                    authorize=guard.authorize,
+                )
+                current = await self._journal.async_record_error(
+                    current.transaction_id,
+                    error,
+                    expected=guard.retained,
+                    expected_active=current,
+                    authorize=guard.authorize,
+                )
+                guard.active = current
         elif current.phase is not ProvisioningPhase.ROLLBACK_PENDING:
             current = await self._journal.async_transition(
                 current.transaction_id,
@@ -2309,19 +2679,39 @@ class PanelProvisioner:
         failure_code: str | None = None
         try:
             async with asyncio.timeout(RECOVERY_TIMEOUT_SECONDS):
-                await self._async_restore_verified(current, shell, snapshot, staged)
+                await self._async_restore_verified(current, shell, snapshot, staged, guard=guard)
         except asyncio.CancelledError:
             raise
         except TimeoutError:
             failure_code = "rollback_deadline_exceeded"
         except PanelHealthError:
             failure_code = "rollback_health_failed"
+        except PanelProvisioningError as error:
+            if error.code in {"provisioning_recovery_required", "rollback_credentials_unavailable"}:
+                raise
+            failure_code = "rollback_failed"
         except Exception:
+            if isinstance(shell, _GuardedShell) and shell.refusal_code is not None:
+                raise PanelProvisioningError(shell.refusal_code) from None
             failure_code = "rollback_failed"
         if failure_code is not None:
-            await self._journal.async_retained_state(current.transaction_id, "rollback_failed")
+            expected = guard.retained if guard else None
+            authorize = guard.authorize if guard else None
+            if expected is not None and expected.state == "restored":
+                raise PanelProvisioningError(failure_code)
+            await self._journal.async_retained_state(
+                current.transaction_id,
+                "rollback_failed",
+                expected=expected,
+                expected_active=current,
+                authorize=authorize,
+            )
             await self._journal.async_record_error(
-                current.transaction_id, StoredJournalError(stage="rollback", code=failure_code)
+                current.transaction_id,
+                StoredJournalError(stage="rollback", code=failure_code),
+                expected=replace(expected, state="rollback_failed") if expected else None,
+                expected_active=current,
+                authorize=authorize,
             )
             await _settle(
                 self._repair_reporter.async_report_rollback_failure(
@@ -2339,11 +2729,43 @@ class PanelProvisioner:
         shell: PanelShell,
         snapshot: PanelSnapshot,
         staged: StagedRelease,
+        *,
+        guard: _RecoveryGuard | None = None,
+        before_step: Callable[[], Awaitable[None]] | None = None,
+        mark_restored: Callable[[str | None], Awaitable[None]] | None = None,
+        complete_restore: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
-        await self._operations.rollback_snapshot(shell, snapshot, staged)
+        retirement = guard.retained if guard else None
+        authorize_retirement = guard.authorize if guard else None
+
+        if before_step is not None:
+            await _settle_action_step(
+                lambda: self._operations.rollback_snapshot(shell, snapshot, staged), before_step
+            )
+        else:
+            await self._operations.rollback_snapshot(shell, snapshot, staged)
         if snapshot.layout is PanelLayout.ABSENT:
-            await self._operations.cleanup_staged(shell, staged)
-            await self._journal.async_complete_absent_rollback(record.transaction_id)
+            if before_step is not None:
+                await _settle_action_step(
+                    lambda: self._operations.cleanup_staged(shell, staged), before_step
+                )
+            else:
+                await self._operations.cleanup_staged(shell, staged)
+            if mark_restored is not None and complete_restore is not None:
+                await mark_restored(None)
+                await complete_restore()
+            else:
+                if isinstance(shell, _GuardedShell):
+                    await shell._admit()
+                if retirement is None:
+                    await self._journal.async_complete_absent_rollback(record.transaction_id)
+                else:
+                    await self._journal.async_complete_absent_rollback(
+                        record.transaction_id,
+                        expected=retirement,
+                        expected_active=record,
+                        authorize=authorize_retirement,
+                    )
             return
         if snapshot.baseline is None or "bridge" not in snapshot.baseline.identities:
             raise PanelProvisioningError("baseline_incomplete")
@@ -2352,14 +2774,21 @@ class PanelProvisioner:
         observer = self._health_observer_factory(record.panel_request.slug)
         try:
             await observer.async_subscribe()
-            await self._operations.restart_restored(
-                shell,
-                snapshot,
-                deployment_id,
-                on_service_stopped=lambda: observer.mark_activation_started(
-                    identity.version, deployment_id
-                ),
-            )
+
+            def restart() -> Awaitable[None]:
+                return self._operations.restart_restored(
+                    shell,
+                    snapshot,
+                    deployment_id,
+                    on_service_stopped=lambda: observer.mark_activation_started(
+                        identity.version, deployment_id
+                    ),
+                )
+
+            if before_step is not None:
+                await _settle_action_step(restart, before_step)
+            else:
+                await restart()
             evidence = await observer.async_wait(identity.version, min(self._health_timeout, 90.0))
             verified = (
                 evidence.agent_version == identity.version
@@ -2369,11 +2798,41 @@ class PanelProvisioner:
             if not verified:
                 raise PanelHealthError("panel_health_version_mismatch")
             # Durable evidence precedes candidate cleanup and journal removal.
-            await self._journal.async_retained_state(
-                record.transaction_id, "restored", evidence=deployment_id
-            )
-            await self._operations.cleanup_staged(shell, staged)
-            await self._journal.async_complete_rollback(record.transaction_id, verified=verified)
+            if mark_restored is not None:
+                await mark_restored(deployment_id)
+            else:
+                if isinstance(shell, _GuardedShell):
+                    await shell._admit()
+                await self._journal.async_retained_state(
+                    record.transaction_id,
+                    "restored",
+                    evidence=deployment_id,
+                    expected=retirement,
+                    expected_active=record,
+                    authorize=authorize_retirement,
+                )
+                if guard is not None and retirement is not None:
+                    guard.retained = retirement = replace(
+                        retirement, state="restored", recovery_deployment_id=deployment_id
+                    )
+            if before_step is not None:
+                await _settle_action_step(
+                    lambda: self._operations.cleanup_staged(shell, staged), before_step
+                )
+            else:
+                await self._operations.cleanup_staged(shell, staged)
+            if complete_restore is not None:
+                await complete_restore()
+            else:
+                if isinstance(shell, _GuardedShell):
+                    await shell._admit()
+                await self._journal.async_complete_rollback(
+                    record.transaction_id,
+                    verified=verified,
+                    expected=retirement,
+                    expected_active=record,
+                    authorize=authorize_retirement,
+                )
         finally:
             await _settle_close(observer.async_close)
 
@@ -2383,32 +2842,273 @@ class PanelProvisioner:
             raise PanelProvisioningError("rollback_credentials_unavailable")
         return password
 
-    async def async_rollback(self, transaction_id: UUID) -> None:
+    async def async_rollback(
+        self,
+        transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        authorize: Callable[[], None] | None = None,
+    ) -> None:
         """Persist operator intent before asking the existing runner to execute it."""
         async with self._lock:
             current = await self._journal.async_load()
+            if (
+                current is not None
+                and current.last_error is not None
+                and current.last_error.code == "canary_manual_action_required"
+            ):
+                raise PanelProvisioningError("canary_manual_action_required")
             if current is not None and current.transaction_id != transaction_id:
                 raise PanelProvisioningError("provisioning_recovery_required")
             retained = await self._journal.async_retained(transaction_id)
             if retained is None:
                 raise PanelProvisioningError("baseline_incomplete")
+            if expected is not None and retained != expected:
+                raise PanelProvisioningError("canary_record_changed")
+            check = self._retained_authorizer(retained, authorize)
+            check()
             password = await self._resolve_credential(retained.record.panel_request)
-            await self._journal.async_retained_state(transaction_id, "restore_requested")
-            await self._journal.async_begin_restore(transaction_id, password)
-        await self.async_recover()
+            await self._journal.async_retained_state(
+                transaction_id,
+                "restore_requested",
+                expected=retained,
+                expected_active=current,
+                authorize=check,
+            )
+            requested = replace(retained, state="restore_requested")
+            active = await self._journal.async_begin_restore(
+                transaction_id,
+                password,
+                expected=requested,
+                expected_active=current,
+                authorize=check,
+            )
 
-    async def async_finalize(self, transaction_id: UUID) -> None:
+            # Keep the slot and execute only the named transaction. Other repairs are independent.
+            async def recover_named() -> None:
+                async with asyncio.timeout(RECOVERY_TIMEOUT_SECONDS):
+                    await self._async_recover_record(
+                        active, _noop_progress, owner_check=check, expected=requested
+                    )
+
+            outcome = await _settle(recover_named())
+            if outcome.cancellation is not None:
+                raise outcome.cancellation from None
+            if isinstance(outcome.error, PanelProvisioningError):
+                raise outcome.error
+            if isinstance(outcome.error, TimeoutError):
+                raise PanelProvisioningError("rollback_deadline_exceeded")
+            if outcome.error is not None:
+                raise PanelProvisioningError("recovery_failed")
+
+    async def async_canary_at_address(
+        self,
+        operation: str,
+        retained: RetainedRollback,
+        host: str,
+        password: str,
+        authorize: Callable[[], None],
+    ) -> None:
+        """Run one explicit action at a fresh address without retargeting its record."""
+        expected = retained
+        active: ProvisioningRecord | None = None
+        transaction = retained.record.transaction_id
+        caller = asyncio.current_task()
+        cancellation_count = caller.cancelling() if caller is not None else 0
+        guarded: _GuardedShell | None = None
+
+        def action_authorize() -> None:
+            if caller is not None and caller.cancelling() > cancellation_count:
+                raise asyncio.CancelledError
+            authorize()
+
+        async def check() -> None:
+            row = await self._journal.async_retained(transaction)
+            if row != expected:
+                raise PanelProvisioningError("canary_record_changed")
+            await self._journal.async_assert_action(expected, active, action_authorize)
+
+        async def mark(state: str, evidence: str | None = None) -> None:
+            nonlocal expected
+            await check()
+            await self._journal.async_retained_state(
+                transaction,
+                state,
+                evidence=evidence,
+                expected=expected,
+                expected_active=active,
+                authorize=action_authorize,
+            )
+            expected = replace(
+                expected,
+                state=state,
+                recovery_deployment_id=evidence or expected.recovery_deployment_id,
+            )
+
+        async def mark_restored(evidence: str | None) -> None:
+            await mark("restored", evidence)
+
+        async def complete_restore() -> None:
+            nonlocal active
+            await check()
+            if expected.record.prior_snapshot.layout is StoredPanelLayout.ABSENT:
+                await self._journal.async_complete_absent_rollback(
+                    transaction,
+                    expected=expected,
+                    expected_active=active,
+                    authorize=action_authorize,
+                )
+            else:
+                await self._journal.async_complete_rollback(
+                    transaction,
+                    verified=True,
+                    expected=expected,
+                    expected_active=active,
+                    authorize=action_authorize,
+                )
+            active = None
+
+        async def run() -> None:
+            nonlocal active, expected, guarded
+            async with asyncio.timeout(RECOVERY_TIMEOUT_SECONDS):
+                # A cached journal read may complete without yielding to an expired deadline.
+                await asyncio.sleep(0)
+                if operation == "rollback":
+                    active = await self._journal.async_load()
+                    if active is not None and not retained.matches_manual_restore(active):
+                        raise PanelProvisioningError("canary_record_changed")
+                await check()
+                snapshot = retained.record.prior_snapshot
+                if not _allows_address_action(retained, operation, resuming=active is not None):
+                    raise PanelProvisioningError("canary_action_unavailable")
+                try:
+                    proven = await self._identity_fetcher(host)
+                except Exception as error:
+                    raise PanelProvisioningError(recovery_connect_failure_code(error)) from None
+                if proven != HostIdentity(
+                    retained.record.panel_request.public_key,
+                    retained.record.panel_request.fingerprint,
+                ):
+                    raise PanelProvisioningError("panel_identity_mismatch")
+                await check()
+                guarded = _GuardedShell(
+                    self._shell_factory(host, password, proven.public_key), check
+                )
+                shell = guarded
+                try:
+                    if shell.pinned_host_key() != proven.public_key:
+                        raise PanelProvisioningError("panel_identity_mismatch")
+                    await check()
+                    try:
+                        await shell.connect()
+                    except Exception as error:
+                        raise PanelProvisioningError(recovery_connect_failure_code(error)) from None
+                    await check()
+                    if operation == "finalize":
+                        await _settle_action_step(
+                            lambda: self._operations.finalize_baseline(
+                                shell, self._snapshot_from_stored(snapshot)
+                            ),
+                            check,
+                        )
+                        await check()
+                        await self._journal.async_remove_retained(
+                            transaction,
+                            expected=expected,
+                            expected_active=active,
+                            authorize=action_authorize,
+                        )
+                    else:
+                        staged, restored_snapshot = await self._async_recovery_artifacts(
+                            retained.record, False
+                        )
+                        await _settle_action_step(
+                            lambda: self._operations.verify_baseline(shell, restored_snapshot),
+                            check,
+                        )
+                        await check()
+                        if active is None:
+                            active = await self._journal.async_begin_restore(
+                                transaction,
+                                password,
+                                expected=expected,
+                                authorize=action_authorize,
+                                manual_action=True,
+                            )
+                            expected = replace(expected, state="restore_requested")
+                        elif expected.state == "soak":
+                            # Interrupted between the manual marker and retained intent.
+                            await mark("restore_requested")
+                        elif expected.state == "restored":
+                            # Never restart a verified predecessor. Absent restores and
+                            # rolled_back records already completed candidate cleanup.
+                            if (
+                                snapshot.layout is not StoredPanelLayout.ABSENT
+                                and active.phase is ProvisioningPhase.ROLLBACK_PENDING
+                            ):
+                                await _settle_action_step(
+                                    lambda: self._operations.cleanup_staged(shell, staged),
+                                    check,
+                                )
+                            await complete_restore()
+                            return
+                        await self._async_restore_verified(
+                            active,
+                            shell,
+                            restored_snapshot,
+                            staged,
+                            before_step=check,
+                            mark_restored=mark_restored,
+                            complete_restore=complete_restore,
+                        )
+                finally:
+                    closed = await _settle_close(shell.close)
+                    if closed.error is not None:
+                        raise PanelProvisioningError("cleanup_failed") from None
+                    if closed.cancellation is not None:
+                        raise closed.cancellation from None
+
+        async with self._async_install_lock(fail_fast=True):
+            try:
+                await run()
+            except Exception as error:
+                if guarded is not None and guarded.refusal_code is not None:
+                    raise PanelProvisioningError(guarded.refusal_code) from None
+                if isinstance(error, TimeoutError):
+                    raise PanelProvisioningError("rollback_deadline_exceeded") from None
+                if isinstance(error, ProvisioningJournalError):
+                    raise PanelProvisioningError("canary_record_changed") from None
+                if isinstance(error, PanelProvisioningError):
+                    raise
+                raise PanelProvisioningError("recovery_failed") from None
+
+    async def async_finalize(
+        self,
+        transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        authorize: Callable[[], None] | None = None,
+    ) -> None:
         """Explicit intentional loss of the rollback guarantee, with durable intent."""
         async with self._lock:
             if await self._journal.async_load() is not None:
                 raise PanelProvisioningError("provisioning_recovery_required")
             retained = await self._journal.async_retained(transaction_id)
+            if expected is not None and retained != expected:
+                raise PanelProvisioningError("canary_record_changed")
             if retained is None:
                 return
             if retained.finalization_origin == "ownerless_restored":
                 raise PanelProvisioningError("ownerless_finalize_reauthentication_required")
-            await self._journal.async_retained_state(transaction_id, "finalizing")
-            await self._async_finalize(retained)
+            check = self._retained_authorizer(retained, authorize)
+            await self._journal.async_retained_state(
+                transaction_id,
+                "finalizing",
+                expected=retained,
+                expected_active=None,
+                authorize=check,
+            )
+            await self._async_finalize(replace(retained, state="finalizing"), owner_check=check)
 
     async def _async_assert_ownerless(self, expected: RetainedRollback) -> None:
         current = await self._journal.async_retained(expected.record.transaction_id)
@@ -2573,10 +3273,22 @@ class PanelProvisioner:
         await self._journal.async_remove_retained(marked.record.transaction_id)
         await self._repair_reporter.async_clear_rollback_failure(marked.record.transaction_id)
 
-    async def _async_finalize(self, retained: RetainedRollback) -> None:
+    async def _async_finalize(
+        self, retained: RetainedRollback, *, owner_check: Callable[[], None] | None = None
+    ) -> None:
+        authorize = self._retained_authorizer(retained, owner_check)
+        authorize()
         request = retained.record.panel_request
         password = await self._resolve_credential(request)
-        shell = self._shell_factory(request.host, password, request.public_key)
+
+        async def check_finalization() -> None:
+            await self._journal.async_assert_action(retained, None, authorize)
+
+        await check_finalization()
+        shell = _GuardedShell(
+            self._shell_factory(request.host, password, request.public_key),
+            check_finalization,
+        )
         try:
             if shell.pinned_host_key() != request.public_key:
                 raise PanelProvisioningError("panel_authentication_failed")
@@ -2584,7 +3296,17 @@ class PanelProvisioner:
             await self._operations.finalize_baseline(
                 shell, self._snapshot_from_stored(retained.record.prior_snapshot)
             )
-            await self._journal.async_remove_retained(retained.record.transaction_id)
+            await shell._admit()
+            await self._journal.async_remove_retained(
+                retained.record.transaction_id,
+                expected=retained,
+                expected_active=None,
+                authorize=authorize,
+            )
+        except Exception:
+            if shell.refusal_code is not None:
+                raise PanelProvisioningError(shell.refusal_code) from None
+            raise
         finally:
             await _settle_close(shell.close)
 
@@ -2593,6 +3315,69 @@ class PanelProvisioner:
         if not _is_uuid4(candidate):
             raise PanelProvisioningError("invalid_provisioning_dependency")
         return candidate
+
+
+def _allows_address_action(retained: RetainedRollback, operation: str, *, resuming: bool) -> bool:
+    """Validate the retained state and evidence before probing a changed address."""
+    record = retained.record
+    snapshot = record.prior_snapshot
+    baseline = snapshot.baseline
+    if (
+        record.phase is not ProvisioningPhase.STAGED
+        or record.operation
+        not in {
+            ProvisioningOperation.INSTALL,
+            ProvisioningOperation.UPGRADE,
+            ProvisioningOperation.UPDATE,
+        }
+        or retained.finalization_origin is not None
+        or baseline is None
+    ):
+        return False
+
+    evidence = retained.recovery_deployment_id
+    if snapshot.layout is StoredPanelLayout.ABSENT:
+        if baseline.identities or evidence is not None:
+            return False
+    else:
+        bridge = baseline.identities.get("bridge")
+        if bridge is None or (evidence is not None and evidence == bridge.deployment_id):
+            return False
+        if retained.state == "restored" and evidence is None:
+            return False
+    if retained.state in {"soak", "restore_requested"} and evidence is not None:
+        return False
+
+    if operation == "finalize":
+        return (
+            not resuming
+            and retained.state in {"soak", "restored", "finalizing"}
+            and not retained.ownerless_finalization_allowed
+        )
+    if operation == "rollback":
+        return retained.state == "soak" or (
+            resuming and retained.state in {"restore_requested", "restored"}
+        )
+    return False
+
+
+async def _settle_action_step(
+    operation: Callable[[], Awaitable[None]], before_step: Callable[[], Awaitable[None]]
+) -> None:
+    """Settle a dispatched action, then stop before any later cleanup on cancellation."""
+
+    async def invoke() -> None:
+        await before_step()
+        await operation()
+
+    task = asyncio.create_task(invoke())
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Initiate termination once, then let the helper fence its process before unlock.
+        task.cancel()
+        await _settle(task)
+        raise
 
 
 async def _settle(operation: Awaitable[Any]) -> _Settlement:

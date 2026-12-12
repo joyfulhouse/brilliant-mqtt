@@ -24,6 +24,7 @@ from homeassistant.util import json as json_util
 from . import panel_ops
 from .broker import BrokerKind, BrokerProfile
 from .broker_validation import BrokerValidator
+from .canary_actions import async_defer_address_action, bind_recovery_owner
 from .const import (
     CONF_ALLOW_AARCH64,
     CONF_BROKER_KIND,
@@ -88,6 +89,7 @@ from .panel_provisioner import (
 from .plugin_catalog import configured_plugin_catalog
 from .provisioning_journal import (
     ProvisioningJournal,
+    ProvisioningJournalError,
     ProvisioningOperation,
     ProvisioningPhase,
     ProvisioningRecord,
@@ -770,6 +772,8 @@ def _build_panel_provisioner(
         recovery_authorizer=recovery_authorizer
         or partial(_async_authorize_recorded_recovery, hass),
         retained_owner_exists=partial(_async_retained_owner_exists, hass),
+        retained_deferred=partial(async_defer_address_action, hass),
+        bind_owner=partial(bind_recovery_owner, hass),
         transaction_lookup=partial(_async_transaction_lookup, hass),
         repair_reporter=_ProvisioningRepairReporter(hass),
     )
@@ -828,6 +832,7 @@ def _get_recovery_provisioner(
     *,
     removed_entry: ConfigEntry[Any] | None = None,
     expected_record: ProvisioningRecord | None = None,
+    expected_identity: HostIdentity | None = None,
 ) -> PanelProvisioner:
     """Build recovery-only orchestration; fresh installation stays unavailable."""
 
@@ -836,6 +841,10 @@ def _get_recovery_provisioner(
         raise RuntimeError("recovery_only_provisioner")
 
     if removed_entry is None and expected_record is None:
+        if expected_identity is not None:
+            return _build_panel_provisioner(
+                hass, partial(async_verify_host_identity, expected=expected_identity)
+            )
         return _build_panel_provisioner(hass, recovery_only_identity_fetcher)
     if removed_entry is None or expected_record is None:
         raise ValueError("removed_recovery_authority_incomplete")
@@ -1279,18 +1288,48 @@ class FleetManager:
     async def _async_background_recovery(
         self,
         record: ProvisioningRecord,
+        finalization: RetainedRollback | None = None,
+        owner_check: Callable[[], None] | None = None,
     ) -> None:
         """Settle one orphan journal without holding healthy panel runtime offline."""
         reporter = _ProvisioningRepairReporter(self.hass)
         try:
-            await _get_recovery_provisioner(self.hass).async_recover(
-                expected_record=record,
-                authorize=self._async_authorize_background_recovery,
-            )
+            provisioner = _get_recovery_provisioner(self.hass)
+            if finalization is None:
+                completed = await provisioner.async_recover(
+                    expected_record=record,
+                    authorize=self._async_authorize_background_recovery,
+                )
+            else:
+                completed = await provisioner.async_recover(
+                    expected_record=record,
+                    finalization=finalization,
+                    owner_check=owner_check,
+                )
+            if completed is False:
+                row = await ProvisioningJournal(self.hass).async_retained(record.transaction_id)
+                if row is not None:
+                    async_defer_address_action(self.hass, row)
+                return
             remaining = await ProvisioningJournal(self.hass).async_load()
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            if isinstance(error, PanelProvisioningError) and error.code in {
+                "provisioning_recovery_required",
+                "rollback_credentials_unavailable",
+                "canary_manual_action_required",
+            }:
+                try:
+                    retained = await ProvisioningJournal(self.hass).async_retained(
+                        record.transaction_id
+                    )
+                    if retained is not None and async_defer_address_action(
+                        self.hass, retained, required=error.code == "canary_manual_action_required"
+                    ):
+                        return
+                except Exception:
+                    pass
             await reporter.async_report_rollback_failure(
                 record.transaction_id,
                 original_code="restart_recovery",
@@ -1328,6 +1367,7 @@ class FleetManager:
     def _async_schedule_background_recovery(
         self,
         record: ProvisioningRecord,
+        finalization: RetainedRollback | None = None,
     ) -> None:
         """Create at most one recovery task for this runtime generation."""
         if (
@@ -1339,7 +1379,11 @@ class FleetManager:
         self._recovery_transaction_id = record.transaction_id
         self._recovery_task = self.entry.async_create_background_task(
             self.hass,
-            self._async_background_recovery(record),
+            self._async_background_recovery(
+                record,
+                finalization,
+                bind_recovery_owner(self.hass, record) if finalization else None,
+            ),
             "brilliant-mqtt-provisioning-recovery",
         )
 
@@ -1347,27 +1391,69 @@ class FleetManager:
         """Bind cheap handoffs now and schedule orphan network recovery separately."""
         self._pending_handoff = None
         journal = ProvisioningJournal(self.hass)
+        deferred: set[UUID] = set()
         try:
             record = await journal.async_load()
             for retained in await journal.async_retained_records():
+                manual = (
+                    record is not None
+                    and record.transaction_id == retained.record.transaction_id
+                    and record.last_error is not None
+                    and record.last_error.code == "canary_manual_action_required"
+                )
+                if async_defer_address_action(self.hass, retained, required=manual):
+                    deferred.add(retained.record.transaction_id)
+                    continue
                 password = retained.compensation_password(record)
                 if retained.state == "restore_requested" and (
                     record is None or password is not None
                 ):
+                    owner_check = bind_recovery_owner(self.hass, retained.record)
                     if password is None:
                         password = await _async_rollback_credential(
                             self.hass, retained.record.panel_request
                         )
                     if password is None:
                         raise EntryDataError("rollback_credentials_unavailable")
-                    await journal.async_begin_restore(retained.record.transaction_id, password)
+
+                    def authorize_restore(
+                        expected: RetainedRollback = retained,
+                        check: Callable[[], None] = owner_check,
+                    ) -> None:
+                        if async_defer_address_action(self.hass, expected):
+                            raise PanelProvisioningError("rollback_credentials_unavailable")
+                        check()
+
+                    try:
+                        await journal.async_begin_restore(
+                            retained.record.transaction_id,
+                            password,
+                            expected=retained,
+                            expected_active=record,
+                            authorize=authorize_restore,
+                        )
+                    except ProvisioningJournalError as error:
+                        if error.code != "journal_transaction_mismatch":
+                            raise
+                        record = await journal.async_load()
+                        async_defer_address_action(self.hass, retained, required=True)
+                        deferred.add(retained.record.transaction_id)
+                        continue
+                    except PanelProvisioningError as error:
+                        if error.code not in {
+                            "rollback_credentials_unavailable",
+                            "provisioning_recovery_required",
+                        }:
+                            raise
+                        deferred.add(retained.record.transaction_id)
+                        continue
                     record = await journal.async_load()
                 elif (
                     retained.state == "finalizing"
                     and retained.finalization_origin is None
                     and record is None
                 ):
-                    self._async_schedule_background_recovery(retained.record)
+                    self._async_schedule_background_recovery(retained.record, retained)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1380,6 +1466,9 @@ class FleetManager:
             await self._async_persist_parent_normalization(None)
             return
 
+        if record.transaction_id in deferred:
+            return
+
         if record.operation is ProvisioningOperation.ONBOARDING_ROLLBACK:
             compensation = await journal.async_retained(record.transaction_id)
             if compensation is None or compensation.compensation_password(record) is None:
@@ -1388,6 +1477,14 @@ class FleetManager:
             return
 
         if record.operation is ProvisioningOperation.ROLLBACK:
+            rollback_retained = await journal.async_retained(record.transaction_id)
+            manual = (
+                record.last_error is not None
+                and record.last_error.code == "canary_manual_action_required"
+            )
+            if rollback_retained is not None and manual:
+                async_defer_address_action(self.hass, rollback_retained, required=True)
+                return
             if await _async_rollback_credential(self.hass, record.panel_request) is None:
                 raise EntryDataError("rollback_credentials_unavailable")
             self._async_schedule_background_recovery(record)
