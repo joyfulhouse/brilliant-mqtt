@@ -1,0 +1,71 @@
+# HA Kiosk lifecycle boundary (#237 / #239)
+
+**Offline implementation, no approved panel.** The HA `KioskAdapter` has an
+empty rollout table. The local `KioskHelper` requires a separately reviewed
+firmware implementation, release inventory and independent service launcher.
+There is no such production profile or launcher here. Never run upstream
+`ha-kiosk-setup` as a substitute. See [release evidence](ha-kiosk-evidence.md)
+and the [stock replacement design](component-plugins.md).
+
+## Division of authority
+
+- The HA plugin manager owns explicit per-panel consent, pinned SSH identity,
+  catalog and revocation checks, verified staging, admission and the outer
+  transaction journal. `KioskAdapter(shell)` implements `probe(panel_id)` and
+  `apply(request, tree)`. A panel slug must match a compiled `Review` with
+  the helper digest, architecture, firmware and allowed manifest digests.
+  Revoking activation must retain the helper pin for stock handback.
+- A future reviewed launcher at `/var/lib/brilliant-plugin-recovery/system/kiosk`
+  must bind the **entire** helper and profile, not import writable bridge or
+  kiosk code. `KioskService.dispatch` serves `probe`, `prepare UUID`,
+  `submit UUID`, `result UUID` and a separately supervised `serve` process.
+  The private recovery root (not the plugin tree) owns the journal, spool and
+  lock. `serve` must be running before enrollment and independently restarted
+  on failure. No install command runs inside the SSH session.
+- A panel-local release review is keyed by panel, firmware and manifest hash.
+  It fixes the artifact digest, version and exact file names, lengths and
+  digests. Both uploaded and immutable staged trees are checked. The profile
+  owns executable modes, sealing, no-actuation self-test, bounded staging and
+  retention of the preceding release/config. Only a mediated build is eligible:
+  no raw bus socket, microphone/camera, direct MQTT, credential or HA access.
+  Do not grant based on self-reported kiosk JSON, discovery or availability.
+
+## Required firmware behavior
+
+The trusted firmware implementation must measure every `Evidence` field,
+enforce bounded operations and verify the exact UI unit, respawn policy,
+working rescue and offline wired control before takeover. `StockImage` carries
+private canonical persistent and boot-local snapshots, route map and core
+PIDs. An inactive or masked stock UI is ineligible for this fallback profile.
+The independent rescue owner must be able to restore the image, not simply
+enable the service. Same-boot restore requires exact snapshot equality;
+reboot uses persistent policy only. A different firmware profile fences the
+candidate and requires repair, never replay of old system files.
+
+`fence(generation)` withdraws screen state, commands and retained discovery
+before either transfer. `route_kiosk(generation)` commits screen-only routing
+after probation. `route_stock(routes, generation)` restores native routing
+after verified handback and returns false for outstanding retained cleanup.
+These operations must reject stale epochs and leave loads, power, motion and
+the protected bus untouched. Broker loss must not delay local stock recovery.
+The watchdog must independently revoke access if the worker or its health
+sampling stalls; the worker alarm is not a substitute for that watchdog.
+
+Activation failure, interrupted handoff, revoked release or missing local
+readiness leads to one fenced stock recovery, never automatic reinstall.
+Explicit rollback requires a reviewed prior release. Disable retains the
+installation. Remove and purge verify stock first, then require evidence that
+both secret copies, releases and retained topics are gone; purge additionally
+requires preferences removal. Cleanup debt blocks activation across restarts.
+Missing results, mismatched transaction identity or a failed restoration are
+not success. Keep the private recovery journal and require repair.
+
+## Offline checks
+
+```sh
+uv run --offline --frozen pytest tests/test_kiosk_helper.py tests/test_check_kiosk_release.py
+uv run --offline --frozen --project ha --python 3.14 pytest -c ha/pyproject.toml ha/tests/test_kiosk_adapter.py ha/tests/test_kiosk_status.py
+```
+
+These tests simulate the firmware boundary and SSH transport. They do not
+qualify hardware, the real watchdog, broker outage timing or real OTA survival.
