@@ -238,8 +238,12 @@ class ScreenHandoff:
                 for owner in ("stock", "kiosk"):
                     await self._mqtt.publish(self._topic(key, owner), "", retain=True, qos=1)
             await self._mqtt.publish(f"{self._root}/state", "", retain=True, qos=1)
-            for pid, saved in self._bindings.items():
-                device = self._devices.get(pid, saved)
+            for pid in self._bindings:
+                # The saved inventory is a binding, never a state observation:
+                # before the first read there is no live state to project.
+                device = self._devices.get(pid)
+                if device is None:
+                    continue
                 if not self._matches(device):
                     raise ValueError("changed screen binding")
                 await self._native_state(device, stock=False, force=True)
@@ -359,9 +363,11 @@ class ScreenHandoff:
             if owner == "kiosk" and key not in self._observed:
                 continue
             pid = entity.peripheral_id
+            current = self._devices.get(pid)
             if owner == "stock" and (
-                not self._matches(self._devices[pid])
-                or entity.command_var not in self._devices[pid].variables
+                current is None
+                or not self._matches(current)
+                or entity.command_var not in current.variables
             ):
                 raise ValueError("missing native screen variable")
             topic = self._topic(key, owner)
@@ -382,12 +388,17 @@ class ScreenHandoff:
         return commands
 
     async def reconcile(self, sw_version: str | None) -> None:
+        """Repair the committed routes; any mismatch closes them, never the bridge."""
         async with self._lock:
             self._sw_version = sw_version
             owner = self.owner
             if owner:
                 generation = self._generation
-                if not await self._install(owner, generation) and generation == self._generation:
+                try:
+                    installed = await self._install(owner, generation)
+                except Exception:
+                    installed = {}
+                if not installed and generation == self._generation:
                     self._revoke()
 
     async def _on_message(self, topic: str, payload: str, retained: bool) -> None:

@@ -392,3 +392,32 @@ async def test_fence_drains_detached_native_command_and_rejects_queued_replay() 
     assert not rig.bus.commands
     await rig.mqtt.inject(NATIVE, f"2:{STAMP}:ON")
     assert rig.bus.commands == [("panel", "hw", [VarSet("screen_on", "1")])]
+
+
+async def test_changed_native_inventory_on_reconcile_fails_closed_without_breaking_bridge() -> None:
+    rig = Rig()
+    await rig.start()
+    variables = {key: value for key, value in HW.variables.items() if key != "screen_brightness"}
+    rig.bus.set_devices([replace(HW, variables=variables), *DEVICES[1:]])
+    await rig.bridge.reconcile()
+    assert rig.screen.owner is None
+    await rig.mqtt.inject(NATIVE, f"1:{STAMP}:OFF")
+    await rig.mqtt.inject(f"{ROOT}/lamp/set", '{"state":"ON"}')
+    assert [row[1] for row in rig.bus.commands] == ["lamp"]
+    rig.bus.set_devices(list(DEVICES))
+    await rig.bridge.reconcile()
+    assert await rig.screen.fence(2)
+    assert await rig.screen.route_stock(2)
+
+
+async def test_fence_before_first_reconcile_never_publishes_saved_inventory_as_state() -> None:
+    rig = Rig()
+    live = replace(HW, variables={**HW.variables, "muted": Variable("muted", "1", True)})
+    rig.bus.set_devices([live, *DEVICES[1:]])
+    assert await rig.screen.fence(1)
+    assert f"{ROOT}/hw/state" not in rig.mqtt.retained
+    await rig.bridge.reconcile()
+    assert rig.mqtt.state("hw")["muted"] is True and "screen_on" not in rig.mqtt.state("hw")
+    assert await rig.screen.fence(2)
+    assert await rig.screen.route_stock(2)
+    assert rig.mqtt.state("hw")["muted"] is True and rig.mqtt.state("hw")["screen_on"] is True
