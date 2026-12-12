@@ -2,6 +2,8 @@
 
 import socket
 import struct
+import threading
+import time
 import zlib
 from pathlib import Path
 from typing import Any
@@ -9,7 +11,7 @@ from typing import Any
 import pytest
 
 from tools.build_kiosk_client import bundle
-from tools.kiosk_renderer import INPUT, Assignment, Renderer, frame
+from tools.kiosk_renderer import INPUT, Assignment, Renderer, bounded, frame
 
 
 def assignment() -> dict[str, Any]:
@@ -26,6 +28,10 @@ def assignment() -> dict[str, Any]:
         "/config/0",
         "//other/a",
         "/lovelace/x/y",
+        "/developer-tools/action",
+        "/developer-tools/yaml",
+        "/media-browser/browser",
+        "/shopping-list",
         "/lovelace/x?key=1",
         "/lovelace/%2f",
         "/lovelace/../",
@@ -98,3 +104,32 @@ def test_bundle_reproducible_without_cache_or_unreviewed_files(tmp_path: Path) -
     assert first == bundle(client)[0]
     assert inventory["size_bytes"] == len(first)
     assert [item["mode"] for item in inventory["files"]] == [0o755, 0o644, 0o644]
+
+
+def test_blocked_browser_call_closes_stream_and_abandons() -> None:
+    left, right = socket.socketpair()
+    abandoned = threading.Event()
+    release = threading.Event()
+    with left, right:
+        started = time.monotonic()
+        result = threading.Thread(
+            target=bounded, args=(0.05, left, release.wait, abandoned.set), daemon=True
+        )
+        result.start()
+        assert abandoned.wait(2)
+        assert time.monotonic() - started < 1
+        right.settimeout(1)
+        assert right.recv(1) == b""
+        release.set()
+        result.join(2)
+
+
+def test_prompt_browser_call_keeps_stream() -> None:
+    left, right = socket.socketpair()
+    abandoned = threading.Event()
+    with left, right:
+        assert bounded(1, left, lambda: 7, abandoned.set) == 7
+        time.sleep(0.05)
+        assert not abandoned.is_set()
+        left.sendall(b"x")
+        assert right.recv(1) == b"x"
