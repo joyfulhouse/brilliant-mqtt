@@ -9,6 +9,7 @@ import sys
 import zipfile
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -17,7 +18,7 @@ from brilliant_kiosk_recovery.helper import Firmware, KioskError
 from brilliant_kiosk_recovery.launcher import qualify
 from brilliant_kiosk_recovery.launcher_build import assemble, verify
 from brilliant_kiosk_recovery.launcher_supervision import Rescue, SupervisedHelper, _lock
-from tests.test_kiosk_helper import BASELINE, FIRST, RELEASES, Clock, Panel, Rig
+from tests.test_kiosk_helper import BASELINE, FIRST, IDENTITY, RELEASES, Clock, Panel, Rig
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy/kiosk"
 EXAMPLE = (DEPLOY / "office-abi.example.json").read_bytes()
@@ -257,3 +258,51 @@ def test_lease_cannot_extend_absolute_handoff_deadline(sim: Supervision) -> None
     launcher_supervision._publish(sim.runtime / "lease-1", sim.rescue.token, sim.now + 5.0)
     assert not sim.rescue.tick()
     assert sim.rig.panel.stock == BASELINE
+
+
+def test_reboot_handback_is_observed_not_rescued(
+    sim: Supervision, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim.install()
+    sim.rig.run("disable")
+    for item in sim.runtime.iterdir():
+        item.unlink()
+    sim.rig.panel.live = replace(IDENTITY, boot_id=str(uuid4()))
+    sim.rescue = Rescue(sim.rig.root, sim.runtime, sim.guard)
+    assert sim.rescue.tick()
+    sim.worker = SupervisedHelper(sim.rig.root, sim.runtime, sim.rig.panel)
+    sim.worker.check_admission()
+    observed: list[bool] = []
+    persistent = sim.rig.panel.restore_persistent
+
+    def concurrent_poll(value: str) -> None:
+        assert sim.worker.read().phase == "restoring"
+        observed.append(sim.rescue.tick())
+        persistent(value)
+
+    monkeypatch.setattr(sim.rig.panel, "restore_persistent", concurrent_poll)
+    sim.worker.monitor(interrupted=True)
+    assert observed == [True] and sim.worker.read().phase == "stock"
+    assert sim.rescue.tick() and not sim.guard.events and not sim.rescue.repair.exists()
+
+
+@pytest.mark.parametrize("history", ["never_installed", "disabled"])
+def test_unready_stock_without_kiosk_ownership_only_withholds_admission(
+    sim: Supervision, history: str
+) -> None:
+    if history == "disabled":
+        sim.install()
+        sim.rig.run("disable")
+    sim.rescue.tick()
+    stock = sim.rig.panel.stock
+    sim.rig.panel.stock = replace(stock, active=False)
+    assert sim.rescue.tick() and not (sim.runtime / "ready").exists()
+    with pytest.raises(FileNotFoundError):
+        sim.worker.check_admission()
+    sim.rig.panel.stock = stock
+    assert sim.rescue.tick() and (sim.runtime / "ready").exists()
+    assert not sim.guard.events and not sim.rescue.repair.exists()
+    sim.rig.panel.running = True
+    with pytest.raises(KioskError):
+        sim.rescue.tick()
+    assert sim.rescue.repair.read_text() == "operator_repair_required\n"

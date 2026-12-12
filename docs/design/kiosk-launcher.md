@@ -59,7 +59,10 @@ restorability before acknowledging a handoff. No acknowledgement means no
 stock stop. Only successful worker health observations renew active ownership.
 The rescue loop checks every 250 ms; fresh lease records cannot move the
 absolute handoff deadline. A missing rescue heartbeat prevents admission but
-must not prevent the worker's own stock recovery.
+must not prevent the worker's own stock recovery. While nothing is owned, an
+unready stock UI (boot or its own restart) only withdraws admission; it is not
+a rescue or repair. A handback after reboot or OTA still names the previous
+identity, so rescue matches it by panel and lease binding, not the live boot.
 
 Expiry, worker loss, journal damage or a new rescue generation invalidates
 ownership. Rescue denies device access, records a persistent attempt, asks the

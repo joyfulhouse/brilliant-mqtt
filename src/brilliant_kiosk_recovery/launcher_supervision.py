@@ -166,7 +166,13 @@ class Rescue:
 
     def _observe(self, record: Record) -> None:
         require(self.guard.worker_alive())
-        require(self.guard.firmware.identity() == record.identity)
+        live = self.guard.firmware.identity()
+        if record.phase == "restoring":
+            # A handback after reboot or OTA still names the previous boot or firmware;
+            # the lease binding, not the live identity, proves it is this worker's.
+            require(live.panel_id == record.identity.panel_id)
+        else:
+            require(live == record.identity)
         token = self.epoch + _binding(record)
         lease = self.runtime / f"lease-{record.generation % 2}"
         require(_fresh(lease, LEASE_SECONDS) == token)
@@ -210,8 +216,13 @@ class Rescue:
                     require(
                         record.cleanup_pending and record.removal_pending in {"remove", "purge"}
                     )
-                require(self.guard.firmware.drained() and self.guard.firmware.stock_ready())
+                require(self.guard.firmware.drained())
                 self.token = ""
+                if not self.guard.firmware.stock_ready():
+                    # Nothing is owned: a booting or self-restarting stock UI only
+                    # withholds admission. It is not a rescue or a repair.
+                    (self.runtime / "ready").unlink(missing_ok=True)
+                    return True
             else:
                 self._observe(record)
             _publish(self.runtime / "ready", self.epoch, time.monotonic() + LEASE_SECONDS)
