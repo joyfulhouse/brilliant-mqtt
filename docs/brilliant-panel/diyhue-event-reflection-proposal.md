@@ -46,21 +46,35 @@ keeps the panels' Hue trust in place across firmware OTAs.
   drop, reorder, delayed-snapshot, reconnect and removal scenarios. It is
   fixture-only: no live HA, panel or light.
 - **Live event-mode measurement** ([#153 comment](https://github.com/joyfulhouse/brilliant-mqtt/issues/153#issuecomment-6432242990),
-  2026-10-26/27). A passive observer in the diyHue pod polled the Hue v1 API
-  every 0.25 s after each
-  natural HA change on a mapped light. The 187 HA events were coalesced into
-  136 distinct samples across 7 of 10 mapped lights; 136/136 coalesced samples
-  were reflected. Delay from HA event to the Hue API was median 0.13 s,
-  p95 0.26 s, max 0.93 s, at 0.25 s resolution. There is **no like-for-like
-  legacy baseline**, so this is an
-  absolute figure for event mode, not a before/after ratio.
+  2026-10-26/27). Over three hours on diyHue `673b0e2`, an observer sent no
+  commands. It polled the Hue v1 API every 0.25 s after natural HA on/off or
+  brightness changes. The 187 HA events were coalesced into 136 distinct
+  samples across 7 of 10 mapped lights. All 136 matched, with no timeouts or
+  restarts. Delay from HA event to first observed API match was median 0.13 s,
+  p95 0.26 s and max 0.93 s. The 0.25 s sampling interval limits precision.
+  This measures API visibility. Benchmark A's internal cache commit time
+  remains unmeasured.
+- **No like-for-like legacy baseline.** The
+  [earlier default-mode observation](../live-issue-investigation-2026-10-23.md#153-deployed-upstream-reflection-behavior)
+  saw no qualifying changes in either window. Neither the 10 s sleep nor
+  those empty windows establish a speedup.
 - **Benchmark B (panel display) has not been run.** The measurement stops at
   diyHue's Hue API.
 
 ### Remaining work, in order
 
-1. Run a legacy (default-mode) Benchmark A on the same lights. Both benchmarks
-   are defined [below](#two-separate-benchmarks-to-define-and-run-upstream).
+1. Run Benchmark A in both modes on the same mapped lights. Record cache
+   commits and first observed API matches separately. For the API comparison,
+   match the build, workload, observation window, 0.25 s GET cadence, per-light
+   coalescing and timeout rules. If the original rules cannot be recovered,
+   repeat both runs with the same documented rules. Report raw events,
+   coalesced samples, matches, timeouts and unresolved samples separately.
+
+   **The observer can shorten the legacy wait.** Its GETs count as recent
+   Hue API activity. Label this comparison as active-client behavior. For
+   idle behavior, observe cache commits without issuing probe GETs and
+   record other client activity. Keep idle results separate. See the
+   [benchmark definitions](#two-separate-benchmarks-to-define-and-run-upstream).
 2. Measure the panel poll cadence *P*, then run Benchmark B with event mode on
    and off.
 3. Decide whether to run event mode in production, given the gaps above. A newly

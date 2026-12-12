@@ -61,6 +61,7 @@ from custom_components.brilliant_mqtt.panel_provisioner import (
     stored_snapshot_from_panel,
 )
 from custom_components.brilliant_mqtt.provisioning_journal import (
+    ActiveExpectation,
     ProvisioningJournal,
     ProvisioningJournalError,
     ProvisioningOperation,
@@ -299,11 +300,11 @@ async def test_concrete_release_provider_uses_bundled_payload_and_broker_seam(
     )
 
     assert bundle.local_payload_dir.endswith("/custom_components/brilliant_mqtt/agent_payload")
-    assert bundle.version == "0.12.1"
+    assert bundle.version == "0.14.0"
     assert bundle.transaction_id == _TRANSACTION_ID
     assert bundle.mqtt_ca == _CA_BYTES
     assert bundle.mqtt_ca_path == (
-        f"/var/brilliant-mqtt/releases/0.12.1--{_TRANSACTION_ID.hex}/mqtt-ca.pem"
+        f"/var/brilliant-mqtt/releases/0.14.0--{_TRANSACTION_ID.hex}/mqtt-ca.pem"
     )
     parsed = panel_ops.parse_env(bundle.environment)
     assert parsed["BRILLIANT_PANEL"] == "office"
@@ -552,6 +553,16 @@ class _FakeJournal:
         self.events.append(("journal_unactivated_discard",))
         return marked
 
+    async def async_assert_action(
+        self,
+        expected: RetainedRollback,
+        active: ProvisioningRecord | None,
+        authorize: Callable[[], None],
+    ) -> None:
+        assert self.record == active
+        assert self.retained.get(expected.record.transaction_id) == expected
+        authorize()
+
     async def async_retained_records(self) -> tuple[RetainedRollback, ...]:
         return tuple(self.retained.values())
 
@@ -564,10 +575,22 @@ class _FakeJournal:
         state: str,
         *,
         evidence: str | None = None,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> None:
         pass
 
-    async def async_begin_restore(self, transaction_id: UUID, root_password: str) -> None:
+    async def async_begin_restore(
+        self,
+        transaction_id: UUID,
+        root_password: str,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
+        manual_action: bool = False,
+    ) -> ProvisioningRecord:
         assert self.record is not None
         self.record = replace(
             self.record,
@@ -575,7 +598,16 @@ class _FakeJournal:
             phase=ProvisioningPhase.ROLLBACK_PENDING,
         )
 
-    async def async_remove_retained(self, transaction_id: UUID) -> None:
+        return self.record
+
+    async def async_remove_retained(
+        self,
+        transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
+    ) -> None:
         if self.fail_remove_retained:
             raise OSError("retained removal failed")
         current = self.retained.get(transaction_id)
@@ -584,11 +616,25 @@ class _FakeJournal:
         del self.retained[transaction_id]
         self.events.append(("journal_remove_retained",))
 
-    async def async_complete_cleanup(self, transaction_id: UUID) -> None:
+    async def async_complete_cleanup(
+        self,
+        transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
+    ) -> None:
         self.events.append(("journal_cleanup_complete",))
         self.record = None
 
-    async def async_complete_absent_rollback(self, transaction_id: UUID) -> None:
+    async def async_complete_absent_rollback(
+        self,
+        transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
+    ) -> None:
         self.events.append(("journal_absent_rollback_complete",))
         self.record = None
 
@@ -658,6 +704,10 @@ class _FakeJournal:
         self,
         transaction_id: UUID,
         last_error: StoredJournalError,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         self.events.append(("journal_error", last_error.stage, last_error.code))
         if self.fail_record_error:
@@ -672,6 +722,9 @@ class _FakeJournal:
         transaction_id: UUID,
         *,
         subentry_id: str,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         self.events.append(("journal_commit", subentry_id))
         self.complete_commit_started.set()
@@ -686,6 +739,10 @@ class _FakeJournal:
     async def async_clear_committed(
         self,
         transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         self.events.append(("journal_clear_committed",))
         assert self.record is not None
@@ -700,6 +757,9 @@ class _FakeJournal:
         transaction_id: UUID,
         *,
         verified: bool,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         self.events.append(("journal_rollback_complete", verified))
         assert self.record is not None
@@ -2164,8 +2224,8 @@ async def test_hung_rollback_progress_is_bounded_after_durable_intent(
     raised: PanelProvisioningError | None = None
     try:
         await asyncio.wait_for(progress_started.wait(), timeout=1.0)
-        await asyncio.sleep(0.05)
-        completed_without_external_release = task.done()
+        done, _ = await asyncio.wait({task}, timeout=1.0)
+        completed_without_external_release = task in done
     finally:
         release_progress.set()
         try:

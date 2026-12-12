@@ -1090,6 +1090,21 @@ class _StalledCloseSFTP(_FakeSFTP):
         return False
 
 
+@pytest.fixture(autouse=True)
+def _fake_ssh_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_components.brilliant_mqtt.mutation_fence import MutationFence
+
+    async def passthrough(self: MutationFence, conn: object, command: str) -> str:
+        return command
+
+    monkeypatch.setattr(MutationFence, "wrap", passthrough)
+
+    async def open_sftp(self: MutationFence, conn: _SftpConnection) -> _FakeSFTP:
+        return await conn.start_sftp_client()
+
+    monkeypatch.setattr(MutationFence, "open_sftp", open_sftp)
+
+
 class _SftpConnection(_FakeConnection):
     def __init__(self, sftp: _FakeSFTP) -> None:
         super().__init__(_FakeServerHostKey(b"ssh-ed25519 K\n"))

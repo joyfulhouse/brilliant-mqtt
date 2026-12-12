@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-11
+
+The integration and agent both use version 0.14.0 at release ordinal 9. Voice remains
+at 0.1.1. Check automations reading slider mode before updating. The published
+value for a continuous virtual dimmer changes from `virtual` to `virtual_dimmer`.
+Both values remain valid in commands and configuration.
+
+### Added
+
+- Added stepped and spring-back slider modes and gesture feedback (#246).
+- After a verified panel address change, use the explicit named finalize or
+  rollback action for a retained baseline. Interrupted manual actions stay
+  manual. See [canary rollback](docs/canary-rollback.md) for recovery (#259).
+- Added offline component bundle inspection and a disabled-by-default pilot
+  rehearsal. Atmosphere is experimental and ships with activation and voice off.
+- Added read-only payload and installed component identity comparisons for
+  legacy layouts. The [qualification guide](docs/reference/release-qualification.md)
+  distinguishes fixed-layout updates from conversion during onboarding (#164).
+
+### Reliability
+
+- Mesh command readiness now waits for current subscriptions after reconnect.
+  Capacity overflow and uncertain inventory suspend new mesh writes.
+- Improved re-add and experimental aarch64 consent errors, blocked outbox
+  reporting, and watchdog recovery when a marker cannot be truncated.
+- Panel updates now check mutation generation support before enrollment.
+  A stale writer cannot resume after recovery takes ownership. Ambiguous
+  operations still require explicit recovery (#285).
+
+### Fixed
+
+- Expose type 46 mesh switches when the load advertises its own writable
+  binary power control. Honor disabled dimming and leave motion-only devices
+  alone. The affected installation still needs confirmation (#307).
+- Serialize mesh availability across polling, recovery and leadership changes.
+  Explicit whole-device deletion retires loads. Empty inventories preserve them.
+- A mesh light or switch write that takes longer than the 5 second bus
+  deadline no longer publishes the old state as truth (#225). Previously the
+  next poll treated the mirror's pre-write value as a contradiction, and the
+  bridge never learned the write's late outcome. A late acceptance then had
+  no 80 second confirm hold, which reopened the false-state window from #46.
+  While the native write is still running, differing observations are now
+  ignored. A late failure publishes `failed` with the observed state. A late
+  acceptance synchronously starts a full 80 second confirm window, fenced
+  against older captured snapshots and independent of MQTT publication
+  delays. Confirmation freshness uses native capture time, and a reconnect
+  retires evidence from the prior native session. A newer contradiction at
+  the deadline cannot be overwritten by an older match. Success at the
+  caller-timeout boundary retains its receipt and acceptance fence. A late
+  timeout or cancellation resumes normal contradiction handling. A fast native "No
+  response received!" timeout is still contradicted on the next poll. The
+  peer churn that makes these writes slow is native firmware behaviour and
+  is not changed here.
+
 ## [0.13.1] - 2026-12-11
 
 Prerelease candidate with bundled agent 0.12.1, release ordinal 8 and

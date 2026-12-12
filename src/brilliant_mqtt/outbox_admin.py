@@ -215,12 +215,16 @@ def _source_keys(state: SceneState) -> dict[str, str]:
 
 def _status(record: str, sha256: str, quarantine: QuarantineState) -> tuple[str, int]:
     suspect = quarantine.get(record)
+    failures = 0
     if suspect is not None and suspect.sha256 == sha256:
-        state = "quarantined" if suspect.quarantined_at_ms is not None else "suspect"
-        return state, len(suspect.failures)
+        failures = len(suspect.failures)
+        if suspect.quarantined_at_ms is not None:
+            return "quarantined", failures
     blocked = quarantine.blocked
     if blocked is not None and blocked.record == record and blocked.sha256 == sha256:
-        return "blocked", 0
+        return "blocked", failures
+    if failures:
+        return "suspect", failures
     return "pending", 0
 
 

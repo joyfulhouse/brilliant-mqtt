@@ -1326,6 +1326,15 @@ async def test_reboot_tolerates_oserror_and_a_clean_return() -> None:
     assert panel_ops.REBOOT_COMMAND in clean.commands
 
 
+@pytest.mark.parametrize("status", [-1, 1, 125])
+async def test_reboot_rejects_failed_command(status: int) -> None:
+    shell = await _connected(
+        FakeShell(responses={panel_ops.REBOOT_COMMAND: RunResult(status, "", "")})
+    )
+    with pytest.raises(panel_ops.PanelOpError, match="reboot_failed"):
+        await panel_ops.reboot(shell)
+
+
 # Move-aside swap: stage fully, set old app/vendor aside, move new in, drop the
 # backups. Recoverable if any single mv fails mid-way. Spelled out literally
 # (not derived from the impl's path constants) so the assertion is independent;
@@ -4491,6 +4500,11 @@ async def test_uninstall_requires_confirmed_ssh_exit_status(
 
     class Connection:
         async def run(self, command: str, **kwargs: object) -> SimpleNamespace:
+            # The supervisor's final argument is the original command. The
+            # first invocation only reads the current generation.
+            command = shlex.split(command)[-1]
+            if not command:
+                return SimpleNamespace(exit_status=0, stdout="a" * 32, stderr="")
             commands.append(command)
             status = None if "BRILLIANT_RESTORE_VIRTUAL_SLIDERS" in command else 0
             stdout = (
@@ -4684,9 +4698,26 @@ async def test_uninstall_accounts_for_displaced_ledgers_and_ambiguous_environmen
         assert not marker.exists()
 
 
-async def test_uninstall_restore_accepts_confirmed_absence_of_payload_and_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("mode", [None, "virtual_dimmer", "stepped", "gesture_50"])
+async def test_uninstall_restore_accepts_absent_or_unbound_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str | None
 ) -> None:
+    if mode:
+        state = tmp_path / "absent" / "state" / "virtual-sliders.json"
+        state.parent.mkdir(parents=True)
+        state.write_text(
+            json.dumps(
+                {
+                    "fan": {
+                        "original_slider_config": None,
+                        "mode": mode,
+                        "config_device_id": "panel",
+                        "config_peripheral_id": "faceplate_peripheral",
+                        "config_var_name": "slider_config:0",
+                    }
+                }
+            )
+        )
     monkeypatch.setattr(panel_ops, "PANEL_VAR_DIR", str(tmp_path / "absent"))
     monkeypatch.setattr(panel_ops, "_STAGING_DIR", str(tmp_path / "absent-staging"))
 

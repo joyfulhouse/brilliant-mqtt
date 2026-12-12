@@ -1,0 +1,189 @@
+"""Opt-in, single-host restart proof before capturing a canary baseline."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from . import panel_ops
+from .const import PANEL_ENV_FILE, PANEL_VAR_DIR, SERVICE_NAME
+from .panel_ops import PanelLayout, PanelOpError, PanelSnapshot
+from .shell import PanelShell
+
+if TYPE_CHECKING:
+    from .panel_provisioner import _HealthObserver
+
+PILOT_ENV = "BRILLIANT_INCUMBENT_PILOT_FINGERPRINT"
+_ACK_SECONDS = 20.0
+_LOGGER = logging.getLogger(__name__)
+
+
+def _rotation(snapshot: PanelSnapshot, deployment: str) -> tuple[str, PanelSnapshot]:
+    """Replace only the existing correlation bytes, never upload a saved env."""
+    env = snapshot.environment_file
+    data = env.content
+    if data is None or not snapshot.bridge_service.active or snapshot.baseline is not None:
+        raise PanelOpError("baseline_correlation_unsupported")
+    field = b"BRILLIANT_DEPLOYMENT_ID"
+    match = re.search(rb'(?m)^BRILLIANT_DEPLOYMENT_ID=("?)([0-9a-f]{32})\1\r?$', data)
+    if match is None or data.count(field) != 1 or not re.fullmatch("[0-9a-f]{32}", deployment):
+        raise PanelOpError("baseline_correlation_unsupported")
+    offset = match.start(2)
+    updated = data[:offset] + deployment.encode() + data[match.end(2) :]
+    expected = replace(snapshot, environment_file=replace(env, content=updated))
+    package = PANEL_VAR_DIR + ("/current" if snapshot.layout is PanelLayout.RELEASE_LINK else "")
+    # An open descriptor pins the inode across concurrent atomic replacements.
+    # Check the entire current file under a nonblocking lock before pwrite.
+    command = f"""{panel_ops._PANEL_PYTHON} - <<'BRILLIANT_REHEARSE'
+import fcntl, hashlib, os, stat
+from pathlib import Path
+package = Path({package!r}) / "app/brilliant_mqtt"
+main = (package / "__main__.py").read_bytes()
+if (b"BRILLIANT_DEPLOYMENT_ID" not in (package / "config.py").read_bytes()
+        or b'"deployment_id"' not in main or b"settings.deployment_id" not in main):
+    raise SystemExit(1)
+path = {PANEL_ENV_FILE!r}
+fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+info = os.fstat(fd)
+if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        or stat.S_IMODE(info.st_mode) != {env.mode!r}
+        or hashlib.sha256(os.pread(fd, {len(data) + 1}, 0)).hexdigest()
+            != {hashlib.sha256(data).hexdigest()!r}
+        or not os.path.samestat(info, os.lstat(path))
+        or os.fstat(fd).st_ctime_ns != info.st_ctime_ns):
+    raise SystemExit(1)
+if os.pwrite(fd, {deployment.encode()!r}, {offset}) != 32:
+    raise SystemExit(1)
+os.fsync(fd)
+if (not os.path.samestat(info, os.lstat(path))
+        or hashlib.sha256(os.pread(fd, {len(data) + 1}, 0)).hexdigest()
+            != {hashlib.sha256(updated).hexdigest()!r}):
+    raise SystemExit(1)
+BRILLIANT_REHEARSE"""
+    return command, expected
+
+
+async def _bounded[T](operation: Awaitable[T], seconds: float) -> T:
+    """Bound even a transport that ignores cancellation during teardown."""
+
+    async def capture() -> tuple[T] | None:
+        try:
+            return (await operation,)
+        except (Exception, asyncio.CancelledError):
+            return None
+
+    task = asyncio.create_task(capture())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=seconds)
+        if done and not task.cancelled() and (result := task.result()) is not None:
+            return result[0]
+        raise PanelOpError("health_failed")
+    finally:
+        if not task.done():
+            task.cancel()
+
+
+async def _restart(shell: PanelShell) -> None:
+    """Delay caller cancellation through restart and any necessary start."""
+
+    async def acknowledged(action: str) -> bool:
+        try:
+            result = await _bounded(shell.run(f"systemctl {action} {SERVICE_NAME}"), _ACK_SECONDS)
+            return result.exit_status == 0
+        except (Exception, asyncio.CancelledError):
+            return False
+
+    async def settle() -> bool:
+        if await acknowledged("restart"):
+            return True
+        if not await acknowledged("start"):
+            _LOGGER.warning("Incumbent bridge recovery unconfirmed, check service before retry")
+        return False
+
+    await asyncio.sleep(0)
+    task = asyncio.create_task(settle())
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            cancellation = error
+    if cancellation is not None:
+        raise cancellation
+    if not task.result():
+        raise PanelOpError("health_failed")
+
+
+async def async_rehearse(
+    shell: PanelShell,
+    snapshot: PanelSnapshot,
+    fingerprint: str,
+    panel: str,
+    observer_factory: Callable[[str], _HealthObserver],
+    health_seconds: float,
+) -> PanelSnapshot:
+    """Rotate before capture so the exact retained-arm proof stays unchanged."""
+    if (
+        not fingerprint
+        or os.environ.get(PILOT_ENV) != fingerprint
+        or snapshot.layout is PanelLayout.ABSENT
+    ):
+        return snapshot
+    await asyncio.sleep(0)
+    admission = panel_ops._RELEASE_ADMISSION.get()
+    if (
+        admission is None
+        or admission.shell is not shell
+        or not admission.active
+        or admission.owner is not asyncio.current_task()
+        or admission.code_policy != "admit"
+        or (bridge := admission.incumbent.get("bridge")) is None
+    ):
+        raise PanelOpError("health_failed")
+    deployment = uuid4().hex
+    command, expected = _rotation(snapshot, deployment)
+    observer = observer_factory(panel)
+    try:
+        await _bounded(observer.async_subscribe(), _ACK_SECONDS)
+        if await _bounded(panel_ops.baseline_retained(shell), _ACK_SECONDS):
+            raise PanelOpError("baseline_retained_finalize_first")
+        await _bounded(panel_ops._revalidate_release(shell, admission), _ACK_SECONDS)
+        result = await _bounded(shell.run(command), _ACK_SECONDS)
+        if result.exit_status != 0:
+            raise PanelOpError("baseline_changed")
+        observer.mark_activation_started(bridge.version, deployment)
+        await _restart(shell)
+        seconds = min(health_seconds, 90.0)
+        evidence = await _bounded(observer.async_wait(bridge.version, seconds), seconds)
+        if (
+            evidence.panel != panel
+            or evidence.agent_version != bridge.version
+            or evidence.deployment_id != deployment
+        ):
+            raise PanelOpError("health_failed")
+        observed = await _bounded(panel_ops.snapshot_panel(shell), _ACK_SECONDS)
+        if observed != expected:
+            raise PanelOpError("baseline_changed")
+        await _bounded(
+            panel_ops._refresh_admitted_correlation(
+                shell, admission, f"BRILLIANT_DEPLOYMENT_ID={deployment}\n"
+            ),
+            _ACK_SECONDS,
+        )
+    except BaseException:
+        try:
+            await _bounded(observer.async_close(), _ACK_SECONDS)
+        except PanelOpError:
+            _LOGGER.warning("Incumbent health observer cleanup unconfirmed")
+        raise
+    else:
+        await _bounded(observer.async_close(), _ACK_SECONDS)
+        return observed

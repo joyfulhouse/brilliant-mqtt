@@ -72,7 +72,9 @@ class AgentUpdate(BrilliantPanelEntity, UpdateEntity):
         self._attr_update_percentage = 0
         self.async_write_ha_state()
         try:
-            await self._manager.async_update_agent(progress=_progress)
+            await self._manager.async_update_agent(
+                progress=_progress, requested_version=version or self._attr_latest_version
+            )
         finally:
             self._attr_in_progress = False
             self._attr_update_percentage = None

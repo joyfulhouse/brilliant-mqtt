@@ -52,6 +52,11 @@ positively off. `AMBILIGHT_INTERVAL_S` defaults to `1.0` seconds and accepts
 finite values from `0.25` to `10` seconds. Setting `AMBILIGHT_ENABLED=0`
 retires the feature's previously owned MQTT discovery and retained state.
 
+Atmosphere (#280) remains an offline review candidate. Leave
+`ATMOSPHERE_ENABLED` off. The bridge grants no microphone access to Atmosphere.
+An isolated service, separate consent for art, voice and Cast, and safe stock
+replacement and restoration remain prerequisites under #283.
+
 | Area | What you get |
 |---|---|
 | Lighting & switches | Panel loads and BLE-mesh loads as HA lights/switches, with brightness |

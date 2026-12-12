@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Literal
 
 
 class DeviceKind(str, Enum):
@@ -33,7 +34,7 @@ _PERIPHERAL_TYPE_MAP: dict[int, DeviceKind] = {
     40: DeviceKind.SWITCH,  # OUTLET
     5: DeviceKind.BINARY_SENSOR,  # MOTION_SENSOR
     80: DeviceKind.SENSOR,  # CLIMATE_SENSOR
-    46: DeviceKind.ALWAYS_ON,  # ALWAYS_ON (power monitoring only — no light/switch)
+    46: DeviceKind.ALWAYS_ON,  # ALWAYS_ON (monitoring by default, see normalize_peripheral)
     22: DeviceKind.HARDWARE,  # HARDWARE (panel diagnostics + controls)
     12: DeviceKind.UI,  # UI (presence / child-lock / identify)
     29: DeviceKind.WIFI,  # WIFI (connectivity diagnostics)
@@ -91,6 +92,24 @@ class CaptureProvenance:
     sequence: int
     field_eras: tuple[tuple[str, int], ...] = ()
     issued_values: tuple[tuple[str, str], ...] = ()
+    captured_at: float | None = field(default=None, compare=False)
+
+
+MESH_CAPACITY = 256
+
+
+@dataclass(frozen=True)
+class MeshInventory:
+    """Bounded membership evidence, separate from coalescible value captures."""
+
+    count: int
+    peripheral_ids: frozenset[str] = frozenset()
+    complete: bool = False
+    provenance: CaptureProvenance | None = None
+    phase: Literal[
+        "push", "begin", "preflight", "complete", "failed", "scoped_read", "slider_read"
+    ] = "push"
+    deleted: bool = False
 
 
 @dataclass
@@ -125,7 +144,11 @@ class BrilliantDevice:
 
     @property
     def is_dimmable(self) -> bool:
-        """True iff an "intensity" variable is present."""
+        """Mesh relays can retain intensity even when dimming is disabled."""
+        if self.device_id == "ble_mesh":
+            dimmable = self.variables.get("dimmable")
+            if self.peripheral_type == 46 or (dimmable is not None and dimmable.value == "0"):
+                return False
         return "intensity" in self.variables
 
     @property

@@ -216,7 +216,8 @@ async def _wait_for_bus_commands(bus: FakeBus, count: int) -> None:
     populated once that task runs. Assertions on ``bus.commands`` must wait for
     it rather than assuming it completed synchronously with ``mqtt.inject``.
     """
-    for _ in range(200):
+    # The durable command claim can wait on filesystem I/O in a worker.
+    for _ in range(5000):
         if len(bus.commands) >= count:
             return
         await asyncio.sleep(0.001)
@@ -947,6 +948,7 @@ async def test_hung_write_does_not_block_timeout_or_shutdown(tmp_path: Path) -> 
 
 async def test_scene_timeout_tombstones_waiter_but_preserves_issued_native_rpc(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Observer:
         def __init__(self) -> None:
@@ -985,9 +987,23 @@ async def test_scene_timeout_tombstones_waiter_but_preserves_issued_native_rpc(
     try:
         await observer.started.wait()
         queued_id = "22222222-2222-4222-8222-222222222222"
-        await mqtt.inject(scene_command_topic(_PANEL), _command(queued_id, "scene", "all_off"))
-        for _ in range(20):
-            await asyncio.sleep(0)
+        # The durable claim runs off-loop. Advance time only once the write
+        # actually waits behind the blocker, regardless of filesystem latency.
+        queued = asyncio.Event()
+        serve_next = adapter._serve_next
+
+        def observe_admission(device_id: str) -> None:
+            serve_next(device_id)
+            if any(
+                waiter.peripheral_id == "execution_peripheral"
+                for waiter in adapter._write_waiters.get(device_id, ())
+            ):
+                queued.set()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(adapter, "_serve_next", observe_admission)
+            await mqtt.inject(scene_command_topic(_PANEL), _command(queued_id, "scene", "all_off"))
+            await asyncio.wait_for(queued.wait(), timeout=2)
         await clock.advance_ms(15_000)
         await _wait_for_publish(mqtt, scene_result_topic(queued_id))
         assert _payload(_published(mqtt, scene_result_topic(queued_id))[-1])["error"] == "timeout"
@@ -3193,7 +3209,7 @@ async def test_requesting_current_mode_confirms_immediately_without_execution_st
 
     command_id = "33333333-3333-4333-8333-333333333333"
     await mqtt.inject(mode_command_topic(_PANEL), _command(command_id, "mode", "away"))
-    await asyncio.wait_for(bus.write_started.wait(), timeout=0.1)
+    await asyncio.wait_for(bus.write_started.wait(), timeout=2)
     pending = bridge._mode_pending[command_id]
     assert pending.equal_at_request is True
     timeout_task = pending.timeout_task
@@ -3232,7 +3248,7 @@ async def test_pre_request_stamp_during_mode_write_cannot_trigger_equality_confi
         mode_command_topic(_PANEL),
         _command(command_id, "mode", "away", issued_at_ms=clock.now_ms),
     )
-    await asyncio.wait_for(bus.write_started.wait(), timeout=0.1)
+    await asyncio.wait_for(bus.write_started.wait(), timeout=2)
     pending = bridge._mode_pending[command_id]
     assert pending.equal_at_request is False
     write_task = pending.write_task
@@ -3269,7 +3285,7 @@ async def test_rejected_mode_snapshot_cannot_confirm_later_request(tmp_path: Pat
         mode_command_topic(_PANEL),
         _command(command_id, "mode", "away", issued_at_ms=clock.now_ms),
     )
-    await asyncio.wait_for(bus.write_started.wait(), timeout=0.1)
+    await asyncio.wait_for(bus.write_started.wait(), timeout=2)
     pending = bridge._mode_pending[command_id]
     write_task = pending.write_task
     assert write_task is not None
@@ -3402,6 +3418,24 @@ async def test_mode_watermark_and_request_baseline_reject_old_execution_stamps(
     assert timed_out["accepted"] is False
     assert timed_out["error"] == "timeout"
     assert bridge._state_trusted is True
+
+    # #142: the poll refreshed the watermark for a new request. The original
+    # timeout stands, and the same-value retry needs no new execution event.
+    retry_id = "55555555-5555-4555-8555-555555555555"
+    await mqtt.inject(
+        mode_command_topic(_PANEL),
+        _command(retry_id, "mode", "away", issued_at_ms=clock.now_ms),
+    )
+    await _wait_for_publish(mqtt, mode_result_topic(retry_id))
+    assert (
+        bus.commands
+        == [(_DEVICE_ID, "execution_peripheral", [VarSet("manual_mode_id", "away")])] * 2
+    )
+    assert _payload(_published(mqtt, mode_result_topic(retry_id))[-1])["accepted"] is True
+    assert len(_published(mqtt, mode_event_topic(_PANEL))) == 1
+    assert [_payload(item) for item in _published(mqtt, mode_result_topic(delayed_id))] == [
+        timed_out
+    ]
     await bridge.async_shutdown()
 
 

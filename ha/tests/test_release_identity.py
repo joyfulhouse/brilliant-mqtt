@@ -411,16 +411,16 @@ async def test_pre_ordinal_admission_applies_to_each_changed_component(payload_d
     assert audits[0]["components"] == ["bridge", "bus_watchdog", "wifi_watchdog"]
 
 
-@pytest.mark.parametrize(("incumbent", "order"), [("0.11.4", 6), ("0.12.0", 7)])
-async def test_known_incumbent_uses_normal_ordering_for_release_0_12_1(
+@pytest.mark.parametrize(("incumbent", "order"), [("0.11.4", 6), ("0.12.0", 7), ("0.12.1", 8)])
+async def test_known_incumbent_uses_normal_ordering_for_release_0_14_0(
     payload_dir: Path,
     incumbent: str,
     order: int,
 ) -> None:
     version = (PACKAGED_PAYLOAD_DIR / "VERSION").read_text()
     ordinal = (PACKAGED_PAYLOAD_DIR / "RELEASE_ORDINAL").read_text()
-    assert version.strip() == "0.12.1"
-    assert ordinal.strip() == "8"
+    assert version.strip() == "0.14.0"
+    assert ordinal.strip() == "9"
     (payload_dir / "VERSION").write_text(version)
     (payload_dir / "RELEASE_ORDINAL").write_text(ordinal)
     shell = IdentityShell({**_identity(digest="5" * 64, ordinal=order), "version": incumbent})
@@ -830,7 +830,12 @@ async def test_missing_watchdog_version_never_inherits_absent_or_release_bridge(
         (release / "app/main.py").write_text("bridge")
         (release / "VERSION").write_text("0.10.0")
         (root / "current").symlink_to(release)
-        (units / "brilliant-mqtt.service").write_text("/var/brilliant-mqtt/current/app/main.py")
-        (units / "brilliant-wifi-watchdog.service").write_text("legacy watchdog unit")
+        (units / "brilliant-mqtt.service").write_text(
+            "[Service]\n"
+            "Environment=PYTHONPATH=/var/brilliant-mqtt/current/app:/var/brilliant-mqtt/current/vendor\n"
+        )
+        (units / "brilliant-wifi-watchdog.service").write_text(
+            "[Service]\nEnvironment=PYTHONPATH=/var/brilliant-mqtt/wifi_watchdog\n"
+        )
     record = bundle_manifest.installed_identities(root, units, tmp_path / "env")["wifi_watchdog"]
     assert record is not None and record["version"] == "unknown"

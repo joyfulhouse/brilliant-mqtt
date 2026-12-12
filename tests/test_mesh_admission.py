@@ -458,6 +458,15 @@ async def test_standby_observer_skips_delta_fields_until_mesh_scope_is_active(
         assert touched == []
 
         active = True
+
+        # Acquisition settles capacity before admitting any positive frame.
+        async def get_device(device_id: str) -> _RawDevice:
+            result = frame.updated_device if device_id == "ble_mesh" else _RawDevice(device_id, {})
+            assert isinstance(result, _RawDevice)
+            return result
+
+        monkeypatch.setattr(harness.observers[0], "get_device", get_device, raising=False)
+        await bridge.poll_once()
         await harness.observers[0].handle_notification(notification=frame)
         while adapter._push_tasks:
             await asyncio.wait_for(asyncio.gather(*tuple(adapter._push_tasks.values())), timeout=2)
@@ -553,10 +562,11 @@ async def test_mesh_pending_feedback_uses_present_target_values(
 ) -> None:
     rig = mesh_rig
     clock = FakeClock()
+    monkeypatch.setattr(rig.adapter, "_clock", clock)
     monkeypatch.setattr(rig.bridge, "_clock", clock)
     await rig.mqtt.inject("brilliant/mesh/blocker/set", f'{{"state":"{command}"}}')
     assert rig.harness.write_starts == ["ble_mesh"]
-    pending = rig.bridge._pending_mesh["blocker"]
+    pending = rig.bridge._mesh.pending_view["blocker"]
     assert pending.last_observed_at is None
     mirror = copy.deepcopy(rig.peripherals)
     wanted = "1" if command == "ON" else "0"
@@ -570,11 +580,11 @@ async def test_mesh_pending_feedback_uses_present_target_values(
 
     assert rig.harness.write_starts == ["ble_mesh"]
     if observation == "contradicting":
-        assert "blocker" not in rig.bridge._pending_mesh
-        assert rig.bridge._mesh_feedback["blocker"].status == "contradicted"
+        assert "blocker" not in rig.bridge._mesh.pending_view
+        assert rig.bridge._mesh.feedback_view["blocker"].status == "contradicted"
     else:
-        assert rig.bridge._mesh_feedback["blocker"].status == "pending"
-        assert rig.bridge._pending_mesh["blocker"] is pending
+        assert rig.bridge._mesh.feedback_view["blocker"].status == "pending"
+        assert rig.bridge._mesh.pending_view["blocker"] is pending
     assert pending.last_observed_at == (7 if observation == "matching" else None)
 
 
@@ -585,11 +595,12 @@ async def test_missing_target_cannot_refresh_an_old_match_at_confirmation_deadli
     rig = mesh_rig
     clock = FakeClock()
     sleeper = FakeSleeper()
+    monkeypatch.setattr(rig.adapter, "_clock", clock)
     monkeypatch.setattr(rig.bridge, "_clock", clock)
     monkeypatch.setattr(rig.bridge, "_sleep", sleeper)
     await rig.mqtt.inject("brilliant/mesh/blocker/set", f'{{"state":"{command}"}}')
     assert rig.harness.write_starts == ["ble_mesh"]
-    pending = rig.bridge._pending_mesh["blocker"]
+    pending = rig.bridge._mesh.pending_view["blocker"]
     mirror = copy.deepcopy(rig.peripherals)
     mirror["blocker"].variables["on"].value = "1" if command == "ON" else "0"
     clock.advance(1)
@@ -604,7 +615,7 @@ async def test_missing_target_cannot_refresh_an_old_match_at_confirmation_deadli
 
     assert rig.harness.write_starts == ["ble_mesh"]
     assert pending.last_observed_at == 1
-    assert rig.bridge._mesh_feedback["blocker"].status == "unconfirmed"
+    assert rig.bridge._mesh.feedback_view["blocker"].status == "unconfirmed"
 
 
 @pytest.mark.parametrize("copied_change", ("none", "missing", "writability"))

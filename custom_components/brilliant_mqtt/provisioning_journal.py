@@ -7,10 +7,11 @@ import base64
 import binascii
 import logging
 import re
-from collections.abc import Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from types import EllipsisType
 from typing import Any, Self
 from uuid import RFC_4122, UUID
 
@@ -141,6 +142,10 @@ PROVISIONING_ERROR_CODES = frozenset(
         "health_subscribe_failed",
         "identity_failed",
         "panel_identity_mismatch",
+        "canary_owner_changed",
+        "canary_record_changed",
+        "canary_action_unavailable",
+        "canary_manual_action_required",
         "ownerless_recovery_unavailable",
         "unactivated_baseline_not_proven",
         "ownerless_finalize_reauthentication_required",
@@ -1153,6 +1158,29 @@ class RetainedRollback:
             )
         )
 
+    def manual_restore_record(self, root_password: str) -> ProvisioningRecord:
+        """Build the exact active record for a changed-address rollback."""
+        return replace(
+            self.record,
+            operation=ProvisioningOperation.ROLLBACK,
+            phase=ProvisioningPhase.ROLLBACK_PENDING,
+            panel_request=replace(
+                self.record.panel_request, root_password=_secret_text(root_password)
+            ),
+            last_error=StoredJournalError(stage="recovery", code="canary_manual_action_required"),
+        )
+
+    def matches_manual_restore(self, active: ProvisioningRecord) -> bool:
+        """Match all persisted provenance without granting use of the old login."""
+        pending = self.manual_restore_record(active.panel_request.root_password)
+        if active == pending:
+            return self.state in {"soak", "restore_requested", "restored"}
+        return (
+            self.state == "restored"
+            and self.record.prior_snapshot.layout is not StoredPanelLayout.ABSENT
+            and active == replace(pending, phase=ProvisioningPhase.ROLLED_BACK)
+        )
+
     def compensation_password(self, current: ProvisioningRecord | None) -> str | None:
         """Use only the matching active onboarding journal's temporary authority."""
         if current is None or self.record.operation not in {
@@ -1278,6 +1306,10 @@ def ownerless_journal_recovery_allowed(
         and retained.record.panel_request.fingerprint == record.panel_request.fingerprint
         and retained.finalization_origin is None
     )
+
+
+# None explicitly requires an empty slot. Ordinary unguarded writes omit this argument.
+type ActiveExpectation = ProvisioningRecord | None | EllipsisType
 
 
 class ProvisioningJournal:
@@ -1471,10 +1503,15 @@ class ProvisioningJournal:
         state: str,
         *,
         evidence: str | None = None,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> None:
         records = await self._async_retained_load()
         key = str(_uuid4(transaction_id))
         current = records.get(key)
+        if expected is not None:
+            await self._async_assert_action_row(current, expected, expected_active, authorize)
         if current is None:
             raise ProvisioningJournalError("journal_transaction_missing")
         allowed = {
@@ -1498,49 +1535,150 @@ class ProvisioningJournal:
         state: str,
         *,
         evidence: str | None = None,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> None:
         async with self._coordinator.lock:
-            await self._async_retained_state(transaction_id, state, evidence=evidence)
+            await self._async_retained_state(
+                transaction_id,
+                state,
+                evidence=evidence,
+                expected=expected,
+                expected_active=expected_active,
+                authorize=authorize,
+            )
 
     async def async_request_restore(self, transaction_id: UUID) -> None:
         await self.async_retained_state(transaction_id, "restore_requested")
 
-    async def async_begin_restore(self, transaction_id: UUID, root_password: str) -> None:
+    async def async_begin_restore(
+        self,
+        transaction_id: UUID,
+        root_password: str,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
+        manual_action: bool = False,
+    ) -> ProvisioningRecord:
         async with self._coordinator.lock:
             retained = (await self._async_retained_load()).get(str(_uuid4(transaction_id)))
-            if retained is None or retained.state != "restore_requested":
+            initial_state = "soak" if manual_action else "restore_requested"
+            if (
+                retained is None
+                or retained.state != initial_state
+                or (manual_action and (expected is None or authorize is None))
+            ):
                 raise ProvisioningJournalError("invalid_journal_transition")
             await self._async_reload()
+            if expected is not None:
+                if manual_action:
+                    expected_active = None
+                await self._async_assert_action(expected, authorize, expected_active)
             if (
                 self._coordinator.record is not None
                 and self._coordinator.record.transaction_id != transaction_id
             ):
                 raise ProvisioningJournalError("journal_transaction_in_progress")
-            record = replace(
-                retained.record,
-                operation=(
-                    ProvisioningOperation.ONBOARDING_ROLLBACK
-                    if retained.compensation_password(self._coordinator.record) is not None
-                    else ProvisioningOperation.ROLLBACK
-                ),
-                phase=ProvisioningPhase.ROLLBACK_PENDING,
-                panel_request=replace(
-                    retained.record.panel_request, root_password=_secret_text(root_password)
-                ),
-            )
+            current = self._coordinator.record
+            if (
+                current
+                and current.last_error
+                and current.last_error.code == "canary_manual_action_required"
+            ):
+                raise ProvisioningJournalError("journal_transaction_mismatch")
+            if manual_action:
+                record = retained.manual_restore_record(root_password)
+            else:
+                record = replace(
+                    retained.record,
+                    operation=(
+                        ProvisioningOperation.ONBOARDING_ROLLBACK
+                        if retained.compensation_password(current) is not None
+                        else ProvisioningOperation.ROLLBACK
+                    ),
+                    phase=ProvisioningPhase.ROLLBACK_PENDING,
+                    panel_request=replace(
+                        retained.record.panel_request, root_password=_secret_text(root_password)
+                    ),
+                )
             if self._coordinator.record != record:
                 await self._async_save(record)
+            if manual_action:
+                # The manual-only marker must survive a cut before retained intent is saved.
+                await self._async_retained_state(
+                    transaction_id,
+                    "restore_requested",
+                    expected=expected,
+                    expected_active=record,
+                    authorize=authorize,
+                )
 
-    async def async_remove_retained(self, transaction_id: UUID) -> None:
+            return record
+
+    async def async_remove_retained(
+        self,
+        transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
+    ) -> None:
         async with self._coordinator.lock:
             records = await self._async_retained_load()
             key = str(_uuid4(transaction_id))
+            if expected is not None:
+                await self._async_assert_action_row(
+                    records.get(key), expected, expected_active, authorize
+                )
             if key not in records:
                 return
-            if records[key].state != "finalizing":
+            if records[key].state != "finalizing" and not (
+                expected is not None
+                and authorize is not None
+                and records[key].state in {"soak", "restored"}
+            ):
                 raise ProvisioningJournalError("invalid_journal_transition")
             del records[key]
             await self._async_retained_save(records)
+
+    async def async_assert_action(
+        self,
+        expected: RetainedRollback,
+        active: ProvisioningRecord | None,
+        authorize: Callable[[], None],
+    ) -> None:
+        """Check both records under the shared lock, then recheck live ownership."""
+        async with self._coordinator.lock:
+            await self._async_assert_action(expected, authorize, active)
+
+    async def _async_assert_action_row(
+        self,
+        current: RetainedRollback | None,
+        expected: RetainedRollback,
+        expected_active: ActiveExpectation,
+        authorize: Callable[[], None] | None,
+    ) -> None:
+        if expected_active is not ...:
+            await self._async_reload()
+            if self._coordinator.record != expected_active:
+                raise ProvisioningJournalError("journal_transaction_mismatch")
+        if current != expected:
+            raise ProvisioningJournalError("journal_transaction_mismatch")
+        if authorize is not None:
+            authorize()
+
+    async def _async_assert_action(
+        self,
+        expected: RetainedRollback,
+        authorize: Callable[[], None] | None,
+        expected_active: ActiveExpectation,
+    ) -> None:
+        records = await self._async_retained_load()
+        await self._async_assert_action_row(
+            records.get(str(expected.record.transaction_id)), expected, expected_active, authorize
+        )
 
     async def async_transition(
         self,
@@ -1566,12 +1704,18 @@ class ProvisioningJournal:
         self,
         transaction_id: UUID,
         last_error: StoredJournalError,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         """Durably replace the redacted failure identity without changing phase."""
         if not isinstance(last_error, StoredJournalError):
             raise _invalid()
         async with self._coordinator.lock:
             record = await self._async_current(transaction_id)
+            if expected is not None:
+                await self._async_assert_action(expected, authorize, expected_active)
             updated = replace(record, last_error=last_error)
             await self._async_save(updated)
             return updated
@@ -1581,6 +1725,9 @@ class ProvisioningJournal:
         transaction_id: UUID,
         *,
         subentry_id: str,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         """Persist committed, then clear only with proof of subentry creation."""
         if (
@@ -1593,25 +1740,45 @@ class ProvisioningJournal:
             raise ProvisioningJournalError("subentry_creation_not_proven")
         async with self._coordinator.lock:
             record = await self._async_current(transaction_id)
+            if expected is not None:
+                await self._async_assert_action(expected, authorize, expected_active)
             if record.phase is ProvisioningPhase.PENDING_CONFIG_COMMIT:
                 if record.prior_snapshot.baseline is not None:
-                    await self._async_retained_state(transaction_id, "soak")
+                    await self._async_retained_state(
+                        transaction_id,
+                        "soak",
+                        expected=expected,
+                        expected_active=expected_active,
+                        authorize=authorize,
+                    )
+                    if expected is not None:
+                        expected = replace(expected, state="soak")
+                        await self._async_assert_action(expected, authorize, expected_active)
                 record = replace(record, phase=ProvisioningPhase.COMMITTED)
                 await self._async_save(record)
+                expected_active = record
             elif record.phase is not ProvisioningPhase.COMMITTED:
                 raise ProvisioningJournalError("invalid_journal_transition")
+            if expected is not None:
+                await self._async_assert_action(expected, authorize, expected_active)
             await self._async_remove()
             return record
 
     async def async_clear_committed(
         self,
         transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         """Retry removal after the durable committed phase already proves creation."""
         async with self._coordinator.lock:
             record = await self._async_current(transaction_id)
             if record.phase is not ProvisioningPhase.COMMITTED:
                 raise ProvisioningJournalError("invalid_journal_transition")
+            if expected is not None:
+                await self._async_assert_action(expected, authorize, expected_active)
             await self._async_remove()
             return record
 
@@ -1620,29 +1787,53 @@ class ProvisioningJournal:
         transaction_id: UUID,
         *,
         verified: bool,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
     ) -> ProvisioningRecord:
         """Persist rolled_back, then clear only after rollback verification."""
         if verified is not True:
             raise ProvisioningJournalError("rollback_verification_required")
         async with self._coordinator.lock:
             record = await self._async_current(transaction_id)
+            if expected is not None:
+                await self._async_assert_action(expected, authorize, expected_active)
             if record.phase is ProvisioningPhase.ROLLBACK_PENDING:
                 record = replace(record, phase=ProvisioningPhase.ROLLED_BACK)
                 await self._async_save(record)
+                expected_active = record
             elif record.phase is not ProvisioningPhase.ROLLED_BACK:
                 raise ProvisioningJournalError("invalid_journal_transition")
+            if expected is not None:
+                await self._async_assert_action(expected, authorize, expected_active)
             await self._async_remove()
             return record
 
-    async def async_complete_cleanup(self, transaction_id: UUID) -> None:
+    async def async_complete_cleanup(
+        self,
+        transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
+    ) -> None:
         """Clear an unactivated candidate after cleanup, without claiming MQTT health."""
         async with self._coordinator.lock:
             record = await self._async_current(transaction_id)
             if record.phase is not ProvisioningPhase.STAGED:
                 raise ProvisioningJournalError("invalid_journal_transition")
+            if expected is not None:
+                await self._async_assert_action(expected, authorize, expected_active)
             await self._async_remove()
 
-    async def async_complete_absent_rollback(self, transaction_id: UUID) -> None:
+    async def async_complete_absent_rollback(
+        self,
+        transaction_id: UUID,
+        *,
+        expected: RetainedRollback | None = None,
+        expected_active: ActiveExpectation = ...,
+        authorize: Callable[[], None] | None = None,
+    ) -> None:
         """An exact first-install undo has no predecessor MQTT session to verify."""
         async with self._coordinator.lock:
             record = await self._async_current(transaction_id)
@@ -1652,7 +1843,17 @@ class ProvisioningJournal:
             ):
                 raise ProvisioningJournalError("invalid_journal_transition")
             if record.prior_snapshot.baseline is not None:
-                await self._async_retained_state(transaction_id, "restored")
+                await self._async_retained_state(
+                    transaction_id,
+                    "restored",
+                    expected=expected,
+                    expected_active=expected_active,
+                    authorize=authorize,
+                )
+                if expected is not None:
+                    expected = replace(expected, state="restored")
+            if expected is not None:
+                await self._async_assert_action(expected, authorize, expected_active)
             await self._async_remove()
 
     async def async_diagnostics(self) -> dict[str, object]:

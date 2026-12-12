@@ -18,6 +18,8 @@ _ID = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _REPLACEMENT_UNIT = re.compile(r"[a-zA-Z0-9_@.-]+\.(?:service|timer|socket|target|slice)")
+# These activators start the same-named service by default.
+_SERVICE_SUFFIXES = (".service", ".socket", ".timer", ".path")
 _CONFIGURATION_UNIT_TYPES = frozenset(
     {
         "service",
@@ -289,8 +291,16 @@ def _qualified(value: object, allowed: frozenset[str]) -> str:
 
 
 def _protected_unit(value: str, known_names: frozenset[str] = frozenset()) -> bool:
-    stem = value.rsplit(".", 1)[0].split("@", 1)[0]
-    known_stems = {name.rsplit(".", 1)[0].split("@", 1)[0] for name in known_names}
+    base, dot, unit_type = value.rpartition(".")
+    stem = (base if dot else value).split("@", 1)[0]
+    suffix = f".{unit_type}"
+    related_suffixes = _SERVICE_SUFFIXES if suffix in _SERVICE_SUFFIXES else (suffix,)
+    # Symbolic targets have no type and must match protected names of any type.
+    known_stems = {
+        name.rsplit(".", 1)[0].split("@", 1)[0]
+        for name in known_names
+        if not dot or name.endswith(related_suffixes)
+    }
     protected_stems = _PROTECTED_STEMS | known_stems
     return (
         stem in protected_stems

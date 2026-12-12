@@ -159,12 +159,12 @@ A firmware OTA wipes **both** `/data` (the CA bundle) and `/etc/systemd/system/`
 
 - **Proven end-to-end:** panel → diyHue (TLS via our CA) → HA → real bulb, both
   shed and backyard lamps; on/off exact.
-- **Soft spots:** HA→panel *reflection* is poll-bounded: this record reports a
-  diyHue 10 s state poll, not a documented minimum; this is a recorded observation
-  with no documented measurement method. Confirm it against the running deployment
-  before using it as a baseline or comparator. The panel's own polling cadence
-  is undocumented. Display latency remains unmeasured, and command latency cannot
-  be inferred from these intervals. See the
+- **State reflection:** The original 10 s poll observation had no documented
+  measurement method. In default mode, diyHue sleeps 10 s after refreshing
+  lights, then waits up to another 300 s depending on recent Hue API activity.
+  Polling the API to measure reflection can shorten that wait. The panel's own
+  polling cadence and display latency remain unmeasured. Neither interval
+  establishes command latency. See the
   [measure-first event-reflection proposal](diyhue-event-reflection-proposal.md)
   for conditional predictions, the shorter-poll comparator, and separate upstream
   qualification. Upstream diyHue now has an **opt-in event-reflection mode**

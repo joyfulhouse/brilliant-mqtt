@@ -47,6 +47,7 @@ bidirectional control.
 | `motion_derive.py` | Score-derived motion for mesh loads: rewrites `movement_detected` from `motion_score` ≥ high-threshold with a hold window (the firmware latch never fires — poc-findings §8c). Applied by the bridge in every snapshot path. | unit |
 | `heartbeat.py` | Bus-liveness heartbeat: atomically stamps a tmpfs file after every successful `get_all()` so the independent `brilliant_bus_watchdog` package can detect a wedged bus session (see Data Flow). | unit |
 | `bridge.py` | Orchestrator: reconcile, change → state publish, command → bus, desired-state enforcement. | unit (fakes) |
+| `mesh_pending.py` | Mesh primary write state machine: pending records, confirm/settle timers, write generations and feedback records; confirms by observation and applies a detached RPC's late outcome (#46/#225). No bus or MQTT imports. | unit |
 | `wired_feedback.py` | Pure reducer and renderer for wired-primary native observations, provisional requests, deadlines, and MQTT publication debt. | unit |
 | `mesh_leader.py` | Fleet-wide mesh leader election over MQTT (retained priority claim + heartbeat); gates the mesh bridge's publishes and writes. | unit |
 | `ha_control_protocol.py` | Versioned `brilliant/ha-control/v1` MQTT wire contract (shared verbatim with the HA integration): topic builders, canonical JSON encoding, strict payload validation. | unit |
@@ -88,9 +89,22 @@ bidirectional control.
   the deadline the caller gets `TimeoutError` but the closed-source RPC is
   **not cancelled**: it runs on detached, keeps its device lock until it
   settles, and logs its late completion or exception with the total latency
-  and receipt. A mesh primary that times out this way arms the normal
-  pending record (placeholder receipt), so HA shows `unknown` until an
-  observation settles it — the last snapshot is never republished as truth.
+  and receipt. Every admitted write reports its native outcome on its
+  admission ticket (`mark_settled`), including detached, cancelled and
+  never-issued writes. A mesh primary that times out this way arms the normal
+  pending record (placeholder receipt), so HA shows `unknown`; the last
+  snapshot is never republished as truth. While that RPC is still running the
+  mirror carries the pre-write value, so differing observations are ignored
+  until the ticket reports the late outcome (issue #225): a late failure
+  publishes `failed`, a late acceptance re-arms a full 80 s confirm window, and
+  a late timeout or cancellation resumes normal contradiction handling.
+  Acceptance is installed synchronously at native return and fenced against
+  older captures in the adapter's existing sequence domain. Its fixed
+  monotonic timer runs independently of MQTT publication, so broker delay
+  cannot renew the confirmation window. Matching freshness uses native capture
+  time, rather than delivery time. Newer contradictions take precedence over
+  old matching evidence at expiry, and reconnect retires the old session's
+  pending evidence.
   Only a write still unresolved at the fixed 15 s hard cap latches the
   write-timeout flag, and the coordinator rebuilds the session on its next
   tick; a single 5 s timeout no longer triggers a rebuild. No retry,
@@ -136,6 +150,36 @@ bidirectional control.
   membership; unmarked, duplicate or contradictory reports cannot grant new
   authority. Retaining an absent field in that binding does not make it a
   fresh observation for an issued command.
+  The raw mesh inventory is limited to 256 members, including infrastructure
+  without an HA entity. Capacity is checked before inspecting variables or
+  materializing peripheral snapshots. Overflow disables mesh command service
+  and clears its routes, subscriptions and feedback; wired service continues.
+  A routine complete read in a healthy, settled scope blocks new mesh admissions
+  until delivery settles, while existing loads and infrastructure retain native
+  write eligibility and the mesh stays ONLINE. Initial uncertainty, missing or
+  failed complete evidence, missing capture sequence, overflow, generation changes
+  and pending cleanup instead select OFFLINE and block all new native starts,
+  including infrastructure writers such as virtual-slider configuration. Recovery
+  requires a newer non-empty, settled fitting read and local acceptance of the
+  current ONLINE publication; an HA entity is not required for the native fence.
+  Positive per-PID checks still govern entity, route and subscription creation.
+  Already-issued RPCs keep their existing completion, locking and deadline contract.
+  Removal evidence is limited to coherent explicit whole-device deletion.
+  Per-peripheral deletion and missing IDs in complete inventories do not retire
+  loads; inventory-inferred removal is deferred. An empty read never retires
+  loads because the observer mirror can silently freeze or return empty
+  (poc-findings section 8b). It may finish a harmless transient read fence in an
+  already healthy scope, but cannot recover overflow, deletion, missing sequence,
+  cleanup or initial uncertainty. Recovery requires a newer non-empty settled
+  fitting read. Mesh cleanup runs in existing task storage while the shared
+  session can continue panel polling and election work.
+  One Bridge-owned task serializes retained ONLINE/OFFLINE publications and
+  commits only the current decision. Reconcile and poll request publication
+  without joining it; cancelling their callers cannot cancel the publisher.
+  Leadership loss revokes mesh authority immediately and requests background
+  teardown. Reacquisition waits for that teardown to exit, and final session
+  shutdown joins it before adapters close. See
+  [mesh availability ownership](design/mesh-availability-ownership.md).
 - **Scene/mode bridge (opt-in):** when `SCENE_BRIDGE_ENABLED=1`, a
   `SceneBridge` runs on the *same* bus and MQTT sessions (no second adapter):
   it publishes the panel's scene/mode catalogs and execution events under

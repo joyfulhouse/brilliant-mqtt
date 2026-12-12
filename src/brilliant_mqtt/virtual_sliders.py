@@ -1,15 +1,15 @@
 """Virtual HMI / Detached Slider Controller for Brilliant panels and BLE mesh switches.
 
 Provides full-resolution capacitive slider virtualization, multi-tap gesture
-classification, and runtime mode switching (``virtual`` vs. ``passthrough``) for:
+classification, and runtime mode switching for:
 
 1. **Panel Faceplate Sliders** (``faceplate_peripheral`` -> ``slider_config:<idx>``)
 2. **BLE Mesh Switches / Dimmers** (``ble_mesh`` -> ``switch_config:<mac>`` -> ``slider_config``)
 
 Architecture
 ------------
-- **Virtual Dimmer Hosting (0-255 + 5-Step + Swipe Gestures):**
-  For each configured slider in ``VIRTUAL`` mode, the daemon hosts a local
+- **Virtual Dimmer Hosting (1-255, stepped, or center-return gestures):**
+  For each configured slider in a virtual mode, the daemon hosts a local
   virtual peripheral (``vs_dimmer_<slider_id>``, ``peripheral_type=27``) on the
   panel's Thrift bus and binds the physical slider's ``CapTouchSliderConfig``
   Thrift struct to it. Before overwriting any ``CapTouchSliderConfig``, the daemon
@@ -35,15 +35,15 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Protocol, runtime_checkable
 
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import atomic_write_json
 from brilliant_mqtt.discovery import availability_topic, device_block, state_topic
-from brilliant_mqtt.model import BrilliantDevice
+from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance
 from brilliant_mqtt.protocols import (
     BusClient,
     MqttClient,
@@ -57,45 +57,16 @@ from brilliant_mqtt.slider_config import (
 from brilliant_mqtt.slider_config import (
     encode_slider_config as encode_slider_config,
 )
-from brilliant_mqtt.write_admission import Superseded
+from brilliant_mqtt.write_admission import AdmissionTicket, Superseded, WriteCancelled, WriteResult
 
 logger = logging.getLogger(__name__)
 
 VIRTUAL_DIMMER_PERIPHERAL_TYPE = 27  # PeripheralType.LIGHT
 
-SliderEventType = Literal[
-    "single_tap",
-    "double_tap",
-    "triple_tap",
-    "quadruple_tap",
-    "quintuple_tap",
-    "swipe_up",
-    "swipe_down",
-    "step_1",
-    "step_2",
-    "step_3",
-    "step_4",
-    "step_5",
-    "brightness_change",
-]
+_BOTTOM_OUT_WINDOW_S = 0.75
+_DEFAULT_SETTLE_S = 0.40
 
-ALL_SLIDER_EVENT_TYPES: tuple[SliderEventType, ...] = (
-    "single_tap",
-    "double_tap",
-    "triple_tap",
-    "quadruple_tap",
-    "quintuple_tap",
-    "swipe_up",
-    "swipe_down",
-    "step_1",
-    "step_2",
-    "step_3",
-    "step_4",
-    "step_5",
-    "brightness_change",
-)
-
-_TAP_COUNT_NAMES: dict[int, SliderEventType] = {
+_TAP_COUNT_NAMES: dict[int, str] = {
     1: "single_tap",
     2: "double_tap",
     3: "triple_tap",
@@ -103,20 +74,23 @@ _TAP_COUNT_NAMES: dict[int, SliderEventType] = {
     5: "quintuple_tap",
 }
 
-_STEP_EVENT_NAMES: dict[int, SliderEventType] = {
-    1: "step_1",
-    2: "step_2",
-    3: "step_3",
-    4: "step_4",
-    5: "step_5",
-}
-
 
 class SliderMode(str, Enum):
     """Operating mode of a physical capacitive slider."""
 
-    VIRTUAL = "virtual"
+    VIRTUAL_DIMMER = "virtual_dimmer"
+    VIRTUAL = VIRTUAL_DIMMER  # Compatibility with the original Python API.
+    STEPPED = "stepped"
+    GESTURE_50 = "gesture_50"
     PASSTHROUGH = "passthrough"
+
+    @classmethod
+    def _missing_(cls, value: object) -> SliderMode | None:
+        return cls.VIRTUAL_DIMMER if value == "virtual" else None
+
+
+_VALID_MODES = ("virtual", *(mode.value for mode in SliderMode))
+_VIRTUAL_SUBMODES = (SliderMode.STEPPED.value, SliderMode.GESTURE_50.value)
 
 
 # ---------------------------------------------------------------------------
@@ -163,10 +137,38 @@ class VirtualSliderSpec:
     step_delta_threshold: int = 40
     swipe_delta_threshold: int = 150
     tap_window_s: float = 0.45
-    settle_window_s: float = 0.0
+    settle_window_s: float | None = None
     default_mode: SliderMode = SliderMode.VIRTUAL
     scene_single_tap: str = ""
     scene_double_tap: str = ""
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.num_steps <= 255:
+            raise ValueError("num_steps must be 1..255")
+        if not 0 <= self.min_raw < self.max_raw:
+            raise ValueError("min_raw must be nonnegative and less than max_raw")
+
+    @property
+    def center_raw(self) -> int:
+        # The LED scale starts at zero even when the dimmer has a minimum.
+        return self.max_raw // 2
+
+    def step_raw(self, step: int) -> int:
+        if self.num_steps == 1:
+            return self.max_raw
+        return self.min_raw + round(
+            (step - 1) * (self.max_raw - self.min_raw) / (self.num_steps - 1)
+        )
+
+    def nearest_step(self, raw: int, previous: int | None = None) -> int:
+        if self.num_steps == 1:
+            return 1
+        spacing = (self.max_raw - self.min_raw) / (self.num_steps - 1)
+        # Hold the previous notch through small reversals near a midpoint.
+        margin = min(max(0, self.step_delta_threshold), spacing / 4)
+        if previous is not None and abs(raw - self.step_raw(previous)) < spacing / 2 + margin:
+            return previous
+        return max(1, min(self.num_steps, 1 + round((raw - self.min_raw) / spacing)))
 
     @property
     def virtual_peripheral_id(self) -> str:
@@ -219,7 +221,7 @@ class VirtualSliderSpec:
         step_delta_threshold: int = 40,
         swipe_delta_threshold: int = 150,
         tap_window_s: float = 0.45,
-        settle_window_s: float = 0.0,
+        settle_window_s: float | None = None,
     ) -> VirtualSliderSpec:
         """Build a :class:`VirtualSliderSpec` for a BLE mesh switch (``switch_config:<id>``)."""
         cfg_periph = (
@@ -264,7 +266,7 @@ class VirtualSliderSpec:
         step_delta_threshold: int = 40,
         swipe_delta_threshold: int = 150,
         tap_window_s: float = 0.45,
-        settle_window_s: float = 0.0,
+        settle_window_s: float | None = None,
     ) -> VirtualSliderSpec:
         """Build a :class:`VirtualSliderSpec` for a wired panel faceplate slider."""
         if slider_index < 0 or slider_index > 3:
@@ -300,10 +302,22 @@ class VirtualSliderState:
     raw_intensity: int = 1000
     step: int = 5
     is_on: bool = True
-    last_event: SliderEventType | None = None
+    last_event: str | None = None
     event_seq: int = 0
     original_slider_config: str | None = None
     binding_ready: bool = False
+    mesh_deferred: bool = False
+
+    def set_position(self, spec: VirtualSliderSpec, raw: int, *, dragging: bool = False) -> None:
+        if self.mode is SliderMode.STEPPED:
+            self.step = spec.nearest_step(raw, self.step if dragging else None)
+            raw = spec.step_raw(self.step)
+        else:
+            if self.mode is SliderMode.GESTURE_50:
+                raw = spec.center_raw
+            self.step = max(1, round(spec.raw_to_brightness(raw) / 255 * spec.num_steps))
+        self.raw_intensity = raw
+        self.brightness = spec.raw_to_brightness(raw)
 
 
 @dataclass(frozen=True)
@@ -315,6 +329,7 @@ class OrphanedSliderBinding:
     config_var_name: str
     original_slider_config: str
     slider_id: str | None
+    mesh_deferred: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -329,13 +344,15 @@ class _SliderClassifier:
         self,
         spec: VirtualSliderSpec,
         state: VirtualSliderState,
-        on_classified: Callable[[SliderEventType | None], Awaitable[None]],
+        on_classified: Callable[[str | None], Awaitable[None]],
+        set_variable: Callable[[str, int], Awaitable[None]],
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._spec = spec
         self._state = state
         self._on_classified = on_classified
+        self._set_variable = set_variable
         self._clock = clock
         self._sleep = sleep
 
@@ -343,7 +360,7 @@ class _SliderClassifier:
         self._tap_timer: asyncio.Task[None] | None = None
         self._intensity_timer: asyncio.Task[None] | None = None
         self._last_Tap_ts: float = 0.0
-        self._last_intensity_ts: float = 0.0
+        self._last_intensity_ts = float("-inf")
         self._baseline_raw: int = state.raw_intensity
 
     def cancel(self) -> None:
@@ -351,7 +368,8 @@ class _SliderClassifier:
         if self._tap_timer is not None and not self._tap_timer.done():
             self._tap_timer.cancel()
         self._tap_timer = None
-        self.cancel_intensity()
+        self._tap_count = 0
+        self.cancel_intensity(self._state.raw_intensity)
 
     def cancel_intensity(self, new_raw: int | None = None) -> None:
         """Cancel any pending intensity settle timer and optionally update baseline."""
@@ -359,10 +377,13 @@ class _SliderClassifier:
             self._intensity_timer.cancel()
         self._intensity_timer = None
         if new_raw is not None:
+            self._last_intensity_ts = float("-inf")
             self._baseline_raw = new_raw
 
     async def handle_virtual_var_set(self, var_name: str, value: Any) -> None:
         """Handle an external set on the hosted virtual peripheral (``on`` or ``intensity``)."""
+        if self._state.mode is SliderMode.PASSTHROUGH:
+            return
         now = self._clock()
         if var_name == "intensity":
             try:
@@ -375,12 +396,29 @@ class _SliderClassifier:
                 on_val = int(value)
             except (TypeError, ValueError):
                 return
-            self._state.is_on = bool(on_val)
-            if not self._spec.scene_single_tap and not self._spec.scene_double_tap:
+            if on_val not in (0, 1):
+                return
+            if not on_val:
+                # Keep the hosted target receptive to downward slides, even
+                # when the logical MQTT light is off.
+                await self._set_variable("on", 1)
+            if now - self._last_intensity_ts <= _BOTTOM_OUT_WINDOW_S:
+                if not on_val and self._state.mode is not SliderMode.GESTURE_50:
+                    self.cancel_intensity()
+                    await self._emit_locked_intensity(self._spec.min_raw)
+                    await self._set_variable("intensity", self._state.raw_intensity)
+                return
+            # A return from the bottom zone can report ON without a tap.
+            if on_val and self._state.is_on and self._tap_count == 0:
+                return
+            self._state.is_on = not self._state.is_on
+            if not self._spec.scene_single_tap:
                 self._record_tap(now)
 
     async def handle_scene_executed(self, scene_id: str) -> None:
         """Handle a ``last_executed_scene_id`` bus notification matching this slider."""
+        if self._state.mode is SliderMode.PASSTHROUGH:
+            return
         now = self._clock()
         if scene_id == self._spec.scene_single_tap and self._spec.scene_single_tap:
             self._record_tap(now, count_increment=1)
@@ -412,59 +450,55 @@ class _SliderClassifier:
         await self._on_classified(ev)
 
     async def _process_intensity(self, raw_val: int, now: float) -> None:
-        reset_gap = max(0.35, self._spec.settle_window_s * 1.5)
+        mode = self._state.mode
+        settle = self._spec.settle_window_s
+        if settle is None:
+            settle = 0.0 if mode is SliderMode.VIRTUAL_DIMMER else _DEFAULT_SETTLE_S
         if (
             self._intensity_timer is None or self._intensity_timer.done()
-        ) and now - self._last_intensity_ts > reset_gap:
+        ) and now - self._last_intensity_ts > max(0.35, settle * 1.5):
             self._baseline_raw = self._state.raw_intensity
         self._last_intensity_ts = now
+        self.cancel_intensity()
+        if settle <= 0:
+            await self._emit_locked_intensity(raw_val)
+        else:
+            self._intensity_timer = asyncio.create_task(self._finalize_intensity(raw_val, settle))
 
-        self._state.raw_intensity = raw_val
-        brightness = self._spec.raw_to_brightness(raw_val)
-        self._state.brightness = brightness
-
-        step = max(
-            1,
-            min(
-                self._spec.num_steps,
-                round((brightness / 255.0) * self._spec.num_steps),
-            ),
-        )
-        self._state.step = step
-
-        if self._spec.settle_window_s <= 0:
-            await self._emit_locked_intensity(raw_val, brightness, step)
-            return
-
-        if self._intensity_timer is not None and not self._intensity_timer.done():
-            self._intensity_timer.cancel()
-        self._intensity_timer = asyncio.create_task(
-            self._finalize_intensity(raw_val, brightness, step)
-        )
-
-    async def _finalize_intensity(self, raw_val: int, brightness: int, step: int) -> None:
+    async def _finalize_intensity(self, raw_val: int, settle: float) -> None:
         try:
-            await self._sleep(self._spec.settle_window_s)
+            await self._sleep(settle)
         except asyncio.CancelledError:
             return
-        await self._emit_locked_intensity(raw_val, brightness, step)
+        await self._emit_locked_intensity(raw_val)
 
-    async def _emit_locked_intensity(self, raw_val: int, brightness: int, step: int) -> None:
-        self._state.raw_intensity = raw_val
-        self._state.brightness = brightness
-        self._state.step = step
-        delta = raw_val - self._baseline_raw
-
-        event: SliderEventType = "brightness_change"
-        if abs(delta) >= self._spec.swipe_delta_threshold:
-            event = "swipe_up" if delta > 0 else "swipe_down"
-            self._baseline_raw = raw_val
-        elif abs(delta) >= self._spec.step_delta_threshold:
-            event = _STEP_EVENT_NAMES.get(step, "brightness_change")
-            self._baseline_raw = raw_val
-
-        self._state.last_event = event
-        self._state.event_seq += 1
+    async def _emit_locked_intensity(self, raw_val: int) -> None:
+        st = self._state
+        previous = st.step
+        st.set_position(self._spec, raw_val, dragging=True)
+        if st.mode is SliderMode.GESTURE_50:
+            if raw_val == st.raw_intensity:
+                return
+            event = "swipe_up" if raw_val > st.raw_intensity else "swipe_down"
+            await self._set_variable("intensity", st.raw_intensity)
+        elif st.mode is SliderMode.STEPPED:
+            if raw_val != st.raw_intensity:
+                await self._set_variable("intensity", st.raw_intensity)
+            if previous == st.step:
+                return
+            event = f"step_{st.step}"
+        else:
+            # Keep existing dimmer automations that listen for steps and swipes.
+            delta = raw_val - self._baseline_raw
+            event = "brightness_change"
+            if abs(delta) >= self._spec.swipe_delta_threshold:
+                event = "swipe_up" if delta > 0 else "swipe_down"
+                self._baseline_raw = raw_val
+            elif abs(delta) >= self._spec.step_delta_threshold:
+                event = f"step_{st.step}"
+                self._baseline_raw = raw_val
+        st.last_event = event
+        st.event_seq += 1
         await self._on_classified(event)
 
 
@@ -482,6 +516,11 @@ def _validate_spec_ownership(specs: list[VirtualSliderSpec]) -> None:
     targets = {(s.config_device_id, s.config_peripheral_id, s.config_var_name) for s in specs}
     if len(targets) != len(specs) or len({s.slider_id for s in specs}) != len(specs):
         raise ValueError("Virtual sliders must have unique IDs and physical targets")
+
+
+@runtime_checkable
+class _MeshSliderReadback(Protocol):
+    async def get_slider_readback(self, peripheral_id: str) -> BrilliantDevice | None: ...
 
 
 class VirtualSliderController:
@@ -502,6 +541,7 @@ class VirtualSliderController:
         owned_topics: RetainedTopicLedger | None = None,
         want_device: Callable[[str], bool] | None = None,
         is_mesh_leader: Callable[[], bool] = lambda: True,
+        mesh_native_ready: Callable[[], bool] = lambda: True,
     ) -> None:
         self._bus = bus
         self._mqtt = mqtt
@@ -516,6 +556,7 @@ class VirtualSliderController:
         self._owned_topics = owned_topics
         self._want_device = want_device
         self._is_mesh_leader = is_mesh_leader
+        self._mesh_native_ready = mesh_native_ready
 
         self._states: dict[str, VirtualSliderState] = {}
         self._orphaned_bindings: dict[str, OrphanedSliderBinding] = {}
@@ -605,7 +646,9 @@ class VirtualSliderController:
             st = self._states[sid]
             spec = self._specs[sid]
             mode_str = entry.get("mode")
-            if mode_str in (SliderMode.VIRTUAL.value, SliderMode.PASSTHROUGH.value):
+            if mode_str == "virtual" and entry.get("virtual_mode") in _VIRTUAL_SUBMODES:
+                mode_str = entry["virtual_mode"]
+            if mode_str in _VALID_MODES:
                 st.mode = SliderMode(mode_str)
             if isinstance(entry.get("brightness"), int):
                 st.brightness = max(1, min(255, int(entry["brightness"])))
@@ -621,8 +664,10 @@ class VirtualSliderController:
         data: dict[str, Any] = {}
         for sid, st in self._states.items():
             spec = self._specs[sid]
+            # Older agents reject the entire recovery file if an unbound row
+            # uses any mode other than virtual or passthrough.
             data[sid] = {
-                "mode": st.mode.value,
+                "mode": "passthrough" if st.mode is SliderMode.PASSTHROUGH else "virtual",
                 "brightness": st.brightness,
                 "step": st.step,
                 "is_on": st.is_on,
@@ -631,6 +676,8 @@ class VirtualSliderController:
                 "config_peripheral_id": spec.config_peripheral_id,
                 "config_var_name": spec.config_var_name,
             }
+            if st.mode.value in _VIRTUAL_SUBMODES:
+                data[sid]["virtual_mode"] = st.mode.value
         for sid, orphan in self._orphaned_bindings.items():
             data[sid] = {
                 "orphaned": True,
@@ -673,24 +720,63 @@ class VirtualSliderController:
                 self._last_exec_scene_ts = exec_dev.variables["last_executed_scene_id"].timestamp_ms
                 return
 
-    async def _restore_orphaned_bindings(self) -> None:
+    async def _read_back_binding(
+        self, device_id: str, peripheral_id: str
+    ) -> BrilliantDevice | None:
+        if device_id == "ble_mesh" and isinstance(self._bus, _MeshSliderReadback):
+            return await self._bus.get_slider_readback(peripheral_id)
+        return await self._bus.get_peripheral(device_id, peripheral_id)
+
+    async def _write_binding(
+        self, device_id: str, peripheral_id: str, setting: VarSet
+    ) -> WriteResult | None:
+        """Return None only when mesh admission refused the write before issue."""
+        if device_id != "ble_mesh":
+            return await self._bus.set_variables(device_id, peripheral_id, [setting])
+        ticket = AdmissionTicket()
+        issued = False
+
+        def on_issued(_: CaptureProvenance) -> None:
+            nonlocal issued
+            issued = True
+
+        ticket.set_issue_callback(on_issued)
+        try:
+            return await self._bus.set_variables(device_id, peripheral_id, [setting], ticket=ticket)
+        except WriteCancelled:
+            if issued:
+                raise
+            return None
+
+    async def _restore_orphaned_bindings(self, *, deferred_only: bool = False) -> None:
         """Restore original ``CapTouchSliderConfig`` for sliders removed from config."""
         for sid, orphan in list(self._orphaned_bindings.items()):
+            if deferred_only and (
+                orphan.config_device_id != "ble_mesh" or not orphan.mesh_deferred
+            ):
+                continue
             if orphan.config_device_id == "ble_mesh" and not self._is_mesh_leader():
                 continue
+            if orphan.mesh_deferred:
+                self._orphaned_bindings[sid] = replace(orphan, mesh_deferred=False)
             try:
-                result = await self._bus.set_variables(
+                result = await self._write_binding(
                     orphan.config_device_id,
                     orphan.config_peripheral_id,
-                    [VarSet(orphan.config_var_name, orphan.original_slider_config)],
+                    VarSet(orphan.config_var_name, orphan.original_slider_config),
                 )
+            except WriteCancelled:
+                continue
             except Exception:
                 logger.exception("Failed to restore orphaned slider binding for %s", sid)
+                continue
+            if result is None:
+                self._orphaned_bindings[sid] = replace(orphan, mesh_deferred=True)
                 continue
             if isinstance(result, Superseded):
                 continue
             try:
-                verify_dev = await self._bus.get_peripheral(
+                verify_dev = await self._read_back_binding(
                     orphan.config_device_id, orphan.config_peripheral_id
                 )
             except Exception:
@@ -729,7 +815,12 @@ class VirtualSliderController:
             for sid, spec in self._specs.items():
                 st = self._states[sid]
 
-                async def _on_classified(event: SliderEventType | None, _sid: str = sid) -> None:
+                st.set_position(spec, st.raw_intensity)
+
+                async def _set_variable(name: str, value: int, _sid: str = sid) -> None:
+                    await self._hosts[_sid].set_variable(name, value)
+
+                async def _on_classified(event: str | None, _sid: str = sid) -> None:
                     self._save_state_if_changed()
                     await self._publish_state(_sid, event=event)
 
@@ -737,6 +828,7 @@ class VirtualSliderController:
                     spec=spec,
                     state=st,
                     on_classified=_on_classified,
+                    set_variable=_set_variable,
                     clock=self._clock,
                     sleep=self._sleep,
                 )
@@ -747,7 +839,7 @@ class VirtualSliderController:
                     display_name=spec.name,
                     peripheral_type=VIRTUAL_DIMMER_PERIPHERAL_TYPE,
                     initial_variables={
-                        "on": 1 if st.is_on else 0,
+                        "on": 1,
                         "dimmable": 1,
                         "intensity": st.raw_intensity,
                         "max_intensity_value": spec.max_raw,
@@ -756,15 +848,20 @@ class VirtualSliderController:
                 )
 
                 async def _on_ext_set(
-                    var_name: str, val: Any, _clf: _SliderClassifier = classifier
+                    var_name: str, val: Any, _clf: _SliderClassifier = classifier, _sid: str = sid
                 ) -> None:
-                    await _clf.handle_virtual_var_set(var_name, val)
+                    # Firmware can replay cached values during host.start().
+                    if _sid in self._hosts:
+                        await _clf.handle_virtual_var_set(var_name, val)
 
                 host = self._host_factory(vspec, _on_ext_set)
                 await host.start()
                 self._hosts[sid] = host
+                if st.mode is not SliderMode.PASSTHROUGH:
+                    await host.set_variable("on", 1)
+                    await host.set_variable("intensity", st.raw_intensity)
 
-                st.binding_ready = await self._apply_slider_binding(spec, st.mode)
+                st.binding_ready = bool(await self._apply_slider_binding(spec, st.mode))
                 self._save_state_if_changed()
 
                 await self._publish_discovery(spec)
@@ -781,7 +878,20 @@ class VirtualSliderController:
             st = self._states[sid]
             if spec.config_device_id != "ble_mesh" and st.binding_ready:
                 continue
-            st.binding_ready = await self._apply_slider_binding(spec, st.mode)
+            st.binding_ready = bool(await self._apply_slider_binding(spec, st.mode))
+            await self._publish_state(sid)
+        self._save_state_if_changed()
+
+    async def reconcile_mesh_bindings(self) -> None:
+        """Finish deferred mesh bindings on an existing ready shared pass."""
+        if not self._is_mesh_leader():
+            return
+        await self._restore_orphaned_bindings(deferred_only=True)
+        for sid, spec in self._specs.items():
+            st = self._states[sid]
+            if spec.config_device_id != "ble_mesh" or st.binding_ready or not st.mesh_deferred:
+                continue
+            st.binding_ready = bool(await self._apply_slider_binding(spec, st.mode))
             await self._publish_state(sid)
         self._save_state_if_changed()
 
@@ -801,16 +911,28 @@ class VirtualSliderController:
     # Bus & MQTT Routing
     # ------------------------------------------------------------------
 
-    async def _apply_slider_binding(self, spec: VirtualSliderSpec, mode: SliderMode) -> bool:
-        """Write ``CapTouchSliderConfig`` to the target peripheral after backing up original."""
+    async def _apply_slider_binding(
+        self, spec: VirtualSliderSpec, mode: SliderMode, *, interactive: bool = False
+    ) -> bool | None:
+        """Back up and verify the binding. None means an interactive write was refused."""
         st = self._states[spec.slider_id]
-        if any(
-            orphan.slider_id == spec.slider_id
-            or (orphan.slider_id is None and st.original_slider_config is None)
-            or (orphan.config_device_id, orphan.config_peripheral_id, orphan.config_var_name)
-            == (spec.config_device_id, spec.config_peripheral_id, spec.config_var_name)
+        # Only a standing binding owns a retry, even for a same-mode request.
+        if not interactive:
+            st.mesh_deferred = False
+        blockers = [
+            orphan
             for orphan in self._orphaned_bindings.values()
-        ):
+            if (
+                orphan.slider_id == spec.slider_id
+                or (orphan.slider_id is None and st.original_slider_config is None)
+                or (orphan.config_device_id, orphan.config_peripheral_id, orphan.config_var_name)
+                == (spec.config_device_id, spec.config_peripheral_id, spec.config_var_name)
+            )
+        ]
+        if blockers:
+            # Finish the binding on the same pass that restores its original.
+            if not interactive and spec.config_device_id == "ble_mesh":
+                st.mesh_deferred = all(orphan.mesh_deferred for orphan in blockers)
             logger.warning("Deferring slider binding until pending originals are restored")
             return False
         if spec.config_device_id == "ble_mesh" and not self._is_mesh_leader():
@@ -818,7 +940,7 @@ class VirtualSliderController:
                 "Deferring ble_mesh slider_config binding for %s until mesh leader",
                 spec.slider_id,
             )
-            return False
+            return None if interactive else False
 
         current_b64: str | None = None
         try:
@@ -827,6 +949,19 @@ class VirtualSliderController:
             )
         except Exception:
             current_dev = None
+        else:
+            # During recovery the adapter can withhold the original before
+            # we even reach write admission. Retry the configured backup only.
+            if (
+                current_dev is None
+                and st.original_slider_config is None
+                and not interactive
+                and mode is st.mode
+                and spec.config_device_id == "ble_mesh"
+                and not self._mesh_native_ready()
+            ):
+                st.mesh_deferred = True
+                return False
 
         if current_dev is not None and spec.config_var_name in current_dev.variables:
             current_b64 = current_dev.variables[spec.config_var_name].value
@@ -855,7 +990,7 @@ class VirtualSliderController:
                         )
                         return False
 
-        if mode is SliderMode.VIRTUAL:
+        if mode is not SliderMode.PASSTHROUGH:
             if not st.original_slider_config:
                 logger.warning(
                     "Refusing to overwrite %s on %s/%s for slider %s in virtual mode: "
@@ -893,11 +1028,13 @@ class VirtualSliderController:
             return True
 
         try:
-            result = await self._bus.set_variables(
+            result = await self._write_binding(
                 spec.config_device_id,
                 spec.config_peripheral_id,
-                [VarSet(spec.config_var_name, target_b64)],
+                VarSet(spec.config_var_name, target_b64),
             )
+        except WriteCancelled:
+            return False
         except Exception:
             logger.exception(
                 "Failed to write %s on %s/%s for slider %s",
@@ -908,6 +1045,11 @@ class VirtualSliderController:
             )
             return False
 
+        if result is None:
+            if interactive:
+                return None
+            st.mesh_deferred = True
+            return False
         if isinstance(result, Superseded):
             logger.warning(
                 "slider_config write superseded on %s/%s for slider %s",
@@ -918,7 +1060,7 @@ class VirtualSliderController:
             return False
 
         try:
-            verify_dev = await self._bus.get_peripheral(
+            verify_dev = await self._read_back_binding(
                 spec.config_device_id, spec.config_peripheral_id
             )
         except Exception:
@@ -986,18 +1128,29 @@ class VirtualSliderController:
             await self._handle_light_command(slider_id, payload.strip())
 
     async def _handle_mode_command(self, slider_id: str, mode_str: str) -> None:
-        if mode_str not in (SliderMode.VIRTUAL.value, SliderMode.PASSTHROUGH.value):
+        if mode_str not in _VALID_MODES:
             logger.warning("Ignoring invalid slider mode %r for %s", mode_str, slider_id)
             return
         new_mode = SliderMode(mode_str)
         st = self._states[slider_id]
         spec = self._specs[slider_id]
-        if not await self._apply_slider_binding(spec, new_mode):
-            st.binding_ready = False
+        applied = await self._apply_slider_binding(spec, new_mode, interactive=True)
+        if not applied:
+            if applied is False:
+                st.binding_ready = False
             await self._publish_state(slider_id)
             return
         st.binding_ready = True
+        st.mesh_deferred = False
         st.mode = new_mode
+        st.set_position(spec, st.raw_intensity)
+        classifier = self._classifiers.get(slider_id)
+        if classifier is not None:
+            classifier.cancel()
+        host = self._hosts.get(slider_id)
+        if host is not None and new_mode is not SliderMode.PASSTHROUGH:
+            await host.set_variable("on", 1)
+            await host.set_variable("intensity", st.raw_intensity)
         self._save_state_if_changed()
         await self._publish_state(slider_id, event=None)
 
@@ -1033,18 +1186,13 @@ class VirtualSliderController:
         spec = self._specs[slider_id]
         st = self._states[slider_id]
         st.is_on = is_on
-        st.brightness = brightness
-        st.raw_intensity = spec.brightness_to_raw(brightness)
-        st.step = max(
-            1,
-            min(spec.num_steps, round((brightness / 255.0) * spec.num_steps)),
-        )
+        st.set_position(spec, spec.brightness_to_raw(brightness))
         clf = self._classifiers.get(slider_id)
         if clf is not None:
             clf.cancel_intensity(new_raw=st.raw_intensity)
         host = self._hosts.get(slider_id)
         if host is not None:
-            await host.set_variable("on", 1 if is_on else 0)
+            await host.set_variable("on", 1)
             await host.set_variable("intensity", st.raw_intensity)
         self._save_state_if_changed()
         await self._publish_state(slider_id, event=None)
@@ -1099,7 +1247,7 @@ class VirtualSliderController:
         dev_block = device_block(self._panel)
         uid_base = f"brilliant_{self._panel}_vs_{sid}"
 
-        # 1. Select entity: Mode (virtual vs passthrough)
+        # 1. Select entity: Mode
         select_uid = f"{uid_base}_mode"
         select_cfg = {
             "availability": availability,
@@ -1109,7 +1257,7 @@ class VirtualSliderController:
             "entity_category": "config",
             "icon": "mdi:tune-vertical",
             "name": f"{spec.name} Slider Mode",
-            "options": [SliderMode.VIRTUAL.value, SliderMode.PASSTHROUGH.value],
+            "options": [mode.value for mode in SliderMode],
             "state_topic": st_topic,
             "unique_id": select_uid,
             "value_template": "{{ value_json.mode }}",
@@ -1183,7 +1331,13 @@ class VirtualSliderController:
             "availability": availability,
             "availability_mode": "all",
             "device": dev_block,
-            "event_types": list(ALL_SLIDER_EVENT_TYPES),
+            "event_types": [
+                *_TAP_COUNT_NAMES.values(),
+                "swipe_up",
+                "swipe_down",
+                "brightness_change",
+                *(f"step_{i}" for i in range(1, spec.num_steps + 1)),
+            ],
             "icon": "mdi:gesture-tap-button",
             "name": f"{spec.name} Action",
             "state_topic": ev_topic,
@@ -1194,7 +1348,7 @@ class VirtualSliderController:
             json.dumps(event_cfg, sort_keys=True),
         )
 
-    async def _publish_state(self, slider_id: str, *, event: SliderEventType | None = None) -> None:
+    async def _publish_state(self, slider_id: str, *, event: str | None = None) -> None:
         st = self._states[slider_id]
         state_payload = {
             "state": "ON" if st.is_on else "OFF",
@@ -1218,6 +1372,8 @@ class VirtualSliderController:
                 "step": st.step,
                 "seq": st.event_seq,
             }
+            if st.mode is SliderMode.GESTURE_50 and event in ("swipe_up", "swipe_down"):
+                event_payload["step_delta"] = 1 if event == "swipe_up" else 2
             await self._mqtt.publish(
                 self._event_topic(slider_id),
                 json.dumps(event_payload, sort_keys=True),
@@ -1329,10 +1485,7 @@ def _valid_persisted_state(data: Any) -> bool:
         and "original_slider_config" in entry
         and (
             entry["original_slider_config"] is not None
-            or (
-                entry.get("orphaned") is not True
-                and entry.get("mode") in (SliderMode.VIRTUAL.value, SliderMode.PASSTHROUGH.value)
-            )
+            or (entry.get("orphaned") is not True and entry.get("mode") in _VALID_MODES)
         )
         and (
             entry.get("orphaned") is not True
@@ -1438,6 +1591,9 @@ async def restore_all_persisted_slider_bindings(
                     cfg_periph,
                     [VarSet(cfg_var, orig_cfg)],
                 )
+            except WriteCancelled:
+                all_restored = False
+                continue
             except Exception:
                 logger.exception("Failed to restore slider binding for %s", sid)
                 all_restored = False

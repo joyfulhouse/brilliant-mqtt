@@ -107,6 +107,20 @@ The 20 load peripherals share motion scoring and power-related variables in addi
 
 Mesh LIGHT instances use `on`, `intensity`, `dimmable`, display/room information, power, compatibility flags, motion score, thresholds, and update state. Their intensity denominator can differ from wired gangs; use the instance's own scale.
 
+Brilliant's [mesh configuration helper](https://github.com/Brilliant-Home-Technology-Public/lib/blob/ff334ea4e6ea8d683bf20e4ae22c65fb5f0c6098/src/lib/message_bus_api/peripherals/mesh_configuration_utils.py#L9-L13)
+allows GENERIC_ON_OFF, LIGHT and ALWAYS_ON for switches. Its
+[switch fixture](https://github.com/Brilliant-Home-Technology-Public/lib/blob/ff334ea4e6ea8d683bf20e4ae22c65fb5f0c6098/src/lib/test_helpers/data_helpers.py#L999-L1045)
+defaults to LIGHT with writable `on`, `dimmable=0` and an `intensity` value.
+The bridge honors the explicit dimming flag even when intensity is present.
+
+For #307, the five motion entities are consistent with an ALWAYS_ON mesh load.
+The report has no native capture establishing its type or writability. The
+bridge exposes a switch for a type-46 `ble_mesh` load only when its own `on`
+is externally settable and reads `0` or `1`. Wired ALWAYS_ON gangs remain
+monitoring-only. To investigate a motion-only device, compare its native
+type, `on` presence, value and writability, and `dimmable` flag with a working
+load. If it lacks `on`, check the paired SWITCH_CONFIGURATION slider target.
+
 Mesh motion required special handling. The firmware's `movement_detected` latch did not behave as a useful live sensor in testing. The bridge derives motion from `motion_score`, gates it on `enable_motion_score`, and reconciles the desired reporting state.
 
 ### SWITCH_CONFIGURATION
