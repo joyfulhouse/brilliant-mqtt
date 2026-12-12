@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import importlib
 from collections.abc import Callable, Mapping
 from functools import partial
-from typing import cast
 
 import aiohttp
 from homeassistant.core import HomeAssistant
@@ -16,6 +14,8 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from . import plugin_bundled
 from .const import DOMAIN
+from .entry_data import PanelConfig
+from .kiosk_adapter import KioskAdapter, reviewed_client
 from .plugin_catalog import PluginCatalog
 from .plugin_lifecycle import (
     PluginAdapter,
@@ -29,6 +29,7 @@ from .plugin_lifecycle import (
 )
 from .plugin_manifest import (
     PluginManifest,
+    PluginValidationError,
     digest,
     identifier,
     integer,
@@ -43,6 +44,25 @@ from .provisioning_journal import Store
 from .shell import PanelShell
 
 INVENTORIES: Mapping[str, tuple[ReviewedFile, ...]] = {}
+
+
+def kiosk_clients(catalog: PluginCatalog | None, panel: PanelConfig) -> dict[str, str]:
+    """List only fully pinned, ARMv7-qualified releases for this physical panel."""
+    clients: dict[str, str] = {}
+    if not catalog:
+        return clients
+    for release in catalog.manifests:
+        pin = release.manifest_sha256
+        if release.id != "ha_kiosk" or not reviewed_client(
+            panel.panel, panel.identity_fingerprint, pin, release.firmware_profiles
+        ):
+            continue
+        try:
+            plugin_bundled.kiosk_inventory(release)
+        except PluginValidationError:
+            continue
+        clients[pin] = f"{release.publisher} / {release.version} ({pin[:12]})"
+    return clients
 
 
 def _check(valid: bool) -> None:
@@ -148,8 +168,7 @@ def adapter_for(name: str, plugin_id: str, shell: PanelShell) -> PluginAdapter:
     """Never use a manifest string as a module, class, shell command or path."""
     if (name, plugin_id) != ("ha_kiosk", "ha_kiosk"):
         raise PluginError("plugin_adapter_unavailable")
-    module = importlib.import_module(".kiosk_adapter", __package__)
-    return cast(PluginAdapter, module.KioskAdapter(shell))
+    return KioskAdapter(shell)
 
 
 async def apply_plugin(
@@ -167,7 +186,11 @@ async def apply_plugin(
         if not catalog or not release:
             raise PluginError("plugin_not_reviewed")
         await accept_catalog(hass, catalog)
-        inventory = INVENTORIES[operation.target]
+        inventory = (
+            plugin_bundled.kiosk_inventory(release)
+            if release.id == "ha_kiosk"
+            else INVENTORIES[operation.target]
+        )
     adapter = await hass.async_add_executor_job(
         adapter_for,
         _adapter_name(release) if release else before.adapter,

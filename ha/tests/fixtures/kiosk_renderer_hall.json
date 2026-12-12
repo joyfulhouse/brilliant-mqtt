@@ -1,0 +1,7 @@
+{
+  "panel": "hall",
+  "path": "/dashboard-wall/overview",
+  "css_width": 360,
+  "css_height": 640,
+  "device_scale_factor": 2
+}

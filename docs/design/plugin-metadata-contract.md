@@ -6,6 +6,48 @@ default-off `plugins_enabled` option. Switching it on only exposes the catalog.
 No real releases, inventories or firmware qualifications ship. Opening the
 form or opting in does not contact a panel.
 
+## Dashboard assignments
+
+**Configure > Advanced > Assign a dashboard** is available with plugins off.
+Choose one physical panel. Enter `/lovelace` or a hyphenated dashboard slug
+such as `/dashboard-wall`, optionally followed by a view such as `/0` or
+`/overview`. Each segment starts with an ASCII letter or digit and contains
+up to 64 letters, digits, underscores or hyphens. Slashes are separators, not
+trailing delimiters. No other URL syntax, percent escapes or whitespace is
+accepted. This checks syntax, not whether the dashboard exists or is authorized.
+
+The HA fleet stores `dashboard_assignments` by subentry ID. Each record binds
+the panel slug, verified SSH fingerprint, path and optional reviewed manifest
+SHA-256. Changed or ambiguous physical identities do not inherit plans.
+`plugin_dashboard.assignment_for(entry, subentry_id)` returns the current
+assignment or `None`; `assignment.renderer_config()` emits only the fields in
+`ha/tests/fixtures/kiosk_renderer_hall.json`. The trusted renderer supplies its
+own Home Assistant origin and access policy. It renders at 360 x 640 CSS pixels
+with device scale factor 2 for a 720 x 1280 ARMv7 touchscreen. Only the
+stdlib client belongs on the panel; framebuffer geometry and BGRA/zlib frame
+transport are not operator-editable HA settings. A plan is neither a
+credential nor a grant to start a renderer or hand off the display.
+
+For an independently qualified profile, first opt in under **Managed plugins**,
+then select a reviewed client in **Assign a dashboard**. Saving the pin still
+does not install anything. Reopen **Managed plugins**, select that same panel,
+check the path, permissions and exact manifest digest, and explicitly confirm.
+Re-pin before a manual update or rollback. Disable before changing the path or
+clearing a plan. Recovery and removal do not require a plan or a catalog.
+
+The integration release must review the `ha_kiosk` manifest and artifact
+size/digest, and include the exact build receipt bytes under the manifest
+digest in `plugin_bundled.KIOSK_INVENTORIES`. The expected archive is
+`brilliant-ha-kiosk-client-<version>.tar.gz`; its receipt has `sha256`,
+`size_bytes`, and an ordered `files` array (path, size_bytes, sha256, mode).
+Only `bin/ha-kiosk-client` (0755) and `brilliant_kiosk_client/*.py` (0644)
+are admitted. Never fetch a receipt as a trust root. A separate kiosk review
+must bind the physical fingerprint, helper hash, firmware, ARMv7 architecture
+and approved manifests. HA checks these before contact and rechecks the
+selected assignment during rollout. The existing adapter and independent
+helper still have to verify live eligibility, the staged tree and stock
+restoration before takeover. Neither a real release nor a review ships here.
+
 ## Managed lifecycle
 
 Reopen Managed plugins, choose a panel, then review a specific operation,
