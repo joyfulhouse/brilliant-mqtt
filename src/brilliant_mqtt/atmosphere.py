@@ -41,12 +41,14 @@ import re
 import socket
 import ssl
 import struct
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
@@ -58,7 +60,6 @@ from brilliant_mqtt.ambilight import (
     _GuardedStatePublisher,
     _privacy_capture_blocked,
     _read_privacy_epoch,
-    is_privacy_shutter_closed,
 )
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import atomic_write_json
@@ -73,6 +74,46 @@ from brilliant_mqtt.protocols import (
 from brilliant_mqtt.retained_topics import RetainedTopicLedger
 
 _T = TypeVar("_T")
+
+# asyncio.to_thread copies the calling context, including the original grant.
+# The callable checks live state even after cancellation of the async waiter.
+_authorized: ContextVar[Callable[[], bool]] = ContextVar(
+    "atmosphere_authorized", default=lambda: True
+)
+
+
+class _ExpiredGrant(Exception):
+    pass
+
+
+def _check_grant() -> None:
+    if not _authorized.get()():
+        raise _ExpiredGrant
+
+
+async def _provider_call(call: Callable[..., _T], *args: Any) -> _T:
+    def run() -> _T:
+        _check_grant()
+        return call(*args)
+
+    _check_grant()
+    result = await asyncio.to_thread(run)
+    _check_grant()
+    return result
+
+
+class _NoProviderRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        return None
+
+
+def _open_provider(req: urllib.request.Request, *, timeout: float) -> Any:
+    opener = urllib.request.build_opener(_NoProviderRedirects())
+    _check_grant()
+    return opener.open(req, timeout=timeout)
+
 
 logger = logging.getLogger(__name__)
 
@@ -512,6 +553,9 @@ class CuratorAdapter(Protocol):
     """Protocol for conversational STT + visual photo curation."""
 
     @property
+    def supports_audio(self) -> bool: ...
+
+    @property
     def personal_photo_count(self) -> int:
         """Number of loaded personal album photos."""
         ...
@@ -657,6 +701,7 @@ class CastV2PhotoClient:
         self._connect_timeout_s = connect_timeout_s
         self._io_timeout_s = io_timeout_s
         self._io_lock = asyncio.Lock()
+        self._writer_lock = threading.Lock()
         self._sock: ssl.SSLSocket | None = None
         self._transport_id: str | None = None
         self._session_id: str | None = None
@@ -671,13 +716,21 @@ class CastV2PhotoClient:
         if not self._host or not photo.url.startswith("https://"):
             return False
         async with self._io_lock:
-            return await asyncio.to_thread(self._show_photo_sync, photo)
+            return await asyncio.to_thread(self._write_photo, photo)
 
     async def turn_off(self) -> None:
         if not self._host:
             return
         async with self._io_lock:
-            await asyncio.to_thread(self._turn_off_sync)
+            await asyncio.to_thread(self._stop_writer)
+
+    def _write_photo(self, photo: CuratedPhoto) -> bool:
+        with self._writer_lock:
+            return self._show_photo_sync(photo)
+
+    def _stop_writer(self) -> None:
+        with self._writer_lock:
+            self._turn_off_sync()
 
     def _close_socket_sync(self) -> None:
         sock = self._sock
@@ -770,6 +823,8 @@ class CastV2PhotoClient:
 
     def _show_photo_sync(self, photo: CuratedPhoto) -> bool:
         for attempt in range(2):
+            if not _authorized.get()():
+                return False
             try:
                 tls, transport_id = self._ensure_session_sync()
                 load_req = self._next_req_id()
@@ -789,14 +844,12 @@ class CastV2PhotoClient:
                         },
                     },
                 }
-                tls.sendall(
-                    encode_cast_message(
-                        "sender-0",
-                        transport_id,
-                        _NS_MEDIA,
-                        json.dumps(load_payload),
-                    )
+                frame = encode_cast_message(
+                    "sender-0", transport_id, _NS_MEDIA, json.dumps(load_payload)
                 )
+                if not _authorized.get()():
+                    return False
+                tls.sendall(frame)
                 return True
             except Exception as exc:
                 self._close_socket_sync()
@@ -1302,7 +1355,7 @@ class AlsaMicrophoneAdapter:
                         return None
                     chunk = await asyncio.wait_for(proc.stdout.read(chunk_bytes), timeout=1.5)
                     if not chunk:
-                        break
+                        raise OSError("arecord ended before capture completed")
                     if self._blocked(epoch):
                         pcm_buf[:] = b"\x00" * len(pcm_buf)
                         pcm_buf.clear()
@@ -1332,6 +1385,10 @@ class AlsaMicrophoneAdapter:
             except (TimeoutError, asyncio.TimeoutError):
                 pass
             finally:
+                if self._blocked(epoch):
+                    pcm_buf[:] = b"\x00" * len(pcm_buf)
+                    pcm_buf.clear()
+                    pre_roll.clear()
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
                 with contextlib.suppress(Exception):
@@ -1399,6 +1456,10 @@ class HttpAtmosphereCurator:
         self._album_loaded = False
 
     @property
+    def supports_audio(self) -> bool:
+        return bool(self._gemini_api_key or self._stt_url)
+
+    @property
     def personal_photo_count(self) -> int:
         return self._album_store.count
 
@@ -1427,7 +1488,7 @@ class HttpAtmosphereCurator:
     ) -> tuple[str, CuratedTopicBatch | None]:
         await self.ensure_initial_album_loaded()
         if self._stt_url:
-            transcript = await asyncio.to_thread(self._post_stt_sync, wav_bytes)
+            transcript = await _provider_call(self._post_stt_sync, wav_bytes)
             if not transcript:
                 return "", None
             batch = await self.curate_text(transcript, context, recent_keywords)
@@ -1436,7 +1497,7 @@ class HttpAtmosphereCurator:
         if not self._gemini_api_key:
             return "", None
 
-        parsed = await asyncio.to_thread(
+        parsed = await _provider_call(
             self._call_gemini_multimodal_sync, wav_bytes, context, recent_keywords
         )
         transcript = str(parsed.get("transcript") or "").strip()
@@ -1498,7 +1559,7 @@ class HttpAtmosphereCurator:
             )
 
         if self._curate_url:
-            ext = await asyncio.to_thread(
+            ext = await _provider_call(
                 self._call_external_curate_sync, clean, context, recent_keywords
             )
             if ext is not None:
@@ -1517,7 +1578,7 @@ class HttpAtmosphereCurator:
         candidates: list[dict[str, Any]] = []
         if self._gemini_api_key:
             with contextlib.suppress(Exception):
-                parsed = await asyncio.to_thread(
+                parsed = await _provider_call(
                     self._call_gemini_text_sync, clean, context, recent_keywords
                 )
                 raw = parsed.get("candidates")
@@ -1551,8 +1612,6 @@ class HttpAtmosphereCurator:
         for _ in range(len(_DEFAULT_AMBIENT_TOPICS)):
             theme = _DEFAULT_AMBIENT_TOPICS[self._ambient_idx % len(_DEFAULT_AMBIENT_TOPICS)]
             self._ambient_idx += 1
-            if theme.lower() in {r.lower() for r in recent_keywords}:
-                continue
             photos = await self._fetch_photos_for_topic(theme, topic_root=theme)
             if photos:
                 return CuratedTopicBatch(topic=theme, photos=tuple(photos), score=5.0)
@@ -1625,18 +1684,18 @@ class HttpAtmosphereCurator:
         urls: list[str] = []
         source = "stock"
         if is_answer or wiki_query:
-            urls = await asyncio.to_thread(self._fetch_wikipedia_urls_sync, wiki_query or keyword)
+            urls = await _provider_call(self._fetch_wikipedia_urls_sync, wiki_query or keyword)
             source = "wikipedia"
         if len(urls) < 4 and self._pexels_api_key:
-            pexels_urls = await asyncio.to_thread(self._fetch_pexels_urls_sync, keyword)
+            pexels_urls = await _provider_call(self._fetch_pexels_urls_sync, keyword)
             for u in pexels_urls:
                 if u not in urls:
                     urls.append(u)
         if not urls:
-            urls = await asyncio.to_thread(self._fetch_wikimedia_commons_urls_sync, keyword)
+            urls = await _provider_call(self._fetch_wikimedia_commons_urls_sync, keyword)
             source = "wikimedia"
         if not urls:
-            urls = await asyncio.to_thread(self._fetch_wikipedia_urls_sync, keyword)
+            urls = await _provider_call(self._fetch_wikipedia_urls_sync, keyword)
             source = "wikipedia"
         return [
             CuratedPhoto(
@@ -1656,7 +1715,7 @@ class HttpAtmosphereCurator:
             method="POST",
             headers={"Content-Type": "audio/wav"},
         )
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
+        with _open_provider(req, timeout=8.0) as resp:
             data = json.loads(resp.read(131_072).decode("utf-8"))
         return str(data.get("text") or data.get("transcript") or "").strip()
 
@@ -1689,7 +1748,7 @@ class HttpAtmosphereCurator:
             method="POST",
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
+        with _open_provider(req, timeout=8.0) as resp:
             data = json.loads(resp.read(262_144).decode("utf-8"))
         if not data.get("matched"):
             return None
@@ -1791,7 +1850,7 @@ class HttpAtmosphereCurator:
             method="POST",
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
+        with _open_provider(req, timeout=10.0) as resp:
             data = json.loads(resp.read(262_144).decode("utf-8"))
         text = (
             data.get("candidates", [{}])[0]
@@ -1834,7 +1893,7 @@ class HttpAtmosphereCurator:
             method="POST",
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
+        with _open_provider(req, timeout=8.0) as resp:
             data = json.loads(resp.read(262_144).decode("utf-8"))
         text = (
             data.get("candidates", [{}])[0]
@@ -1860,7 +1919,7 @@ class HttpAtmosphereCurator:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=6.0) as resp:
+            with _open_provider(req, timeout=6.0) as resp:
                 data = json.loads(resp.read(262_144).decode("utf-8"))
         except Exception:
             return []
@@ -1889,7 +1948,7 @@ class HttpAtmosphereCurator:
         url = f"https://commons.wikimedia.org/w/api.php?{params}"
         req = urllib.request.Request(url, headers={"User-Agent": "BrilliantAtmosphere/1.0"})
         try:
-            with urllib.request.urlopen(req, timeout=6.0) as resp:
+            with _open_provider(req, timeout=6.0) as resp:
                 data = json.loads(resp.read(262_144).decode("utf-8"))
         except Exception:
             return []
@@ -1916,7 +1975,7 @@ class HttpAtmosphereCurator:
         )
         req = urllib.request.Request(search_url, headers={"User-Agent": "BrilliantAtmosphere/1.0"})
         try:
-            with urllib.request.urlopen(req, timeout=6.0) as resp:
+            with _open_provider(req, timeout=6.0) as resp:
                 sdata = json.loads(resp.read(131_072).decode("utf-8"))
         except Exception:
             return []
@@ -1933,7 +1992,7 @@ class HttpAtmosphereCurator:
                 sum_url, headers={"User-Agent": "BrilliantAtmosphere/1.0"}
             )
             try:
-                with urllib.request.urlopen(sreq, timeout=5.0) as sresp:
+                with _open_provider(sreq, timeout=5.0) as sresp:
                     pdata = json.loads(sresp.read(131_072).decode("utf-8"))
             except Exception:
                 continue
@@ -1963,6 +2022,7 @@ class AtmosphereController:
         display: PhotoDisplaySink,
         mic: MicrophoneCaptureAdapter,
         curator: CuratorAdapter,
+        voice_enabled: bool = False,
         bus: BusClient | None = None,
         host_factory: Callable[
             [VirtualPeripheralSpec, Callable[[str, Any], Awaitable[None]]],
@@ -1986,6 +2046,7 @@ class AtmosphereController:
         self._display = display
         self._mic = mic
         self._curator = curator
+        self._voice_enabled = voice_enabled and curator.supports_audio
         self._bus = bus
         self._host_factory = host_factory
         self._peripheral_id = peripheral_id
@@ -2001,6 +2062,8 @@ class AtmosphereController:
         self._sleep = sleep
 
         self._enabled = False
+        self._generation = 0
+        self._accept_native_input = False
         self._slider_pct = DEFAULT_SLIDER_PCT
         self._delay_s = slider_pct_to_delay_s(DEFAULT_SLIDER_PCT)
         self._closed = False
@@ -2014,8 +2077,8 @@ class AtmosphereController:
         self._current_batch_idx = 0
         self._next_slot_batch: CuratedTopicBatch | None = None
         self._next_slot_epoch: PrivacyEpoch | None = None
-        self._last_conversational_photo: CuratedPhoto | None = None
-        self._last_conversational_epoch: PrivacyEpoch | None = None
+        self._batch_epoch: PrivacyEpoch | None = None
+        self._context_epoch: PrivacyEpoch | None = None
         self._rolling_context: deque[str] = deque(maxlen=4)
         self._recent_keywords: deque[str] = deque(maxlen=25)
 
@@ -2040,16 +2103,28 @@ class AtmosphereController:
 
     @property
     def current_photo(self) -> CuratedPhoto | None:
-        if (
-            self._current_photo is not None
-            and self._current_photo == self._last_conversational_photo
-            and self._is_blocked_by_privacy(self._last_conversational_epoch)
-        ):
-            self._current_photo = None
-            self._last_conversational_photo = None
-            self._last_conversational_epoch = None
-            self._rolling_context.clear()
+        self._forget_expired()
         return self._current_photo
+
+    def _forget_expired(self) -> None:
+        if self._batch_epoch is not None and self._is_blocked_by_privacy(self._batch_epoch):
+            self._current_photo = None
+            self._current_batch.clear()
+            self._batch_epoch = None
+        if self._next_slot_epoch is not None and self._is_blocked_by_privacy(self._next_slot_epoch):
+            self._next_slot_batch = None
+            self._next_slot_epoch = None
+        if self._context_epoch is not None and self._is_blocked_by_privacy(self._context_epoch):
+            self._rolling_context.clear()
+            self._recent_keywords.clear()
+            self._context_epoch = None
+
+    def _guard_conversation(self, epoch: PrivacyEpoch | None) -> None:
+        parent = _authorized.get()
+        _authorized.set(lambda: parent() and not self._is_blocked_by_privacy(epoch))
+        _check_grant()
+        self._forget_expired()
+        self._context_epoch = epoch
 
     def _is_blocked_by_privacy(self, epoch: PrivacyEpoch | None) -> bool:
         return self._closed or _privacy_capture_blocked(
@@ -2057,7 +2132,7 @@ class AtmosphereController:
         )
 
     def _is_mic_allowed_now(self) -> bool:
-        return not self._closed and not is_privacy_shutter_closed(privacy_off=self._privacy_off)
+        return not self._is_blocked_by_privacy(_read_privacy_epoch(self._privacy_epoch))
 
     # ------------------------------------------------------------------
     # Persistence
@@ -2105,6 +2180,7 @@ class AtmosphereController:
             await self._publish_discovery()
             await self._subscribe_commands()
             await self._publish_state()
+            self._accept_native_input = True
         except BaseException:
             try:
                 await self.shutdown()
@@ -2119,6 +2195,7 @@ class AtmosphereController:
 
     async def shutdown(self) -> None:
         self._closed = True
+        self._forget_expired()
         was_enabled = self._enabled
         self._enabled = False
         tasks = set(self._work_tasks)
@@ -2140,7 +2217,7 @@ class AtmosphereController:
             vhost = self._virtual_host
             self._virtual_host = None
             with contextlib.suppress(Exception):
-                await vhost.shutdown()
+                await asyncio.wait_for(vhost.shutdown(), timeout=5.0)
 
     async def _start_virtual_peripheral(self) -> None:
         if self._host_factory is None:
@@ -2175,9 +2252,11 @@ class AtmosphereController:
             ),
             room_ids=rooms,
         )
-        vhost = self._host_factory(spec, self._on_virtual_peripheral_push)
-        await vhost.start()
-        self._virtual_host = vhost
+        self._virtual_host = self._host_factory(spec, self._on_virtual_peripheral_push)
+        await self._virtual_host.start()
+        # Firmware may replay cached writes during registration. OFF is authoritative.
+        await self._virtual_host.set_variable("on", 0)
+        await self._virtual_host.set_variable("intensity", self._slider_pct * 10)
 
     async def _sync_virtual_ui(self) -> None:
         vhost = self._virtual_host
@@ -2188,7 +2267,7 @@ class AtmosphereController:
             await vhost.set_variable("intensity", self._slider_pct * 10)
 
     async def _on_virtual_peripheral_push(self, var_name: str, value: Any) -> None:
-        if self._closed:
+        if self._closed or not self._accept_native_input:
             return
         if self._virtual_host is not None and var_name not in ("on", "intensity"):
             with contextlib.suppress(Exception):
@@ -2200,7 +2279,7 @@ class AtmosphereController:
         elif var_name == "intensity":
             try:
                 raw_int = int(float(str(value).strip()))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return
             if raw_int <= 0:
                 await self.set_enabled(False)
@@ -2217,13 +2296,20 @@ class AtmosphereController:
             return
         was_enabled = self._enabled
         self._enabled = bool(enabled)
+        if self._enabled != was_enabled:
+            self._generation += 1
+        generation = self._generation
         if self._enabled and not was_enabled:
             if reset_default_slider:
                 self._slider_pct = DEFAULT_SLIDER_PCT
                 self._delay_s = slider_pct_to_delay_s(DEFAULT_SLIDER_PCT)
                 self._save_state_if_changed()
             await self._sync_virtual_ui()
+            if self._closed or generation != self._generation:
+                return
             await self._couple_ambiled(True)
+            if self._closed or generation != self._generation:
+                return
             await self.advance_photo()
             self._sync_background_tasks()
         elif not self._enabled and was_enabled:
@@ -2233,6 +2319,9 @@ class AtmosphereController:
             self._next_slot_batch = None
             self._next_slot_epoch = None
             self._rolling_context.clear()
+            self._recent_keywords.clear()
+            self._context_epoch = None
+            self._batch_epoch = None
             await self._sync_virtual_ui()
             await self._display.turn_off()
             await self._couple_ambiled(False)
@@ -2302,7 +2391,7 @@ class AtmosphereController:
         if self._enabled and not self._closed:
             if self._slot_task is None or self._slot_task.done():
                 self._slot_task = asyncio.create_task(self._slot_loop())
-            if self._listen_task is None or self._listen_task.done():
+            if self._voice_enabled and (self._listen_task is None or self._listen_task.done()):
                 self._listen_task = asyncio.create_task(self._listen_loop())
         else:
             for task in (self._slot_task, self._listen_task):
@@ -2314,9 +2403,20 @@ class AtmosphereController:
     async def _run_tracked(
         self, operation: Callable[[], Coroutine[Any, Any, _T]], stopped_result: _T
     ) -> _T:
-        if self._closed:
+        if self._closed or not self._enabled:
             return stopped_result
-        task = asyncio.create_task(operation())
+        generation = self._generation
+
+        async def guarded() -> _T:
+            _authorized.set(lambda: not self._closed and self._generation == generation)
+            try:
+                _check_grant()
+                return await operation()
+            except _ExpiredGrant:
+                self._forget_expired()
+                return stopped_result
+
+        task = asyncio.create_task(guarded())
         self._work_tasks.add(task)
         try:
             return await task
@@ -2332,22 +2432,19 @@ class AtmosphereController:
         return await self._run_tracked(self._listen_once, None)
 
     async def _listen_once(self) -> CuratedTopicBatch | None:
-        epoch = _read_privacy_epoch(self._privacy_epoch)
-        if self._is_blocked_by_privacy(epoch):
-            self._next_slot_batch = None
-            self._next_slot_epoch = None
-            self._rolling_context.clear()
+        if not self._voice_enabled:
             return None
+        epoch = _read_privacy_epoch(self._privacy_epoch)
+        self._guard_conversation(epoch)
         wav_bytes = await self._mic.capture_utterance_wav(epoch)
-        if wav_bytes is None or self._is_blocked_by_privacy(epoch):
+        _check_grant()
+        if wav_bytes is None:
             return None
         context_str = " ".join(self._rolling_context)
         transcript, batch = await self._curator.curate_audio(
             wav_bytes, context_str, list(self._recent_keywords)
         )
-        if self._is_blocked_by_privacy(epoch):
-            self._rolling_context.clear()
-            return None
+        _check_grant()
         if transcript:
             self._rolling_context.append(transcript)
         if batch is None or not batch.photos:
@@ -2367,17 +2464,16 @@ class AtmosphereController:
         self, transcript: str, *, direct_topic: bool = False
     ) -> CuratedTopicBatch | None:
         epoch = _read_privacy_epoch(self._privacy_epoch)
-        if not direct_topic and self._is_blocked_by_privacy(epoch):
-            return None
+        if not direct_topic:
+            self._guard_conversation(epoch)
         batch = await self._curator.curate_text(
             transcript,
-            " ".join(self._rolling_context),
-            list(self._recent_keywords),
+            "" if direct_topic else " ".join(self._rolling_context),
+            [] if direct_topic else list(self._recent_keywords),
             direct_topic=direct_topic,
         )
+        _check_grant()
         if batch is None or not batch.photos:
-            return None
-        if not direct_topic and self._is_blocked_by_privacy(epoch):
             return None
         await self._accept_curated_batch(batch, epoch if not direct_topic else None)
         return batch
@@ -2394,27 +2490,39 @@ class AtmosphereController:
             self._next_slot_epoch = epoch
 
     async def _activate_batch(self, batch: CuratedTopicBatch, epoch: PrivacyEpoch | None) -> bool:
-        if epoch is not None and self._is_blocked_by_privacy(epoch):
+        photo = batch.photos[0]
+        if not await self._show_photo(photo, epoch):
             return False
         self._current_batch = list(batch.photos)
         self._current_batch_idx = 0
-        photo = self._current_batch[0]
-        self._recent_keywords.append(batch.topic.lower())
-        if batch.topic_root:
-            self._recent_keywords.append(batch.topic_root.lower())
-        await self._display.show_photo(photo)
+        self._batch_epoch = epoch
         self._current_photo = photo
         if epoch is not None:
-            self._last_conversational_photo = photo
-            self._last_conversational_epoch = epoch
-        await self._publish_state(epoch)
+            self._recent_keywords.append(batch.topic.lower())
+            if batch.topic_root:
+                self._recent_keywords.append(batch.topic_root.lower())
+        await self._publish_state()
         return True
+
+    async def _show_photo(self, photo: CuratedPhoto, epoch: PrivacyEpoch | None) -> bool:
+        parent = _authorized.get()
+        token = _authorized.set(
+            lambda: parent() and (epoch is None or not self._is_blocked_by_privacy(epoch))
+        )
+        try:
+            _check_grant()
+            shown = await self._display.show_photo(photo)
+            _check_grant()
+            return shown
+        finally:
+            _authorized.reset(token)
 
     async def advance_photo(self) -> CuratedPhoto | None:
         """Advance to the queued conversational topic or next photo in rotation."""
         return await self._run_tracked(self._advance_photo, None)
 
     async def _advance_photo(self) -> CuratedPhoto | None:
+        self._forget_expired()
         if self._next_slot_batch is not None:
             queued = self._next_slot_batch
             q_epoch = self._next_slot_epoch
@@ -2425,14 +2533,16 @@ class AtmosphereController:
                     return self._current_photo
 
         if self._current_batch and self._current_batch_idx + 1 < min(3, len(self._current_batch)):
+            photo = self._current_batch[self._current_batch_idx + 1]
+            if not await self._show_photo(photo, self._batch_epoch):
+                return None
             self._current_batch_idx += 1
-            photo = self._current_batch[self._current_batch_idx]
-            await self._display.show_photo(photo)
             self._current_photo = photo
             await self._publish_state()
             return photo
 
-        ambient = await self._curator.next_ambient_batch(list(self._recent_keywords))
+        ambient = await self._curator.next_ambient_batch([])
+        _check_grant()
         if ambient is not None and ambient.photos:
             await self._activate_batch(ambient, None)
             return self._current_photo
@@ -2457,6 +2567,7 @@ class AtmosphereController:
 
     async def _listen_loop(self) -> None:
         while self._enabled and not self._closed:
+            self._forget_expired()
             if not self._is_mic_allowed_now():
                 self._next_slot_batch = None
                 self._next_slot_epoch = None
@@ -2642,23 +2753,24 @@ class AtmosphereController:
             ),
         )
 
-    async def _publish_state(self, epoch: PrivacyEpoch | None = None) -> None:
+    async def _publish_state(self) -> None:
         async with self._state_publish_lock:
             if self._closed:
                 return
             topic = self._state_topic()
             self._published_topics.add(topic)
-            publisher = _GuardedStatePublisher(self._mqtt, topic, lambda: self._render_state(epoch))
+            publisher = _GuardedStatePublisher(self._mqtt, topic, self._render_state)
             if self._owned_topics is not None:
                 await self._owned_topics.async_publish(publisher, topic, "")
             else:
                 await publisher.publish(topic, "", retain=True)
 
-    def _render_state(self, epoch: PrivacyEpoch | None = None) -> str | None:
+    def _render_state(self) -> str | None:
         if self._closed:
             return None
         photo = self.current_photo
-        if photo is not None and epoch is not None and self._is_blocked_by_privacy(epoch):
+        # Retained state outlives any grant. Keep personal and spoken media transient.
+        if photo is not None and (self._batch_epoch is not None or photo.source == "personal"):
             photo = None
         privacy_open = self._is_mic_allowed_now()
         payload = {
@@ -2666,7 +2778,7 @@ class AtmosphereController:
             "slider_pct": self._slider_pct,
             "delay_s": self._delay_s,
             "privacy_open": privacy_open,
-            "mic_listening": bool(self._enabled and privacy_open),
+            "mic_listening": bool(self._enabled and self._voice_enabled and privacy_open),
             "personal_photo_count": self._curator.personal_photo_count,
             "photo": {
                 "title": photo.display_title if photo is not None else "Standby",

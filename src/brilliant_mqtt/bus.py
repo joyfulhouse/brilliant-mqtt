@@ -1724,7 +1724,7 @@ class HostedVirtualPeripheralAdapter(VirtualPeripheralHostProtocol):
 
             @property
             def name(self) -> str:
-                return spec.display_name if spec.room_ids else spec.peripheral_id
+                return spec.peripheral_id
 
             @property
             def peripheral_type(self) -> int:
@@ -1768,12 +1768,15 @@ class HostedVirtualPeripheralAdapter(VirtualPeripheralHostProtocol):
             raise_errors_for_lost_user_configured_data=False,
             message_bus_address_override=None,
         )
+        self._host = host
         try:
             await host.start()
         except BaseException:
-            self._instance = None
+            try:
+                await asyncio.wait_for(self.shutdown(), timeout=5.0)
+            except Exception:
+                logger.exception("failed to roll back virtual peripheral %s", startable_id)
             raise
-        self._host = host
 
     async def set_variable(self, name: str, value: Any) -> None:
         instance = self._instance

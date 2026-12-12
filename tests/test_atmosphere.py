@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import struct
+import urllib.request
+import urllib.response
 from collections.abc import Awaitable, Callable, Sequence
+from email.message import Message
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -18,6 +22,7 @@ from brilliant_mqtt.atmosphere import (
     CastV2PhotoClient,
     CuratedPhoto,
     CuratedTopicBatch,
+    HttpAtmosphereCurator,
     PersonalAlbumStore,
     PrivacyEpoch,
     build_wav_bytes,
@@ -67,6 +72,8 @@ class FakeMic:
 
 
 class FakeCurator:
+    supports_audio = True
+
     def __init__(self) -> None:
         self.personal_photo_count = 0
         self.audio_calls = 0
@@ -146,6 +153,13 @@ class FakeCurator:
             ),
             score=5.0,
         )
+
+
+class ManualVoiceController(AtmosphereController):
+    """Drive each listening cycle explicitly for deterministic shutter transitions."""
+
+    async def _listen_loop(self) -> None:
+        await asyncio.Event().wait()
 
 
 class FakeVirtualHost:
@@ -473,11 +487,12 @@ async def test_conversation_queues_for_next_slot_and_immediate_cue_switches_now(
     display = FakeDisplaySink()
     mic = FakeMic()
     curator = FakeCurator()
-    ctrl = AtmosphereController(
+    ctrl = ManualVoiceController(
         mqtt,
         "office",
         display=display,
         mic=mic,
+        voice_enabled=True,
         curator=curator,
         privacy_off=lambda: True,
         privacy_epoch=lambda: (1, -1, 0),
@@ -539,16 +554,18 @@ async def test_cam_cover_closed_blocks_mic_and_wipes_conversational_state(
             epoch = (1, 9, 0)
 
     mic.on_capture = flip_shutter
-    ctrl = AtmosphereController(
+    ctrl = ManualVoiceController(
         mqtt,
         "office",
         display=display,
         mic=mic,
+        voice_enabled=True,
         curator=curator,
         privacy_off=lambda: allowed,
         privacy_epoch=lambda: epoch,
     )
     await ctrl.start()
+    await ctrl.set_enabled(True)
     result = await ctrl.listen_once()
     assert result is None
     assert curator.audio_calls == 0
@@ -630,17 +647,19 @@ async def test_conversational_photo_never_outlives_privacy_grant_across_ledger_w
             immediate=True,
         ),
     )
-    ctrl = AtmosphereController(
+    ctrl = ManualVoiceController(
         mqtt,
         "office",
         display=display,
         mic=mic,
+        voice_enabled=True,
         curator=curator,
         owned_topics=ledger,
         privacy_off=lambda: True,
         privacy_epoch=lambda: epoch,
     )
     await ctrl.start()
+    await ctrl.set_enabled(True)
     ledger.block = True
     mqtt.published.clear()
     work = asyncio.create_task(ctrl.listen_once())
@@ -756,3 +775,256 @@ async def test_retained_mqtt_commands_ignored_and_nonfinite_delay_rejected() -> 
     assert ctrl.delay_s == 45.0
     assert not mqtt.published
     await ctrl.shutdown()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_registration_replay_cannot_activate_or_escape_rollback(fail: bool) -> None:
+    hosts: list[FakeVirtualHost] = []
+
+    class ReplayHost(FakeVirtualHost):
+        async def start(self) -> None:
+            hosts.append(self)
+            await self.on_ext("on", 1)
+            await self.on_ext("intensity", 900)
+            if fail:
+                raise OSError("partial registration")
+
+    display, mic = FakeDisplaySink(), FakeMic()
+    coupled: list[bool] = []
+
+    async def couple(value: bool) -> None:
+        coupled.append(value)
+
+    ctrl = AtmosphereController(
+        FakeMqtt(),
+        "test",
+        display=display,
+        mic=mic,
+        curator=FakeCurator(),
+        voice_enabled=True,
+        host_factory=ReplayHost,
+        on_ambiled_coupled=couple,
+        privacy_off=lambda: True,
+        privacy_epoch=lambda: (1, -1, 0),
+    )
+    if fail:
+        with pytest.raises(OSError, match="partial registration"):
+            await ctrl.start()
+        assert hosts[0].stopped
+    else:
+        await ctrl.start()
+    assert not ctrl.enabled and not coupled and not display.shown and not mic.calls
+    assert hosts[0].vars["on"] == 0 and hosts[0].vars["intensity"] == 500
+    if not fail:
+        await hosts[0].on_ext("on", 1)
+        assert ctrl.enabled and len(display.shown) == 1 and coupled == [True]
+    await ctrl.shutdown()
+
+
+@pytest.mark.parametrize("stage", ["album", "stt"])
+async def test_regrant_does_not_authorize_next_provider(stage: str) -> None:
+    epoch = (1, -1, 0)
+    calls: list[str] = []
+
+    class Curator(HttpAtmosphereCurator):
+        async def next_ambient_batch(self, recent_keywords: Sequence[str]) -> None:
+            return None
+
+        async def ensure_initial_album_loaded(self) -> None:
+            nonlocal epoch
+            if stage == "album":
+                epoch = (2, -1, 0)
+
+        def _post_stt_sync(self, wav_bytes: bytes) -> str:
+            nonlocal epoch
+            calls.append("stt")
+            epoch = (2, -1, 0)
+            return "test sentence"
+
+        def _call_external_curate_sync(
+            self, transcript: str, context: str, recent_keywords: Sequence[str]
+        ) -> None:
+            calls.append("curate")
+
+    ctrl = ManualVoiceController(
+        FakeMqtt(),
+        "test",
+        display=FakeDisplaySink(),
+        mic=FakeMic(),
+        voice_enabled=True,
+        curator=Curator(
+            stt_url="https://stt.example.test", curate_url="https://curate.example.test"
+        ),
+        privacy_off=lambda: True,
+        privacy_epoch=lambda: epoch,
+    )
+    await ctrl.set_enabled(True)
+    assert await ctrl.listen_once() is None
+    assert calls == ([] if stage == "album" else ["stt"])
+    await ctrl.shutdown()
+
+
+async def test_spoken_batch_and_history_expire_without_stopping_scenic_rotation() -> None:
+    epoch = (1, -1, 0)
+    mqtt, display = FakeMqtt(), FakeDisplaySink()
+    ctrl = ManualVoiceController(
+        mqtt,
+        "test",
+        display=display,
+        mic=FakeMic(),
+        curator=FakeCurator(),
+        voice_enabled=True,
+        privacy_off=lambda: True,
+        privacy_epoch=lambda: epoch,
+    )
+    await ctrl.set_enabled(True)
+    assert await ctrl.listen_once()
+    await ctrl.advance_photo()
+    assert display.shown[-1].topic == "mountain waterfall"
+    assert all("waterfall" not in p for _, p, retained in mqtt.published if retained)
+    epoch = (2, -1, 0)
+    await ctrl.advance_photo()
+    assert display.shown[-1].topic == "ambient landscape 2"
+    assert not ctrl._rolling_context and not ctrl._recent_keywords
+    await ctrl.shutdown()
+
+
+async def test_blocked_lookup_cannot_cast_after_off_and_reenable() -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Delayed(FakeCurator):
+        async def next_ambient_batch(self, recent_keywords: Sequence[str]) -> CuratedTopicBatch:
+            batch = await super().next_ambient_batch(recent_keywords)
+            assert batch is not None
+            if self.ambient_counter == 1:
+                entered.set()
+                await release.wait()
+            return batch
+
+    display = FakeDisplaySink()
+    ctrl = AtmosphereController(
+        FakeMqtt(), "test", display=display, mic=FakeMic(), curator=Delayed()
+    )
+    first = asyncio.create_task(ctrl.set_enabled(True))
+    await asyncio.wait_for(entered.wait(), 1)
+    await ctrl.set_enabled(False)
+    await ctrl.set_enabled(True)
+    release.set()
+    await first
+    assert [p.topic for p in display.shown] == ["ambient landscape 2"]
+    await ctrl.shutdown()
+
+
+async def test_key_free_scenic_wraps_without_audio_or_retaining_failed_display() -> None:
+    class Scenic(HttpAtmosphereCurator):
+        def _fetch_wikimedia_commons_urls_sync(self, query: str) -> list[str]:
+            return ["https://images.example.test/scenic.jpg"]
+
+    mqtt, display, mic = FakeMqtt(), FakeDisplaySink(), FakeMic()
+    ctrl = AtmosphereController(
+        mqtt,
+        "test",
+        display=display,
+        mic=mic,
+        curator=Scenic(),
+        voice_enabled=True,
+        privacy_off=lambda: True,
+        privacy_epoch=lambda: (1, -1, 0),
+    )
+    with patch.object(display, "show_photo", return_value=False):
+        await ctrl.set_enabled(True)
+    assert ctrl.current_photo is None
+    assert not any("scenic.jpg" in p for _, p, _ in mqtt.published)
+    assert not json.loads(mqtt.published[-1][1])["mic_listening"]
+    for _ in range(18):
+        await ctrl.advance_photo()
+    topics = [p.topic for p in display.shown]
+    assert len(set(topics)) == 6 and topics == topics[:6] * 3
+    assert not mic.calls and ctrl._listen_task is None
+    await ctrl.shutdown()
+
+
+async def test_early_recorder_exit_uses_listener_backoff() -> None:
+    epoch = (1, -1, 0)
+    sleeps: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        raise asyncio.CancelledError
+
+    class Child:
+        @property
+        def stdout(self) -> Child:
+            return self
+
+        async def read(self, n: int) -> bytes:
+            return b""
+
+        def kill(self) -> None:
+            pass
+
+        async def wait(self) -> int:
+            return 1
+
+    mic = AlsaMicrophoneAdapter(privacy_off=lambda: True, privacy_epoch=lambda: epoch)
+    ctrl = AtmosphereController(
+        FakeMqtt(),
+        "test",
+        display=FakeDisplaySink(),
+        mic=mic,
+        curator=FakeCurator(),
+        privacy_off=lambda: True,
+        privacy_epoch=lambda: epoch,
+        sleep=sleep,
+        voice_enabled=True,
+    )
+    with patch("asyncio.create_subprocess_exec", return_value=Child()) as spawn:
+        await ctrl.set_enabled(True)
+        assert ctrl._listen_task is not None
+        await asyncio.wait_for(ctrl._listen_task, 1)
+        assert spawn.call_count == 1 and sleeps == [2.0]
+    await ctrl.shutdown()
+
+
+async def test_cast_writer_rechecks_epoch_after_session_handshake() -> None:
+    epoch = (1, -1, 0)
+    client = CastV2PhotoClient("cast.example.test")
+    socket = Mock()
+
+    def handshake() -> tuple[Any, str]:
+        nonlocal epoch
+        epoch = (2, -1, 0)
+        return socket, "transport"
+
+    ctrl = ManualVoiceController(
+        FakeMqtt(),
+        "test",
+        display=client,
+        mic=FakeMic(),
+        curator=FakeCurator(),
+        voice_enabled=True,
+        privacy_off=lambda: True,
+        privacy_epoch=lambda: epoch,
+    )
+    with patch.object(client, "show_photo", return_value=False):
+        await ctrl.set_enabled(True)
+    await ctrl.listen_once()
+    with patch.object(client, "_ensure_session_sync", side_effect=handshake) as launch:
+        assert await ctrl.advance_photo() is None
+    launch.assert_called_once()
+    socket.sendall.assert_not_called()
+    await ctrl.shutdown()
+
+
+@pytest.mark.parametrize("target", ["https://other.example.test/photo", "/other"])
+def test_pexels_does_not_follow_redirects(target: str) -> None:
+    class Redirect(urllib.response.addinfourl):
+        msg = "Found"
+
+    curator = HttpAtmosphereCurator(pexels_api_key="synthetic")
+    headers = Message()
+    headers["Location"] = target
+    response = Redirect(io.BytesIO(), headers, "https://api.pexels.com/", 302)
+    with patch.object(urllib.request.HTTPSHandler, "https_open", return_value=response) as handle:
+        assert curator._fetch_pexels_urls_sync("scenic") == []
+    handle.assert_called_once()
