@@ -33,6 +33,30 @@ def test_separate_stages_and_bursts() -> None:
     assert report.stages["settled"].delay_ms.median == 700
 
 
+def test_samples_include_failures_but_exclude_stage_specific_supersessions() -> None:
+    rows = b"0,1,ha,1\n1,1,cache,1\n2,1,ha,3\n3,1,api,1\n4,1,api,3\n14,1,ha,4\n"
+    report = timing.analyze(BytesIO(rows), ("cache", "api"), end_ms=15, timeout_ms=10)
+    assert report.events == 3
+    assert report.stages["cache"].samples == 3
+    assert report.stages["api"].samples == 2
+    for stage in report.stages.values():
+        assert stage.samples == stage.matches + stage.timeouts + stage.unresolved
+        assert stage.samples == report.events - stage.superseded
+
+
+def test_no_ha_changes_give_no_latency_samples() -> None:
+    report = timing.analyze(BytesIO(b"0,1,api,0\n"), ("api",), end_ms=20, timeout_ms=10)
+    assert report.events == report.stages["api"].samples == 0
+    assert report.stages["api"].delay_ms.median is None
+
+
+@pytest.mark.parametrize("prior", [b"", b"0,2,ha,2\n", b"0,1,ha,1\n"])
+def test_display_must_reference_a_recorded_change_on_that_light(prior: bytes) -> None:
+    rows = prior + b"1,1,ha,3\n2,1,display,3\n3,1,settled,3\n4,1,display,2\n"
+    with pytest.raises(ValueError, match="unknown change"):
+        timing.analyze(BytesIO(rows), ("display", "settled"), end_ms=5, timeout_ms=10)
+
+
 def test_api_only_inclusive_deadline_first_match_and_late_response() -> None:
     stream = BytesIO(b"0,1,ha,1\n10,1,api,1\n11,1,ha,2\n22,1,api,2\n23,1,ha,3\n")
     report = timing.analyze(stream, ("api",), end_ms=24, timeout_ms=10)
