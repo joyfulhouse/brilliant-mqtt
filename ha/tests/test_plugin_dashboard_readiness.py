@@ -72,12 +72,9 @@ async def test_setup_hands_back_an_active_kiosk_that_lost_qualification(
     with patch.object(manager, "_async_restore_plugin", new=AsyncMock()) as restore:
         await manager._async_review_plugins()
         await hass.async_block_till_done()
-    if withdrawn:
-        assert restore.await_args is not None
-        operation = restore.await_args.args[2]
-        assert operation.action == "recover" and not operation.target
-    else:
-        restore.assert_not_awaited()
+    assert restore.await_args is not None
+    operation = restore.await_args.args[2]
+    assert operation.action == "recover" and not operation.target
 
 
 async def test_dashboard_edit_refusal_names_the_dashboard_step(

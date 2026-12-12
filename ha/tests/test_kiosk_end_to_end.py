@@ -14,14 +14,22 @@ from homeassistant.core import HomeAssistant
 
 from custom_components.brilliant_mqtt import kiosk_adapter
 from custom_components.brilliant_mqtt.plugin_catalog import PluginCatalog
-from custom_components.brilliant_mqtt.plugin_lifecycle import PluginJournal, async_rollout, choices
+from custom_components.brilliant_mqtt.plugin_lifecycle import (
+    PluginJournal,
+    RoomHandoff,
+    async_rollout,
+    choices,
+)
 from custom_components.brilliant_mqtt.plugin_manifest import parse_manifest
 from custom_components.brilliant_mqtt.plugin_registry import adapter_for
 from custom_components.brilliant_mqtt.shell import RunResult
 from tests.fakes import FakeShell
+from tests.test_config_flow import _FINGERPRINT
 from tests.test_plugin_manifest import encoded, policy
 from tests.test_plugin_staging import _FILES, _bundle, _reviewed
 from tests.test_provisioning_journal import _install_real_store
+from tests.test_room_relay import Peer, receive
+from tools.kiosk_renderer import INPUT, frame
 
 
 class MailboxShell(FakeShell):
@@ -94,9 +102,49 @@ async def test_panel_and_ha_agree_through_remove_then_purge(
     for action in ("install", "update", "rollback", "disable", "enable", "remove", "purge"):
         before = await journal.load()
         operation = next(item for item in choices(catalog, before) if item.action == action)
-        after = await async_rollout(
-            journal, adapter, operation, catalog, _FILES, fetch, lambda: True, fingerprint="offline"
+        host, screen = Peer(), Peer()
+        handoff = (
+            RoomHandoff("/lovelace/0", (host.open, screen.open), lambda: True)
+            if operation.target
+            else None
         )
+
+        async def acknowledge(host: Peer, screen: Peer) -> None:
+            await host.ready.wait()
+            packet = frame(1, b"\0\0\0\xff" * (720 * 1280))
+            host.peer.sendall(packet)
+            assert await receive(screen, len(packet)) == packet
+            screen.peer.sendall(INPUT.pack(b"BIN1", 1, 0, 0, 0))
+
+        ack = asyncio.create_task(acknowledge(host, screen)) if handoff else None
+        try:
+            after = await async_rollout(
+                journal,
+                adapter,
+                operation,
+                catalog,
+                _FILES,
+                fetch,
+                lambda: True,
+                fingerprint=_FINGERPRINT,
+                handoff=handoff,
+            )
+            if handoff and ack:
+                await ack
+                assert host.expected and host.expected.manifest_sha256 == after.current
+                assert host.expected.generation == after.generation > before.generation
+                assert host.expected.transaction_id == after.transaction_id
+                if action == "rollback":
+                    assert after.current == first.manifest_sha256
+        finally:
+            if ack:
+                ack.cancel()
+                await asyncio.gather(ack, return_exceptions=True)
+            if handoff and handoff.relay:
+                handoff.relay.close()
+                await handoff.relay.wait_closed()
+            host.close()
+            screen.close()
         assert not after.pending and not after.cleanup_pending
         assert after == await PluginJournal(hass, "pilot").load()
         assert after.active == service.helper.fw.running

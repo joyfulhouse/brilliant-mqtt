@@ -60,6 +60,7 @@ from .const import (
     EVENT_PANEL_REBOUND,
     FLEET_SCENE_OWNER_UNASSIGNED,
     FLEET_UNIQUE_ID,
+    OPT_PLUGINS_ENABLED,
     SUBENTRY_TYPE_PANEL,
 )
 from .discovery_gc import async_purge_stale_discovery_configs
@@ -87,12 +88,13 @@ from .panel_provisioner import (
     stored_snapshot_from_panel,
 )
 from .plugin_catalog import configured_plugin_catalog
-from .plugin_dashboard import DashboardAssignment, assignment_for
+from .plugin_dashboard import ASSIGNMENTS, DashboardAssignment, assignment_for
 from .plugin_lifecycle import (
     PluginError,
     PluginJournal,
     PluginOperation,
     PluginState,
+    RoomHandoff,
     choices,
     release_for,
 )
@@ -113,6 +115,7 @@ from .provisioning_journal import (
     RetainedRollback,
     StoredPanelRequest,
 )
+from .room_relay import RoomProviders, RoomRelay
 from .shell import (
     AsyncsshShell,
     HostIdentity,
@@ -1176,10 +1179,15 @@ class FleetManager:
         entry: ConfigEntry[Any],
         *,
         defer_setup_panel_contact: bool = False,
+        room_streams: RoomProviders | None = None,
     ) -> None:
         self.hass = hass
         self.entry = entry
         self.plugin_catalog = configured_plugin_catalog(entry.options)
+        self._room_streams = room_streams
+        self._rooms: dict[str, RoomRelay] = {}
+        self._room_epochs: dict[str, int] = {}
+        self._room_draining = False
         # One-shot: a migration-restoration setup must not SSH any panel (the
         # legacy HA-mirror retirement audit runs again on the next ordinary setup).
         self._defer_setup_panel_contact = defer_setup_panel_contact
@@ -2248,14 +2256,9 @@ class FleetManager:
         for panel_id, panel in self._panel_configs.items():
             try:
                 state = await PluginJournal(self.hass, panel.panel).load()
-                # A kiosk client loses its grant when the integration withdraws its
-                # panel review or build receipt, even while the catalog still lists it.
+                # A restart cannot reconstruct consent or either private channel.
                 withdrawn = state.active and (
-                    not release_for(catalog, state.current)
-                    or (
-                        state.plugin_id == "ha_kiosk"
-                        and state.current not in kiosk_clients(catalog, panel)
-                    )
+                    not release_for(catalog, state.current) or state.plugin_id == "ha_kiosk"
                 )
                 if state.pending or withdrawn:
                     recovery_issue(self.hass, panel.panel, True)
@@ -2276,6 +2279,34 @@ class FleetManager:
         except PluginError:
             recovery_issue(self.hass, panel.panel, True)
 
+    def revoke_room(self, panel_id: str) -> None:
+        """Synchronously fence both streams; only the matching journal may recover."""
+        self._room_epochs[panel_id] = self._room_epochs.get(panel_id, 0) + 1
+        if room := self._rooms.get(panel_id):
+            room.close()
+
+    async def _async_watch_room(
+        self, panel_id: str, panel: PanelConfig, state: PluginState, room: RoomRelay
+    ) -> None:
+        journal = PluginJournal(self.hass, panel.panel)
+        try:
+            while room.valid():
+                try:
+                    async with asyncio.timeout(1):
+                        await room.wait_closed()
+                except TimeoutError:
+                    clients = kiosk_clients(configured_plugin_catalog(self.entry.options), panel)
+                    if state.current not in clients or await journal.load() != state:
+                        break
+        except PluginError:
+            recovery_issue(self.hass, panel.panel, True)
+        finally:
+            room.close()
+            await room.wait_closed()
+        if self._rooms.get(panel_id) is room:
+            self._rooms.pop(panel_id)
+            await self._async_restore_plugin(panel_id, panel, PluginOperation(state, "recover"))
+
     async def async_manage_plugin(
         self,
         panel_id: str,
@@ -2283,21 +2314,70 @@ class FleetManager:
         operation: PluginOperation,
         *,
         dashboard: DashboardAssignment | None = None,
+        room_consent: bool = False,
     ) -> PluginState:
         """Keep both admission locks through journal settlement and pinned shell close."""
         from .migration_coordinator import migration_blocks_entry_writes
 
         catalog = self.plugin_catalog
         result: PluginState | None = None
+        handoff: RoomHandoff | None = None
+        release = release_for(catalog, operation.target)
+        owner = asyncio.current_task()
+        epoch = self._room_epochs.get(panel_id, 0)
+        retired = False
+        approved = kiosk_clients(catalog, panel) if dashboard is not None else {}
+
+        def retire() -> None:
+            nonlocal retired
+            if prior := self._rooms.pop(panel_id, None):
+                retired = True
+                prior.close()
+
+        def room_authorized() -> bool:
+            if (
+                self._room_draining
+                or self._shutting_down
+                or self._room_epochs.get(panel_id, 0) != epoch
+                or room_consent is not True
+                or self.entry.options.get(OPT_PLUGINS_ENABLED) is not True
+                or self.hass.config_entries.async_get_entry(self.entry.entry_id) is not self.entry
+                or getattr(self.entry, "runtime_data", None) is not self
+                or panel_id not in self._runtime_owned_panel_ids
+                or self.plugin_catalog != catalog
+                or migration_blocks_entry_writes(self.hass)
+                or dashboard is None
+            ):
+                return False
+            current = self.entry.subentries.get(panel_id)
+            saved = self.entry.options.get(ASSIGNMENTS, {})
+            plan = saved.get(panel_id) if isinstance(saved, Mapping) else None
+            # Re-pinning the same view selects a candidate, not a new live grant.
+            return (
+                current is not None
+                and current.unique_id == panel.identity_fingerprint
+                and current.data.get(CONF_SSH_HOST_KEY) == panel.ssh_host_key
+                and current.data.get(CONF_IDENTITY_FINGERPRINT) == panel.identity_fingerprint
+                and current.data.get(CONF_PANEL) == panel.panel
+                and isinstance(plan, Mapping)
+                and set(plan) == {"panel", "fingerprint", "path", "manifest_sha256"}
+                and plan["panel"] == panel.panel
+                and plan["path"] == dashboard.path
+                and plan["fingerprint"] == panel.identity_fingerprint
+                and plan["manifest_sha256"] in approved
+                and operation.target in approved
+            )
 
         def authorized() -> bool:
             self._rebind_snapshot(panel_id, panel)
-            release = release_for(catalog, operation.target)
             if (
                 release
                 and release.id == "ha_kiosk"
                 and (
                     dashboard is None
+                    or self._room_streams is None
+                    or not room_authorized()
+                    or (owner is not None and owner.cancelling() > 0)
                     or dashboard != assignment_for(self.entry, panel_id)
                     or dashboard.manifest_sha256 != operation.target
                     or operation.target not in kiosk_clients(catalog, panel)
@@ -2319,7 +2399,7 @@ class FleetManager:
             )
 
         async def run() -> None:
-            nonlocal result
+            nonlocal result, handoff
             await self._async_assert_rebind_journal_clear()
             journal = PluginJournal(self.hass, panel.panel)
             state = await journal.load()
@@ -2331,6 +2411,10 @@ class FleetManager:
             ):
                 raise PluginError("plugin_selection_changed")
             identity = HostIdentity(panel.ssh_host_key, panel.identity_fingerprint)
+            if release and release.id == "ha_kiosk":
+                if self._room_streams is None or dashboard is None:
+                    raise PluginError("room_unavailable")
+                handoff = RoomHandoff(dashboard.path, self._room_streams, room_authorized, retire)
             shell = AsyncsshShell(panel.host, panel.root_password, identity.public_key)
             try:
                 await shell.connect()
@@ -2339,8 +2423,10 @@ class FleetManager:
                     and await async_core_code_policy(self.hass, shell, panel.panel) == "frozen"
                 ):
                     raise PluginError("plugin_core_transaction_pending")
+                if not handoff:
+                    retire()
                 result = await apply_plugin(
-                    self.hass, shell, identity.fingerprint, operation, catalog, authorized
+                    self.hass, shell, identity.fingerprint, operation, catalog, authorized, handoff
                 )
             finally:
                 async with asyncio.timeout(15):
@@ -2351,10 +2437,44 @@ class FleetManager:
                 await _async_settle_cleanup(run())
                 if result is None:
                     raise PluginError("plugin_operation_unverified")
+                if result.active and handoff is not None:
+                    room = handoff.relay
+                    if not room or not room.valid() or not authorized():
+                        raise PluginError("room_unavailable")
+                    self._rooms[panel_id] = room
+                    self.entry.async_create_background_task(
+                        self.hass,
+                        self._async_watch_room(panel_id, panel, result, room),
+                        "brilliant-mqtt-room-lifetime",
+                    )
                 recovery_issue(self.hass, panel.panel, result.recovered)
                 return result
-            except Exception:
+            except (Exception, asyncio.CancelledError) as error:
+                if handoff is not None and handoff.relay is not None:
+                    handoff.relay.close()
+                    await handoff.relay.wait_closed()
                 await flag_unsettled_recovery(self.hass, panel.panel)
+                if (handoff is not None or retired) and operation.action != "recover":
+                    failed = await PluginJournal(self.hass, panel.panel).load()
+                    matching = (
+                        handoff is not None
+                        and handoff.relay is not None
+                        and failed.transaction_id == handoff.relay.binding.transaction_id
+                    )
+                    if (
+                        (matching or retired)
+                        and (failed.pending or failed.active)
+                        and panel_id not in self._rooms
+                    ):
+                        self.entry.async_create_background_task(
+                            self.hass,
+                            self._async_restore_plugin(
+                                panel_id, panel, PluginOperation(failed, "recover")
+                            ),
+                            "brilliant-mqtt-room-rollback",
+                        )
+                if isinstance(error, asyncio.CancelledError):
+                    raise
                 raise PluginError("plugin_operation_unverified") from None
 
     async def async_rebind_panel(
@@ -2531,4 +2651,7 @@ class FleetManager:
 
     async def async_shutdown(self) -> None:
         """Drain all panel runtimes even through failure or caller cancellation."""
+        self._room_draining = True
+        for panel_id in tuple(self._rooms):
+            self.revoke_room(panel_id)
         await _async_settle_cleanup(self._async_shutdown_owned())
