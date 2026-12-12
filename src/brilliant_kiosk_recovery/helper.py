@@ -335,7 +335,7 @@ class KioskHelper:
         live = self.fw.identity()
         require(live.panel_id == record.identity.panel_id)
         if stock is None:
-            return self._purge_removed(record, action, live)
+            return self._reconcile_stock(record, action, live)
         if action in {"remove", "purge"}:
             removal = "purge" if record.removal_pending == "purge" else action
             record = replace(record, cleanup_pending=True, removal_pending=removal)
@@ -380,24 +380,37 @@ class KioskHelper:
             self.save(replace(record, phase="recovery_required"))
             raise KioskError("kiosk_recovery_required") from None
 
-    def _purge_removed(self, record: Record, action: str, live: Identity) -> Record:
-        """Nothing is suppressed after a verified removal; only retained data may remain."""
-        require(action in {"remove", "purge"} and self.fw.exclusive_manager())
+    def _reconcile_stock(self, record: Record, action: str, live: Identity) -> Record:
+        """Verify untouched stock before settling an HA-only intent or deleting retained data."""
+        require(action in {"recover", "remove", "purge"} and self.fw.exclusive_manager())
         # Interrupted or failed data cleanup must stay retryable: nothing is suppressed.
         require(record.phase in {"stock", "cleanup", "recovery_required"})
         require(not record.current and not record.previous)
+        if action == "recover":
+            require(record.phase != "cleanup" and not record.cleanup_pending)
+            require(not record.removal_pending)
         purge = action == "purge" or record.removal_pending == "purge"
-        record = self.save(
-            replace(
-                record,
-                identity=live,
-                phase="cleanup",
-                cleanup_pending=True,
-                removal_pending="purge" if purge else "remove",
+        if action != "recover":
+            record = self.save(
+                replace(
+                    record,
+                    identity=live,
+                    phase="cleanup",
+                    cleanup_pending=True,
+                    removal_pending="purge" if purge else "remove",
+                )
             )
-        )
         try:
+            require(self.fw.drained())
+            stock = self.fw.snapshot()
+            stock.check()
+            require(self.fw.prove_restore(stock))
             require(self.fw.stock_ready())
+            require(self.fw.core_ok(stock, offline=True))
+            require(self.fw.snapshot() == stock and self.fw.identity() == live)
+            require(self.fw.exclusive_manager())
+            if action == "recover":
+                return self.save(replace(record, phase="stock", identity=live))
             clean = self.fw.cleanup(purge=purge).complete(purge)
         except Exception:
             self.save(replace(record, phase="recovery_required"))
