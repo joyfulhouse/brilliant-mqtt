@@ -2224,8 +2224,8 @@ async def test_hung_rollback_progress_is_bounded_after_durable_intent(
     raised: PanelProvisioningError | None = None
     try:
         await asyncio.wait_for(progress_started.wait(), timeout=1.0)
-        await asyncio.sleep(0.05)
-        completed_without_external_release = task.done()
+        done, _ = await asyncio.wait({task}, timeout=1.0)
+        completed_without_external_release = task in done
     finally:
         release_progress.set()
         try:

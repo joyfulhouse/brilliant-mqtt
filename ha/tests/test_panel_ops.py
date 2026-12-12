@@ -1326,6 +1326,15 @@ async def test_reboot_tolerates_oserror_and_a_clean_return() -> None:
     assert panel_ops.REBOOT_COMMAND in clean.commands
 
 
+@pytest.mark.parametrize("status", [-1, 1, 125])
+async def test_reboot_rejects_failed_command(status: int) -> None:
+    shell = await _connected(
+        FakeShell(responses={panel_ops.REBOOT_COMMAND: RunResult(status, "", "")})
+    )
+    with pytest.raises(panel_ops.PanelOpError, match="reboot_failed"):
+        await panel_ops.reboot(shell)
+
+
 # Move-aside swap: stage fully, set old app/vendor aside, move new in, drop the
 # backups. Recoverable if any single mv fails mid-way. Spelled out literally
 # (not derived from the impl's path constants) so the assertion is independent;
@@ -4491,6 +4500,11 @@ async def test_uninstall_requires_confirmed_ssh_exit_status(
 
     class Connection:
         async def run(self, command: str, **kwargs: object) -> SimpleNamespace:
+            # The supervisor's final argument is the original command. The
+            # first invocation only reads the current generation.
+            command = shlex.split(command)[-1]
+            if not command:
+                return SimpleNamespace(exit_status=0, stdout="a" * 32, stderr="")
             commands.append(command)
             status = None if "BRILLIANT_RESTORE_VIRTUAL_SLIDERS" in command else 0
             stdout = (

@@ -20,6 +20,8 @@ from typing import Protocol, cast
 import asyncssh
 from asyncssh import SFTPAttrs
 
+from .mutation_fence import MutationFence, command_status
+
 _CONNECT_TIMEOUT = 15
 _LOGIN_TIMEOUT = 15
 _OPERATION_TIMEOUT = 120
@@ -552,7 +554,9 @@ class _AsyncsshPanelProcess:
             exit_status = self._raw.returncode
         if exit_status is None:
             raise PanelProcessError("process_wait_failed")
-        return RunResult(exit_status=exit_status, stdout=stdout, stderr=stderr)
+        return RunResult(
+            exit_status=command_status(exit_status, stderr), stdout=stdout, stderr=stderr
+        )
 
 
 class _AuthProgressClient(asyncssh.SSHClient):
@@ -575,6 +579,7 @@ class _ShellOperations:
         self._conn: asyncssh.SSHClientConnection | None = None
         self._children: set[_AsyncsshPanelProcess] = set()
         self._reached_auth = False
+        self._fence = MutationFence()
         self._upload_guard: Callable[[], Awaitable[None]] | None = None
 
     def guard_uploads(self, check: Callable[[], Awaitable[None]]) -> None:
@@ -660,12 +665,12 @@ class _ShellOperations:
     async def run(self, command: str) -> RunResult:
         conn = self._require_conn()
         result = await conn.run(
-            command,
+            await self._fence.wrap(conn, command),
             check=False,
             timeout=_OPERATION_TIMEOUT,
         )
         return RunResult(
-            exit_status=result.exit_status if result.exit_status is not None else -1,
+            exit_status=command_status(result.exit_status, str(result.stderr or "")),
             stdout=str(result.stdout or ""),
             stderr=str(result.stderr or ""),
         )
@@ -678,7 +683,7 @@ class _ShellOperations:
         try:
             async with asyncio.timeout(_OPERATION_TIMEOUT):
                 created = await conn.create_process(
-                    command,
+                    await self._fence.wrap(conn, command),
                     encoding=None,
                     stdin=asyncssh.DEVNULL,
                     stdout=asyncssh.PIPE,
@@ -698,9 +703,8 @@ class _ShellOperations:
 
     async def put_bytes(self, data: bytes, remote_path: str, mode: int) -> None:
         conn = self._require_conn()
-        # asyncssh.SFTPClient is itself an async context manager (not start_sftp_client)
         async with asyncio.timeout(_OPERATION_TIMEOUT):
-            async with await conn.start_sftp_client() as sftp:
+            async with await self._fence.open_sftp(conn) as sftp:
                 # The secret must never sit with wrong permissions: attrs sets the
                 # mode on fresh creates, but asyncssh ignores attrs when the file
                 # already exists ("wb" truncates, keeps old perms) — so also chmod
@@ -741,7 +745,7 @@ class _ShellOperations:
         conn = self._require_conn()
         async with asyncio.timeout(_OPERATION_TIMEOUT) as idle_timeout:
             entries = await _async_local_io(partial(_list_local_tree, local_dir))
-            async with await conn.start_sftp_client() as sftp:
+            async with await self._fence.open_sftp(conn) as sftp:
                 destination = (
                     posixpath.join(remote_dir, entries[0].name)
                     if await sftp.isdir(remote_dir)
@@ -778,7 +782,7 @@ class _ShellOperations:
             entry = await _async_local_io(partial(_local_upload, local_path, ""))
             if entry.directory or entry.size > _MAX_UPLOAD_BYTES:
                 raise ValueError("upload_source_not_regular")
-            async with await conn.start_sftp_client() as sftp:
+            async with await self._fence.open_sftp(conn) as sftp:
                 destination = (
                     posixpath.join(remote_path, entry.name)
                     if await sftp.isdir(remote_path)

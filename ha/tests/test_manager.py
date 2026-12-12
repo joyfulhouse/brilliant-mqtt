@@ -2452,15 +2452,10 @@ async def test_agent_uninstall_failure_redacts_every_outward_surface(
 async def test_shutdown_during_inflight_agent_update_leaks_no_timer(
     hass: HomeAssistant, payload_dir: Path
 ) -> None:
-    """C1 (success site) for async_update_agent: shutdown mid-update arms no timer.
-
-    NOT marked allow_lingering_timers: runs under the strict guard. The update is
-    wedged inside the gated connect(); async_shutdown latches _shutting_down while it
-    is held in the ssh_lock, then the resumed update runs the full SUCCESS path and
-    the _shutting_down guard (no await before the schedule) must suppress the recovery
-    timer. No mqtt_mock → the only timer that could linger is the manager's.
-    """
+    """An unload while connecting must stop before admission and arm no timer."""
     import asyncio
+
+    from homeassistant.exceptions import HomeAssistantError
 
     entry = MockConfigEntry(domain=DOMAIN, unique_id="office", data=ENTRY_DATA)
     entry.add_to_hass(hass)
@@ -2477,12 +2472,11 @@ async def test_shutdown_during_inflight_agent_update_leaks_no_timer(
         assert manager._shutting_down is True
 
         gate.set()
-        await update
+        with pytest.raises(HomeAssistantError):
+            await update
 
-    # Reached the success path (payload + configs written, service restarted) ...
-    _assert_payload_archive_uploaded(shell)
-    assert "systemctl restart brilliant-mqtt" in shell.commands
-    # ... but did NOT arm a recovery timer on the torn-down entry.
+    assert not shell.uploads and not shell.commands and not shell.identity_commands
+    assert not shell.connected
     assert manager._recovery_cancel is None
     assert manager._grace_cancel is None
 
@@ -6032,7 +6026,11 @@ async def test_every_management_path_converges_on_retirement_helper(
             await manager.async_update_agent()
         else:
             await manager._refresh_staged_copies()
-    retire.assert_awaited_once_with(shell)
+    if path == "update":
+        retire.assert_awaited_once()
+        assert retire.await_args is not None and retire.await_args.args[0]._shell is shell
+    else:
+        retire.assert_awaited_once_with(shell)
     assert "systemctl enable --now brilliant-ha-mirror" not in shell.commands
     await manager.async_shutdown()
 
@@ -6068,7 +6066,11 @@ async def test_management_retirement_finalizes_after_successful_close(
         finally:
             await manager.async_shutdown()
 
-    retire.assert_awaited_once_with(shell)
+    if path == "update":
+        retire.assert_awaited_once()
+        assert retire.await_args is not None and retire.await_args.args[0]._shell is shell
+    else:
+        retire.assert_awaited_once_with(shell)
     assert entry.data[DATA_HA_MIRROR_RETIRE_VERIFIED] is True
     assert CONF_HA_MIRROR_TOKEN not in entry.data
     assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
@@ -6096,6 +6098,8 @@ async def test_management_retirement_hanging_close_is_bounded_and_not_finalized(
         ),
     ):
         operation = asyncio.create_task(_run_management_path(manager, path))
+        # Measure the close bound independently of durable state and hashing.
+        await asyncio.wait_for(shell.close_started.wait(), timeout=5)
         done, _pending = await asyncio.wait({operation}, timeout=0.2)
         try:
             assert operation in done

@@ -588,12 +588,15 @@ def installed_identities(
     *,
     persist: bool = True,
     components: list[str] | None = None,
+    enroll: bool = True,
 ) -> dict[str, dict[str, object] | None]:
     """Hash the live selection and enroll legacy installs without claiming age.
 
     ``persist=False`` is the strictly read-only view used for qualification over
     SSH: existing records are consulted but nothing is created, updated or made.
-    Only this view may limit its scan to selected components; mutating callers
+    Admission probes use enroll=False to keep the live admission selection
+    semantics without writing records before a retry.
+    Only the qualification view may limit its scan to selected components; mutating callers
     always validate every core component.
     """
     if components is not None and persist:
@@ -684,7 +687,7 @@ def installed_identities(
             previous.get(key) == identity[key] for key in ("digest", "layout")
         ):
             identity["release_ordinal"] = previous.get("release_ordinal")
-        if persist and previous != identity:
+        if persist and enroll and previous != identity:
             private_record(root, component, identity)
         output[component] = identity
     if selector is not None:

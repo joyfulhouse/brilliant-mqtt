@@ -145,7 +145,16 @@ async def test_concurrent_installs_queue_without_starving_connects(
     payload_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     panel_count: int,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
+    from custom_components.brilliant_mqtt.mutation_fence import MutationFence
+
+    async def open_sftp(self: MutationFence, conn: _Connection) -> _SFTP:
+        return await conn.start_sftp_client()
+
+    monkeypatch.setattr(MutationFence, "open_sftp", open_sftp)
+    # HA state must live outside the simulated release tree.
+    hass.config.config_dir = str(tmp_path_factory.mktemp("ha-state"))
     first_connect = asyncio.Event()
     timeline: list[str] = []
     panels = []

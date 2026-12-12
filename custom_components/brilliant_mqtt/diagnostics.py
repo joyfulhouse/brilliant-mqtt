@@ -280,6 +280,11 @@ async def async_get_config_entry_diagnostics(
             "meta": _meta_diagnostics(panel.meta),
             "problem": panel.problem,
             "problem_reason": _problem_reason_diagnostics(panel.problem_reason),
+            **(
+                {"update": dict(panel.update_status)}
+                if getattr(panel, "update_status", None)
+                else {}
+            ),
         }
         for panel_id, panel in panels.items()
     }

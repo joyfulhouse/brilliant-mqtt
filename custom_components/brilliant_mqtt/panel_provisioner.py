@@ -1300,6 +1300,7 @@ class PanelProvisioner:
         version: str,
         *,
         subentry_id: str,
+        validate: Callable[[], Awaitable[None]] | None = None,
     ) -> AsyncIterator[UUID]:
         """Journal the existing manager's admitted update without reacquiring its lock."""
         if not self._lock.locked():
@@ -1355,14 +1356,22 @@ class PanelProvisioner:
             observer.mark_activation_started(version, transaction.hex)
             yield transaction
             evidence = await observer.async_wait(version, min(self._health_timeout, 90.0))
-            if evidence.deployment_id != transaction.hex or evidence.agent_version != version:
+            if (
+                evidence.deployment_id != transaction.hex
+                or evidence.agent_version != version
+                or evidence.panel != request.slug
+            ):
                 raise PanelHealthError("panel_health_version_mismatch")
+            if validate is not None:
+                await validate()
             for phase in (
                 ProvisioningPhase.ACTIVATED,
                 ProvisioningPhase.VERIFYING,
                 ProvisioningPhase.PENDING_CONFIG_COMMIT,
             ):
                 await self._journal.async_transition(transaction, phase)
+            if validate is not None:
+                await validate()
             await self._journal.async_complete_commit(transaction, subentry_id=subentry_id)
         except BaseException:
             current = await self._journal.async_load()
