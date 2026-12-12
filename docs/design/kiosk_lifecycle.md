@@ -44,8 +44,8 @@ reboot uses persistent policy only. Core PIDs are identity evidence, not
 restorable state: each transaction binds the stock image to the core running
 when it starts and requires those PIDs to stay unchanged until it ends. A core
 restart while the kiosk is active is a regression that triggers handback; it
-must not make that handback impossible. A different firmware profile fences the
-candidate and requires repair, never replay of old system files.
+must not make that handback impossible. This includes a core auto-repair or
+redeploy: plan for handback and a deliberate new enable, not lease renewal.
 
 `fence(generation)` withdraws screen state, commands and retained discovery
 before either transfer. `route_kiosk(generation)` commits screen-only routing
@@ -74,7 +74,52 @@ If HA saved intent but the worker never took a baseline, `recover` can settle
 that intent only after independently verifying stable stock, offline control,
 exclusive management and an empty plugin runtime. It advances the journal
 generation without touching services, routes or retained data. Missing images
-for an installed release and existing cleanup debt cannot use this path.
+for an installed release cannot use this path. If a retained-data purge was
+interrupted, verified stock recovery returns `cleanup_complete=false`. The
+removal obligation survives, so HA can offer cleanup again without admitting
+another activation or allowing a core change.
+
+## Supervision and deadlines
+
+The worker arms its real-time interrupt from the same monotonic phase limits
+the helper checks. Staging has 30 seconds with stock running, or four seconds
+when an existing kiosk lease needs monitoring. Handoff has a separate 180
+seconds including readiness within 90 seconds and at least 60 seconds of
+probation. Readiness does not reset the handoff clock. Each handback gets a
+fresh 180-second limit, including after an activation alarm. A late restore
+is not proof of success. Missing terminal results require reconciliation.
+
+An active record on supervisor restart or a health observation gap over five
+seconds invalidates the lease. The worker fences and drains the candidate,
+then attempts handback, never restarting a queued activation. These limits
+do not qualify blocking firmware calls: an independent watchdog must enforce
+lease expiry even if the worker cannot run or deliver a Python signal.
+
+## Firmware drift and operator repair
+
+When a baseline survives a profile change, the worker retires that baseline
+before handback. It **never writes its files or boot policy to the new
+firmware**, even if the profile label subsequently changes back. The private
+image stays available as evidence until verified removal. The stock-only
+transition table is empty by default. A future independent review must name
+the exact panel, source and destination profiles and provide a read-only
+`prove_stock_transition` implementation. This must authenticate the new vendor
+files, prove prior operator policies and denies remain enforced, and exclude
+surviving suppression. It is not a kiosk activation grant.
+
+With that proof, the worker verifies a stable, already working stock UI and
+offline control, and uses only the new inventory's native routes. In HA use
+**Recover**, then **Remove** or **Purge**. Removal rechecks proof before
+cleanup. Recovery alone does not release the core update block or allow the
+old installation to be enabled.
+
+Without proof, leave the kiosk stopped and the HA repair open. Preserve the
+private journal, recovery service and baseline. Have an authorized operator
+verify the current vendor firmware, stock UI, offline controls, ownership and
+operator policy using the supported stock recovery process. Obtain a reviewed
+transition and reconcile through HA before attempting another core change.
+Do not clear the journal, replay a saved unit or force-enable a service to
+dismiss the repair. No transition is qualified by these offline tests.
 
 ## Offline checks
 

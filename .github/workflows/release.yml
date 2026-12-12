@@ -36,9 +36,14 @@ jobs:
         run: cd custom_components/brilliant_mqtt && zip -r ../../brilliant_mqtt.zip . -x "*/__pycache__/*" -x "__pycache__/*" -x "voice_payload/*"
       - name: Build the voice payload (separate ~57 MB release asset; never in the HACS zip)
         run: ./scripts/build_voice_payload.sh
-      - name: Upload the HACS zip + the voice payload to the release
+      - name: Build the separate offscreen client and review inventory
+        run: uv run --frozen python -m tools.build_kiosk_client kiosk-preview
+      - name: Upload the integration, voice and offscreen preview assets
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             brilliant_mqtt.zip
             custom_components/brilliant_mqtt/voice_payload/brilliant-voice-payload-*.tar.gz
+            kiosk-preview/brilliant-ha-kiosk-client-*.tar.gz
+            kiosk-preview/brilliant-ha-kiosk-client-*.json

@@ -289,6 +289,14 @@ Each panel subentry has focused day-two actions:
 - Legacy **Voice satellite** uses a separate download and the panel microphone.
   Manage it from the device switch. No replacement plugins are qualified.
   The [plugin contract](design/plugin-metadata-contract.md) remains offline.
+- **Configure > Advanced > Assign a dashboard** saves a local plan for one
+  physical touchscreen. Select the panel and enter `/lovelace/0` or a path
+  such as `/dashboard-wall/overview`. Do not paste a full URL, credentials,
+  query string or fragment. Choose **Plan only** to save without enabling
+  plugins. Repeat for each panel. Reopen the same page to edit or clear a
+  plan; reassign explicitly after replacing a panel. Saving does not contact
+  the panel, start a renderer, or replace the stock display. See the
+  [client pin and approval steps](design/plugin-metadata-contract.md#dashboard-assignments).
 - An active Voice wake word changes through the **Wake word** selector. To
   change an active Voice host override or Hue CA certificate, disable that
   component, edit the override, and enable it again; the flow refuses a silent
@@ -570,6 +578,12 @@ fan out across every targeted panel:
 `redeploy` and `uninstall` attempt **every** targeted panel and then raise one
 aggregated error naming any that failed (so a single bad panel never silently
 skips the rest of a fleet wave).
+
+For a supervised pilot only, `brilliant_mqtt.rehearse_update` is a separate
+admin action that restarts the incumbent and **installs the admitted update**
+on one panel. It requires one `update_entity`, the verified SSH `fingerprint`,
+`confirm_update: true` and a response-enabled call. It never defaults to the
+fleet. See the [pilot procedure and timing](canary-rollback.md#incumbent-restart-pilot-off-by-default).
 
 ### Release identity admission
 

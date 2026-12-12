@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 from collections.abc import Mapping
+from dataclasses import asdict
 from typing import Any, cast
 
 import voluptuous as vol
@@ -52,8 +53,16 @@ from ..errors import OperationError
 from ..fleet_manager import FleetManager
 from ..migration_coordinator import migration_blocks_entry_writes
 from ..plugin_catalog import configured_plugin_catalog
+from ..plugin_dashboard import (
+    ASSIGNMENTS,
+    DashboardAssignment,
+    assignment_for,
+    dashboard_path,
+    physical_panel,
+)
 from ..plugin_lifecycle import PluginError, PluginJournal, PluginOperation, choices, release_for
 from ..plugin_manifest import parse_document
+from ..plugin_registry import kiosk_clients
 from . import gateway
 from .schemas import (
     BROKER_MENU_OPTIONS,
@@ -99,6 +108,8 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
         self._defaults_expected: dict[str, Any] | None = None
         self._hue_ca_expected: tuple[object, ...] | None = None
         self._plugin_options: dict[str, Any] | None = None
+        self._dashboard_panels: dict[str, PanelConfig] = {}
+        self._dashboard_panel: tuple[str, PanelConfig] | None = None
         self._plugin_panel: tuple[str, PanelConfig] | None = None
         self._plugin_operations: dict[str, PluginOperation] = {}
         self._plugin_selection: PluginOperation | None = None
@@ -727,7 +738,121 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
             return self.async_abort(reason="invalid_parent")
         return self.async_show_menu(
             step_id="advanced",
-            menu_options=("mesh_priorities", "plugins"),
+            menu_options=("mesh_priorities", "dashboard_panel", "plugins"),
+        )
+
+    async def async_step_dashboard_panel(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Select exactly one settled physical identity, even with plugins off."""
+        entry = self._exact_registered_entry()
+        if entry is None or migration_blocks_entry_writes(self.hass):
+            return self.async_abort(reason="invalid_parent")
+        if user_input is None:
+            self._plugin_options = copy.deepcopy(dict(entry.options))
+            self._dashboard_panels = {
+                key: panel
+                for key in entry.subentries
+                if (panel := physical_panel(entry, key)) is not None
+            }
+            if not self._dashboard_panels:
+                return self.async_abort(reason="dashboard_no_panels")
+            labels = {
+                key: f"{panel.name} ({panel.panel})"
+                for key, panel in self._dashboard_panels.items()
+            }
+            return self.async_show_form(
+                step_id="dashboard_panel",
+                data_schema=vol.Schema({vol.Required("panel"): vol.In(labels)}),
+            )
+        key = user_input.get("panel")
+        if not isinstance(key, str) or key not in self._dashboard_panels:
+            return self.async_abort(reason="invalid_flow_state")
+        self._dashboard_panel = (key, self._dashboard_panels[key])
+        return await self.async_step_dashboard_assignment()
+
+    async def async_step_dashboard_assignment(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Save a local render plan. No network operations or automatic activation."""
+        entry = self._exact_registered_entry()
+        if entry is None or not self._dashboard_panel:
+            return self.async_abort(reason="invalid_parent")
+        key, panel = self._dashboard_panel
+
+        def unchanged() -> bool:
+            return (
+                self._exact_registered_entry() is entry
+                and entry.options == self._plugin_options
+                and physical_panel(entry, key) == panel
+                and not migration_blocks_entry_writes(self.hass)
+            )
+
+        if not unchanged():
+            return self.async_abort(reason="parent_changed")
+        previous = assignment_for(entry, key)
+        clients = kiosk_clients(configured_plugin_catalog(entry.options), panel)
+        pins = {"none": "Plan only (no client selected)", **clients}
+        selected = (
+            previous.manifest_sha256 if previous and previous.manifest_sha256 in clients else "none"
+        )
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            clear = user_input.get("clear") is True
+            pin = user_input.get("client", selected)
+            if not isinstance(pin, str) or pin not in pins:
+                return self.async_abort(reason="invalid_flow_state")
+            try:
+                path = "" if clear else dashboard_path(user_input.get("path"))
+            except ValueError:
+                errors["path"] = "invalid_dashboard_path"
+            else:
+                async with _fleet_lock(self.hass):
+                    try:
+                        state = await PluginJournal(self.hass, panel.panel).load()
+                    except PluginError:
+                        return self.async_abort(reason="plugin_failed")
+                    if not unchanged():
+                        return self.async_abort(reason="parent_changed")
+                    if (
+                        state.pending
+                        or state.cleanup_pending
+                        or not state.bound_to(panel.identity_fingerprint)
+                        or (
+                            state.active
+                            and (not previous or path != previous.path or pin == "none")
+                        )
+                    ):
+                        return self.async_abort(reason="dashboard_disable_first")
+                    stored = entry.options.get(ASSIGNMENTS, {})
+                    if not isinstance(stored, Mapping):
+                        return self.async_abort(reason="invalid_flow_state")
+                    assignments = dict(stored)
+                    if clear:
+                        assignments.pop(key, None)
+                    else:
+                        assignments[key] = asdict(
+                            DashboardAssignment(
+                                panel.panel,
+                                panel.identity_fingerprint,
+                                path,
+                                "" if pin == "none" else pin,
+                            )
+                        )
+                    return self.async_create_entry(
+                        title="", data={**entry.options, ASSIGNMENTS: assignments}
+                    )
+        return self.async_show_form(
+            step_id="dashboard_assignment",
+            description_placeholders={"panel": panel.panel},
+            data_schema=vol.Schema(
+                {
+                    vol.Optional("path", default=previous.path if previous else ""): str,
+                    vol.Optional("client", default=selected): vol.In(pins),
+                    vol.Optional("clear", default=False): bool,
+                }
+            ),
+            errors=errors,
         )
 
     async def async_step_plugins(
@@ -791,15 +916,27 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
                 return self.async_abort(reason="invalid_flow_state")
             self._plugin_selection = self._plugin_operations[token]
             return await self.async_step_plugin_confirm()
-        _, panel = self._plugin_panel
+        panel_id, panel = self._plugin_panel
         try:
             state = await PluginJournal(self.hass, panel.panel).load()
         except PluginError:
             return self.async_abort(reason="plugin_failed")
         catalog = configured_plugin_catalog(entry.options)
         labels: dict[str, str] = {}
+        dashboard = assignment_for(entry, panel_id)
+        clients = kiosk_clients(catalog, panel)
         for operation in choices(catalog, state):
             release = release_for(catalog, operation.target)
+            if (
+                release
+                and release.id == "ha_kiosk"
+                and (
+                    not dashboard
+                    or dashboard.manifest_sha256 != operation.target
+                    or operation.target not in clients
+                )
+            ):
+                continue
             label = f"{release.id} {release.version}" if release else state.plugin_id
             token = f"{operation.action}:{operation.target}"
             labels[token] = f"{operation.action.title()} {label}"
@@ -837,6 +974,15 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
         if operation not in choices(catalog, operation.before):
             return self.async_abort(reason="parent_changed")
         release = release_for(catalog, operation.target)
+        dashboard = None
+        if release and release.id == "ha_kiosk":
+            dashboard = assignment_for(entry, panel_id)
+            if (
+                not dashboard
+                or dashboard.manifest_sha256 != operation.target
+                or operation.target not in kiosk_clients(catalog, panel)
+            ):
+                return self.async_abort(reason="parent_changed")
         if user_input == {"confirm": True} and user_input["confirm"] is True:
             manager = getattr(entry, "runtime_data", None)
             if not isinstance(manager, FleetManager):
@@ -844,7 +990,9 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
 
             async def apply() -> str:
                 try:
-                    result = await manager.async_manage_plugin(panel_id, panel, operation)
+                    result = await manager.async_manage_plugin(
+                        panel_id, panel, operation, dashboard=dashboard
+                    )
                 except PluginError:
                     return "plugin_failed"
                 return "plugin_stock_restored" if result.recovered else "plugin_complete"
@@ -874,6 +1022,8 @@ class BrilliantMqttFleetOptionsFlow(OptionsFlow):
                 },
                 indent=2,
             )
+            if dashboard:
+                details += "\n" + json.dumps(dashboard.renderer_config(), indent=2)
         return self.async_show_form(
             step_id="plugin_confirm",
             data_schema=vol.Schema({vol.Required("confirm", default=False): bool}),

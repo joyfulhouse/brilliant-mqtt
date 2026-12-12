@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Office · Offline display test</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #142d30; color: #f2eddf; font: 16px 'DejaVu Sans', sans-serif; }
+  main { position: relative; isolation: isolate; overflow: hidden; width: min(100%, 460px); min-height: 100vh;
+    padding: 36px 24px 24px; margin: auto; background: linear-gradient(160deg,#1b4346,#122728 76%); }
+  header, footer { display: flex; align-items:center; justify-content: space-between; font-size: 10px;
+    font-weight: 700; letter-spacing: 1.5px; color: #bfd7ce }
+  h1 { font: 56px/1.1 Georgia, 'DejaVu Serif', serif; letter-spacing: -3px; margin: 44px 0 7px }
+  p { color: #c7dbd1; font-size: 14px; margin: 0 }
+  svg { display:block; width: 100%; height: 157px; margin: 18px 0 22px; border-radius: 14px }
+  button { width: 100%; min-height: 94px; padding: 18px; border: 1px solid #70908a; border-radius: 15px;
+    color: inherit; background: #294948; font: inherit; text-align: left; touch-action: manipulation }
+  button[aria-pressed=true] { background: #ffcf74; color: #162d2d; border-color: #ffcf74 }
+  button b { display:block; font-size: 20px; margin-bottom: 5px }
+  button span { font-size: 14px }
+  button::before { content: ''; float: right; width: 44px; height: 26px; margin-top: 10px; border-radius: 22px;
+    background: radial-gradient(circle at 13px center,#e5f0e7 0 9px,transparent 10px), #142d30 }
+  button[aria-pressed=true]::before { background-position: 18px 0 }
+  footer { margin-top: 35px; border-top: 1px solid #4a6966; padding-top: 19px; font-size: 9px }
+</style>
+<main>
+  <header><span>ROOM 01</span><span>OFFLINE DEMO</span></header>
+  <h1>Office</h1>
+  <p>Touch the lamp to test this display.</p>
+  <svg viewBox="0 0 312 157" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+    <rect width="312" height="157" fill="#91bfb4"/>
+    <circle cx="214" cy="63" r="39" fill="#ffcf74"/>
+    <path d="M0 88L60 41L151 110L176 90L230 120L286 61L312 90V157H0Z" fill="#517d74"/>
+    <path d="M0 125Q80 72 182 126T312 104V157H0Z" fill="#255254"/>
+    <path d="M0 141Q92 178 220 121T312 120V157H0Z" fill="#183a3e"/>
+  </svg>
+  <button type="button" aria-pressed="false"><b>Desk lamp</b><span>Off</span></button>
+  <footer><span>SIMULATED CONTROL</span><span>NO DEVICE LINK</span></footer>
+</main>
+<script>
+  const lamp = document.querySelector('button');
+  lamp.addEventListener('click', () => {
+    const on = lamp.getAttribute('aria-pressed') !== 'true';
+    lamp.setAttribute('aria-pressed', String(on));
+    lamp.querySelector('span').textContent = on ? 'On' : 'Off';
+  });
+</script>
+</html>

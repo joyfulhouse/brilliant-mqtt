@@ -106,6 +106,8 @@ class PanelOpError(RuntimeError):
 
     exit_status: int | None
     stderr: str
+    # Set by a shell guard (not a command) whose code must reach the operator.
+    authoritative: bool = False
 
     def __init__(
         self,
@@ -977,6 +979,10 @@ async def _provisioning_run(
             result = await shell.run(command)
     except asyncio.CancelledError:
         raise
+    except PanelOpError as error:
+        if error.authoritative:
+            raise
+        failed = True
     except Exception:
         failed = True
     if failed or result is None or result.exit_status != 0:
@@ -1027,13 +1033,16 @@ async def _provisioning_put_bytes(
         raise PanelOpError(error_code)
 
 
+SNAPSHOT_TIMING_EXIT = 46
+
+
 def _layout_probe_command(sampling: SnapshotSampling = SNAPSHOT_SAMPLING) -> str:
     """Return the on-panel layout probe plus bounded service-state sampler.
 
     The heredoc runs on the panel's Python 3.10. Each round is ONE batched
     ``systemctl show`` for the three core units; any malformed reading, failed or
-    timed-out call, missed deadline, or observation span over 4 s exits 45 so
-    ``snapshot_panel`` fails closed with ``snapshot_probe_failed``.
+    timed-out call, missed deadline, or observation span over 4 s fails closed.
+    Only a timing failure without prior instability permits a fresh window.
     """
     legacy_paths = (
         PANEL_ENV_FILE,
@@ -1099,6 +1108,7 @@ def _layout_probe_command(sampling: SnapshotSampling = SNAPSHOT_SAMPLING) -> str
         "    legacy = any(os.path.lexists(path) for path in legacy_paths)\n"
         "    layout = 'legacy_fixed' if legacy else 'absent'\n"
         "    target = None\n"
+        f"timing_exit = {SNAPSHOT_TIMING_EXIT}\n"
         "def systemctl(*arguments):\n"
         "    try:\n"
         "        return subprocess.run(\n"
@@ -1107,7 +1117,7 @@ def _layout_probe_command(sampling: SnapshotSampling = SNAPSHOT_SAMPLING) -> str
         "            check=False, text=True, timeout=call_timeout,\n"
         "        )\n"
         "    except subprocess.TimeoutExpired:\n"
-        "        raise SystemExit(45)\n"
+        "        raise SystemExit(timing_exit)\n"
         "enabled = {}\n"
         "for component_id, service_name in services:\n"
         "    value = systemctl('is-enabled', service_name).stdout.strip()\n"
@@ -1168,14 +1178,21 @@ def _layout_probe_command(sampling: SnapshotSampling = SNAPSHOT_SAMPLING) -> str
         "    if round_started >= deadline:\n"
         "        raise SystemExit(45)\n"
         "    if previous_round is not None and round_started - previous_round > maximum_gap:\n"
-        "        raise SystemExit(45)\n"
+        "        raise SystemExit(timing_exit)\n"
         "    readings = sample_round()\n"
+        "    for (component, _), reading in zip(services, readings):\n"
+        "        if (reading[:2] not in (('active', 'running'), ('inactive', 'dead'))\n"
+        "                or not reading[2] or (samples[component] and\n"
+        "                '|'.join(reading) != samples[component][0])):\n"
+        "            timing_exit = 45\n"
         # A unit can be read anywhere inside a batched call: bound the whole
         # previous-start to current-end span, not just each call or start gap.
         "    earliest_read = round_started if previous_round is None else previous_round\n"
         "    finished = time.monotonic()\n"
-        "    if finished > deadline or finished - earliest_read > maximum_gap:\n"
+        "    if finished > deadline:\n"
         "        raise SystemExit(45)\n"
+        "    if finished - earliest_read > maximum_gap:\n"
+        "        raise SystemExit(timing_exit)\n"
         "    previous_round = round_started\n"
         "    rounds += 1\n"
         "    for (component_id, _), reading in zip(services, readings):\n"

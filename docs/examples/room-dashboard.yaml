@@ -1,0 +1,115 @@
+title: Office
+views:
+  - title: Office
+    path: office
+    type: panel
+    cards:
+      - type: vertical-stack
+        cards:
+          - type: heading
+            heading: Office
+            icon: mdi:monitor
+            heading_style: title
+          - type: heading
+            heading: Lighting
+            heading_style: subtitle
+          - type: tile
+            entity: light.office_desk
+            name: Desk
+            icon: mdi:desk-lamp
+            icon_tap_action:
+              action: toggle
+            tap_action:
+              action: toggle
+            features:
+              - type: light-brightness
+          - type: tile
+            entity: light.office_ceiling
+            name: Ceiling
+            icon: mdi:ceiling-light
+            icon_tap_action:
+              action: toggle
+            tap_action:
+              action: toggle
+            features:
+              - type: light-brightness
+          - type: heading
+            heading: Devices
+            heading_style: subtitle
+          - type: grid
+            columns: 2
+            square: false
+            cards:
+              - type: tile
+                entity: switch.office_fan
+                name: Fan
+                icon: mdi:fan
+                vertical: true
+                icon_tap_action:
+                  action: toggle
+                tap_action:
+                  action: toggle
+              - type: tile
+                entity: switch.office_speakers
+                name: Speakers
+                icon: mdi:speaker
+                vertical: true
+                icon_tap_action:
+                  action: toggle
+                tap_action:
+                  action: toggle
+          - type: heading
+            heading: Scenes
+            heading_style: subtitle
+          - type: grid
+            square: false
+            columns: 3
+            cards:
+              - type: tile
+                vertical: true
+                hide_state: true
+                entity: scene.office_focus
+                name: Focus
+                icon: mdi:target
+                icon_tap_action:
+                  action: perform-action
+                  perform_action: scene.turn_on
+                  target:
+                    entity_id: scene.office_focus
+                tap_action:
+                  action: perform-action
+                  perform_action: scene.turn_on
+                  target:
+                    entity_id: scene.office_focus
+              - type: tile
+                vertical: true
+                hide_state: true
+                entity: scene.office_relax
+                name: Relax
+                icon: mdi:weather-sunset
+                icon_tap_action:
+                  action: perform-action
+                  perform_action: scene.turn_on
+                  target:
+                    entity_id: scene.office_relax
+                tap_action:
+                  action: perform-action
+                  perform_action: scene.turn_on
+                  target:
+                    entity_id: scene.office_relax
+              - type: tile
+                vertical: true
+                hide_state: true
+                entity: scene.office_off
+                name: All off
+                icon: mdi:power
+                icon_tap_action:
+                  action: perform-action
+                  perform_action: scene.turn_on
+                  target:
+                    entity_id: scene.office_off
+                tap_action:
+                  action: perform-action
+                  perform_action: scene.turn_on
+                  target:
+                    entity_id: scene.office_off

@@ -45,7 +45,7 @@ from .const import (
 )
 from .entry_data import FleetConfig
 from .errors import OperationError, OperationStage
-from .incumbent_health import async_rehearse
+from .incumbent_health import UpdatePilot, async_rehearse
 from .panel_health import PanelHealthError, PanelHealthEvidence
 from .panel_inspection import (
     I350_BUS_CHECK,
@@ -1306,6 +1306,7 @@ class PanelProvisioner:
         *,
         subentry_id: str,
         validate: Callable[[], Awaitable[None]] | None = None,
+        pilot: UpdatePilot | None = None,
     ) -> AsyncIterator[UUID]:
         """Journal the existing manager's admitted update without reacquiring its lock."""
         if not self._lock.locked():
@@ -1327,7 +1328,10 @@ class PanelProvisioner:
             request.slug,
             self._health_observer_factory,
             self._health_timeout,
+            pilot=pilot,
         )
+        if pilot is not None and pilot.outcome != "passed":
+            raise PanelOpError("health_failed")
         snapshot = await self._operations.capture_baseline(shell, snapshot)
         if snapshot.baseline is None:
             raise PanelProvisioningError("baseline_incomplete")

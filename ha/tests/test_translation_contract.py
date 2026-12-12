@@ -114,7 +114,11 @@ def test_fleet_options_translate_every_reachable_surface() -> None:
         "advanced",
     }
     assert set(steps["broker"]["menu_options"]) == set(BROKER_MENU_OPTIONS)
-    assert set(steps["advanced"]["menu_options"]) == {"mesh_priorities", "plugins"}
+    assert set(steps["advanced"]["menu_options"]) == {
+        "mesh_priorities",
+        "dashboard_panel",
+        "plugins",
+    }
     for step_id, fields in required_fields.items():
         _assert_nonempty_keys(steps[step_id]["data"], fields)
         _assert_nonempty_keys(steps[step_id]["data_description"], fields)

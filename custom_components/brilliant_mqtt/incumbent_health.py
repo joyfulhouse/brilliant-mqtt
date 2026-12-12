@@ -8,7 +8,7 @@ import logging
 import os
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -24,6 +24,23 @@ PILOT_ENV = "BRILLIANT_INCUMBENT_PILOT_FINGERPRINT"
 _ACK_SECONDS = 20.0
 _LOGGER = logging.getLogger(__name__)
 _DRAINING: set[asyncio.Task[object]] = set()
+
+
+@dataclass(slots=True, repr=False)
+class UpdatePilot:
+    """A single service call's authorization, never stored on a manager or in HA."""
+
+    fingerprint: str | None
+    is_current: Callable[[], bool]
+    outcome: str = "not_run"
+    elapsed_ms: int = 0
+
+    def require(self, fingerprint: str) -> None:
+        if not fingerprint or self.fingerprint != fingerprint or not self.is_current():
+            raise PanelOpError("update_owner_changed")
+
+    def report(self) -> dict[str, str | int]:
+        return {"rehearsal": self.outcome, "rehearsal_ms": self.elapsed_ms}
 
 
 def _rotation(snapshot: PanelSnapshot, deployment: str) -> tuple[str, PanelSnapshot]:
@@ -145,14 +162,48 @@ async def async_rehearse(
     panel: str,
     observer_factory: Callable[[str], _HealthObserver],
     health_seconds: float,
+    *,
+    pilot: UpdatePilot | None = None,
 ) -> PanelSnapshot:
     """Rotate before capture so the exact retained-arm proof stays unchanged."""
-    if (
-        not fingerprint
-        or os.environ.get(PILOT_ENV) != fingerprint
-        or snapshot.layout is PanelLayout.ABSENT
-    ):
-        return snapshot
+    if pilot is None:
+        if (
+            not fingerprint
+            or os.environ.get(PILOT_ENV) != fingerprint
+            or snapshot.layout is PanelLayout.ABSENT
+        ):
+            return snapshot
+        return await _rehearse(shell, snapshot, panel, observer_factory, health_seconds)
+
+    pilot.require(fingerprint)
+    if pilot.outcome != "not_run" or snapshot.layout is PanelLayout.ABSENT:
+        raise PanelOpError("baseline_correlation_unsupported")
+    pilot.outcome = "running"
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    try:
+        observed = await _rehearse(shell, snapshot, panel, observer_factory, health_seconds)
+        pilot.require(fingerprint)
+    except asyncio.CancelledError:
+        pilot.outcome = "cancelled"
+        raise
+    except BaseException:
+        pilot.outcome = "failed"
+        raise
+    else:
+        pilot.outcome = "passed"
+        return observed
+    finally:
+        pilot.elapsed_ms = round((loop.time() - start) * 1000)
+
+
+async def _rehearse(
+    shell: PanelShell,
+    snapshot: PanelSnapshot,
+    panel: str,
+    observer_factory: Callable[[str], _HealthObserver],
+    health_seconds: float,
+) -> PanelSnapshot:
     await _check_cancellation()
     admission = panel_ops._RELEASE_ADMISSION.get()
     if (
