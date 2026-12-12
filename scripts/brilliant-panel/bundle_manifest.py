@@ -619,17 +619,24 @@ def installed_identities(
             else "brilliant-" + component.replace("_", "-")
         )
         unit = unit_root / (service + ".service")
-        # Installed drop-ins still apply when the base unit needs its staged fallback.
-        _reject_unit_dropins(unit)
-        if not os.path.lexists(unit):
-            staged_directory = root / ("system" if component == "bridge" else component)
-            unit = staged_directory / (service + ".service")
-            _reject_unit_dropins(unit)
+        staged_directory = root / ("system" if component == "bridge" else component)
         selected_release = selector is not None
-        if os.path.lexists(unit):
-            selected_release = _unit_selects_release(unit)
-            if selected_release and selector is None:
-                raise ManifestError("installed release selector is missing")
+        if persist:
+            # Preserve release admission's historical staged fallback and layout heuristic.
+            if not unit.exists():
+                unit = staged_directory / unit.name
+            if selected_release and unit.exists():
+                selected_release = b"/var/brilliant-mqtt/current/" in unit.read_bytes()
+        else:
+            # Qualification also checks installed overrides when using a staged base.
+            _reject_unit_dropins(unit)
+            if not os.path.lexists(unit):
+                unit = staged_directory / unit.name
+                _reject_unit_dropins(unit)
+            if os.path.lexists(unit):
+                selected_release = _unit_selects_release(unit)
+                if selected_release and selector is None:
+                    raise ManifestError("installed release selector is missing")
         active_root = selector.active_root if selector is not None and selected_release else root
         digest = code_digest(active_root, component)
         if digest is None:
@@ -1217,7 +1224,26 @@ def _normalized_unit(text: str) -> str:
     return "\n".join(lines)
 
 
-def _qualification_file(path: Path) -> str:
+def _file_revision(metadata: os.stat_result) -> tuple[int, ...]:
+    # Reads can update atime. Track replacements and edits without retaining env values.
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectionEvidence:
+    unit: tuple[int, ...]
+    environment: tuple[int, ...]
+    current: tuple[str, tuple[int, ...]] | None
+    layout: str
+
+
+def _qualification_file(path: Path) -> tuple[str, tuple[int, ...]]:
     parent, _ = _open_directory_path(path.parent, "qualification source")
     try:
         descriptor = os.open(path.name, _FILE_FLAGS | os.O_NONBLOCK, dir_fd=parent)
@@ -1228,9 +1254,9 @@ def _qualification_file(path: Path) -> str:
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 65536:
             raise ValueError("invalid qualification source")
         text = source.read(65537)
-    if len(text) > 65536:
-        raise ValueError("invalid qualification source")
-    return text
+        if len(text) > 65536 or not _same_stable_file(metadata, os.fstat(source.fileno())):
+            raise ValueError("invalid qualification source")
+    return text, _file_revision(metadata)
 
 
 def _stock_environment(text: str) -> bool:
@@ -1253,9 +1279,9 @@ def _stock_environment(text: str) -> bool:
     return True
 
 
-def _selection_unproven(
+def _selection_evidence(
     root: Path, component: str, unit_root: Path, env_path: Path | None
-) -> str | None:
+) -> _SelectionEvidence | str:
     """CLI-only proof; never infer effective systemd state from staged files."""
     if unit_root.parts[-3:] != ("etc", "systemd", "system"):
         return "systemd root unavailable"
@@ -1275,9 +1301,8 @@ def _selection_unproven(
     if unit.is_symlink():
         return "unit alias"
     try:
-        fingerprint = hashlib.sha256(
-            _normalized_unit(_qualification_file(unit)).encode()
-        ).hexdigest()
+        text, unit_revision = _qualification_file(unit)
+        fingerprint = hashlib.sha256(_normalized_unit(text).encode()).hexdigest()
     except (OSError, ValueError, ManifestError):
         return "unit unavailable"
     templates = _STOCK_UNIT_DIGESTS[component]
@@ -1293,10 +1318,17 @@ def _selection_unproven(
     if env_path is None or env_path == Path("/etc/brilliant-mqtt.env"):
         env_path = filesystem / "etc/brilliant-mqtt.env"
     try:
-        environment = _qualification_file(env_path)
+        environment, env_revision = _qualification_file(env_path)
     except (OSError, ValueError, ManifestError):
         return "environment unreadable"
-    return None if _stock_environment(environment) else "environment schema"
+    if not _stock_environment(environment):
+        return "environment schema"
+    return _SelectionEvidence(
+        unit_revision,
+        env_revision,
+        (selector.current_target, _file_revision(selector.current_stat)) if selector else None,
+        "release_link" if fingerprint == templates[1] else "legacy_fixed",
+    )
 
 
 def _component_identities(
@@ -1307,11 +1339,12 @@ def _component_identities(
     if not os.path.isdir(root):
         raise ManifestError("installed root is unavailable")
     unit_root = overrides.get("unit_root", Path("/etc/systemd/system"))
-    reasons = {
-        component: _selection_unproven(root, component, unit_root, overrides.get("env_path"))
-        for component in components
-    }
-    proven = [component for component in components if reasons[component] is None]
+
+    def evidence(component: str) -> _SelectionEvidence | str:
+        return _selection_evidence(root, component, unit_root, overrides.get("env_path"))
+
+    selections = {component: evidence(component) for component in components}
+    proven = [name for name, selection in selections.items() if not isinstance(selection, str)]
     scan_overrides = dict(overrides)
     if (
         unit_root.parts[-3:] == ("etc", "systemd", "system")
@@ -1320,23 +1353,45 @@ def _component_identities(
         == Path("/etc/brilliant-mqtt.env")
     ):
         scan_overrides["env_path"] = unit_root.parents[2] / "etc/brilliant-mqtt.env"
-    try:
-        identities = (
-            installed_identities(root, persist=False, components=proven, **scan_overrides)
-            if proven
-            else {}
-        )
-    except (OSError, ValueError, RecursionError) as error:
-        # ValueError covers undecodable files and corrupt JSON identity records.
-        raise ManifestError(f"installed identity unreadable ({type(error).__name__})") from None
+    identities: dict[str, dict[str, object] | None] = {}
+    while proven:
+        # Bracket the entire identity scan, including the last ordinal read. A
+        # deployment may even replace one valid stock configuration with another.
+        try:
+            identities = installed_identities(
+                root, persist=False, components=proven, **scan_overrides
+            )
+        except (ManifestError, OSError, ValueError, RecursionError) as error:
+            # A changed unit or selector can interrupt the scan itself. Retry only
+            # unaffected components, and never suppress errors on a stable selection.
+            changed = [name for name in proven if evidence(name) != selections[name]]
+            if not changed:
+                if isinstance(error, ManifestError):
+                    raise
+                raise ManifestError(
+                    f"installed identity unreadable ({type(error).__name__})"
+                ) from None
+            for name in changed:
+                selections[name] = "selection changed"
+            proven = [name for name in proven if name not in changed]
+        else:
+            break
     lines = []
     for component in components:
-        reason = reasons[component]
+        selection = selections[component]
+        identity = identities.get(component)
+        if isinstance(selection, str):
+            reason = selection
+        elif evidence(component) != selection or (
+            identity is not None and identity["layout"] != selection.layout
+        ):
+            reason = "selection changed"
+        else:
+            reason = None
         if reason is not None:
             lines.append(f"{component}\tunknown")
             print(f"bundle-manifest: {component} selection unproven ({reason})", file=sys.stderr)
             continue
-        identity = identities[component]
         if identity is None:
             lines.append(f"{component}\tmissing")
             continue

@@ -785,8 +785,8 @@ def test_unit_code_directives_select_the_actual_tree(
         assert result.stdout == f"bridge\t0.11.3\tunknown\t{digest}\t{layout}\n"
     else:
         _assert_unproven(result, "bridge", "unit template differs")
-    admitted = helper.installed_identities(panel, units, env)["bridge"]
-    assert admitted["digest"] == digest and admitted["layout"] == layout
+    observed = helper.installed_identities(panel, units, env, persist=False)["bridge"]
+    assert observed["digest"] == digest and observed["layout"] == layout
 
 
 @pytest.mark.parametrize(
@@ -812,7 +812,7 @@ def test_unit_with_ambiguous_code_selection_fails(tmp_path: Path, directives: st
     _assert_unproven(result, "bridge", "unit template differs")
     helper = _load_helper()
     with pytest.raises(helper.ManifestError, match="ambiguous installed code selection"):
-        helper.installed_identities(panel, units, env)
+        helper.installed_identities(panel, units, env, persist=False)
 
 
 @pytest.mark.parametrize(
@@ -841,9 +841,9 @@ def test_unit_code_selection_handles_quotes_continuations_and_execstart(
 
     _assert_unproven(result, "bridge", "unit template differs")
     helper = _load_helper()
-    admitted = helper.installed_identities(panel, units, env)["bridge"]
-    assert admitted["digest"] == helper.code_digest(release, "bridge")
-    assert admitted["layout"] == "release_link"
+    observed = helper.installed_identities(panel, units, env, persist=False)["bridge"]
+    assert observed["digest"] == helper.code_digest(release, "bridge")
+    assert observed["layout"] == "release_link"
 
 
 def _assert_unproven(result: subprocess.CompletedProcess[str], component: str, reason: str) -> None:
@@ -1121,6 +1121,112 @@ def _installed_or_staged_unit(panel: Path, units: Path, component: str, staged: 
     return directory / (service + ".service")
 
 
+@pytest.mark.parametrize("change", ["resource_dropin", "no_selector", "ambiguous", "staged"])
+def test_persisting_admission_preserves_fixed_layout(tmp_path: Path, change: str) -> None:
+    panel, units, env = _make_legacy_panel(tmp_path, _make_payload(tmp_path))
+    unit = _installed_or_staged_unit(panel, units, "bridge", change == "staged")
+    if change == "resource_dropin":
+        _write(units / "brilliant-mqtt.service.d/override.conf", "[Service]\nNice=10\n")
+    elif change == "no_selector":
+        shutil.copyfile(_PAYLOAD / "brilliant-mqtt-release.service", unit)
+    elif change == "ambiguous":
+        _write(unit, "[Service]\nExecStart=/usr/bin/python3 -m brilliant_mqtt\n")
+    else:
+        shutil.copyfile(_PAYLOAD / unit.name, unit)
+        (units / unit.name).symlink_to(tmp_path / "missing")
+        release = panel / "releases" / _RELEASE_NAME
+        shutil.copytree(panel / "app", release / "app")
+        (panel / "current").symlink_to(release)
+    helper = _load_helper()
+
+    admitted = helper.installed_identities(panel, units, env)
+
+    assert set(admitted) == set(_COMPONENTS)
+    assert admitted["bridge"]["layout"] == "legacy_fixed"
+    assert admitted["bridge"]["digest"] == helper.code_digest(panel, "bridge")
+    assert helper.private_record(panel, "bridge") == admitted["bridge"]
+
+
+@pytest.mark.parametrize("change", ["unit", "stock_switch", "environment", "dropin", "selector"])
+def test_qualification_rejects_deployment_during_collection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    change: str,
+) -> None:
+    payload = _make_payload(tmp_path)
+    panel, units, env = _make_legacy_panel(tmp_path, payload)
+    unit = units / "brilliant-mqtt.service"
+    code = panel / "app/brilliant_mqtt/bridge.py"
+    _write(code, "predecessor code")
+    helper = _load_helper()
+    _enroll(helper, panel, units, env, 4)
+    if change in ("stock_switch", "selector"):
+        release = panel / "releases" / _RELEASE_NAME
+        shutil.copytree(payload, release)
+        (panel / "current").symlink_to(release)
+    if change == "selector":
+        shutil.copyfile(_PAYLOAD / "brilliant-mqtt-release.service", unit)
+    scan = helper.installed_identities
+
+    def deploy_then_scan(root: Path, **kwargs: object) -> object:
+        if change == "unit":
+            _write(unit, unit.read_text().replace("Nice=10", "Nice=11"))
+        elif change == "stock_switch":
+            shutil.copyfile(_PAYLOAD / "brilliant-mqtt-release.service", unit)
+        elif change == "environment":
+            _write(env, _STOCK_ENVIRONMENT.replace("LOG_LEVEL=INFO", "LOG_LEVEL=DEBUG"))
+        elif change == "dropin":
+            _write(units / "brilliant-mqtt.service.d/override.conf", "[Service]\nNice=10\n")
+        else:
+            replacement = panel / "releases" / "replacement"
+            shutil.copytree(payload, replacement)
+            (panel / "current").unlink()
+            (panel / "current").symlink_to(replacement)
+        shutil.copyfile(payload / "app/brilliant_mqtt/bridge.py", code)
+        for component, record in scan(panel, units, env).items():
+            helper.private_record(panel, component, {**record, "release_ordinal": 5})
+        return scan(root, **kwargs)
+
+    monkeypatch.setattr(helper, "installed_identities", deploy_then_scan)
+    args = ["component-identities", str(panel), "--unit-root", str(units), "--env", str(env)]
+    assert helper.main([*args, "--component", "bridge"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "bridge\tunknown\n"
+    assert captured.err == "bundle-manifest: bridge selection unproven (selection changed)\n"
+
+
+@pytest.mark.parametrize("interrupt", [True, False])
+def test_changed_selection_keeps_unaffected_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    interrupt: bool,
+) -> None:
+    panel, units, env = _make_legacy_panel(tmp_path, _make_payload(tmp_path))
+    helper = _load_helper()
+    _enroll(helper, panel, units, env, 5)
+    scan = helper.installed_identities
+    dropin = units / "brilliant-mqtt.service.d/override.conf"
+
+    def racing_scan(root: Path, **kwargs: object) -> object:
+        monkeypatch.setattr(helper, "installed_identities", scan)
+        if interrupt:
+            _write(dropin, "[Service]\nNice=10\n")
+        result = scan(root, **kwargs)
+        if not interrupt:
+            _write(dropin, "[Service]\nNice=10\n")
+        return result
+
+    monkeypatch.setattr(helper, "installed_identities", racing_scan)
+    args = ["component-identities", str(panel), "--unit-root", str(units), "--env", str(env)]
+    assert helper.main([*args, *_component_arguments("bridge", "bus_watchdog")]) == 0
+    captured = capsys.readouterr()
+    digest = helper.code_digest(panel, "bus_watchdog")
+    assert captured.out == f"bridge\tunknown\nbus_watchdog\t0.11.3\t5\t{digest}\tlegacy_fixed\n"
+    assert captured.err == "bundle-manifest: bridge selection unproven (selection changed)\n"
+
+
 @pytest.mark.parametrize("component", _COMPONENTS)
 @pytest.mark.parametrize("staged", [False, True])
 def test_present_release_unit_requires_selector(
@@ -1141,7 +1247,7 @@ def test_present_release_unit_requires_selector(
     _assert_unproven(result, component, reason)
     assert _snapshot(tmp_path) == before
     with pytest.raises(helper.ManifestError, match="installed release selector is missing"):
-        helper.installed_identities(panel, units, env)
+        helper.installed_identities(panel, units, env, persist=False)
 
 
 @pytest.mark.parametrize("component", _COMPONENTS)
@@ -1184,7 +1290,7 @@ def test_unit_dropins_cannot_verify_base_selection(
     _assert_unproven(result, component, reason)
     assert _snapshot(tmp_path) == before
     with pytest.raises(helper.ManifestError, match="unhandled installed unit drop-ins"):
-        helper.installed_identities(panel, units, env)
+        helper.installed_identities(panel, units, env, persist=False)
 
 
 @pytest.mark.parametrize("staged", [False, True])
@@ -1216,7 +1322,7 @@ def test_present_ambiguous_unit_fails_without_selector(
     reason = "unit unavailable" if staged else "unit template differs"
     _assert_unproven(result, "bridge", reason)
     with pytest.raises(helper.ManifestError, match="ambiguous installed code selection"):
-        helper.installed_identities(panel, units, env)
+        helper.installed_identities(panel, units, env, persist=False)
 
 
 @pytest.mark.parametrize(
@@ -1312,7 +1418,7 @@ def test_dangling_installed_unit_cannot_fall_back_to_staged_unit(tmp_path: Path)
 
     _assert_unproven(result, "bridge", "unit alias")
     with pytest.raises(FileNotFoundError):
-        helper.installed_identities(panel, units, env)
+        helper.installed_identities(panel, units, env, persist=False)
 
 
 def test_bridge_only_does_not_inspect_unselected_watchdog_dropins(tmp_path: Path) -> None:
@@ -1327,7 +1433,7 @@ def test_bridge_only_does_not_inspect_unselected_watchdog_dropins(tmp_path: Path
     assert result.returncode == 0, result.stderr
     assert result.stdout.startswith("bridge\t0.11.3\t5\t")
     with pytest.raises(helper.ManifestError, match="unhandled installed unit drop-ins"):
-        helper.installed_identities(panel, units, env)
+        helper.installed_identities(panel, units, env, persist=False)
 
 
 def test_bridge_only_ignores_missing_enrolled_unselected_watchdog(tmp_path: Path) -> None:
@@ -1410,7 +1516,11 @@ def test_unit_root_and_env_are_forwarded_only_when_given(
         return {component: None for component in _COMPONENTS}
 
     monkeypatch.setattr(helper, "installed_identities", recording)
-    monkeypatch.setattr(helper, "_selection_unproven", lambda *_args: None)
+    monkeypatch.setattr(
+        helper,
+        "_selection_evidence",
+        lambda *_args: helper._SelectionEvidence((), (), None, "legacy_fixed"),
+    )
     base = ["component-identities", str(tmp_path), "--component", "bridge"]
 
     assert helper.main(base) == 0
