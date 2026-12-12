@@ -59,7 +59,9 @@ data:
 
 Only this managed update can use the selection. It does not enable automatic
 repair, re-pin a changed key, or arm a future update. Cancellation, failure or
-entry reload invalidates the selection. A fresh call requires fresh consent.
+entry reload invalidates the selection. So does disabling or removing the
+update entity, or moving it to another entry or panel. Renaming it, or
+changing its icon or area, does not. A fresh call requires fresh consent.
 The existing bounded connection and archive retries never repeat the rehearsal.
 Missing incumbent, mismatched identity or failed rehearsal stops the update.
 

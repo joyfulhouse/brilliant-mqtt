@@ -289,3 +289,36 @@ async def test_service_measures_actual_rehearsal_before_update(
         assert await journal.async_load() is None
     finally:
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_cosmetic_registry_edit_keeps_selection(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,
+    hass_admin_user: User,
+    payload_dir: Path,
+) -> None:
+    entry = await _setup_fleet_entry(hass)
+    office = entry.runtime_data.panels["panel-office"]
+    data = _request(hass)
+    registry = er.async_get(hass)
+    seen: list[str] = []
+
+    async def edit(*, pilot: UpdatePilot) -> None:
+        entity_id = str(data["update_entity"])
+        registry.async_update_entity(entity_id, name="Pilot bridge", icon="mdi:test-tube")
+        registry.async_update_entity(entity_id, new_entity_id="update.renamed_pilot_bridge")
+        pilot.require(_OFFICE_FINGERPRINT)
+        seen.append("renamed")
+        registry.async_update_entity(
+            "update.renamed_pilot_bridge", disabled_by=er.RegistryEntryDisabler.USER
+        )
+        with pytest.raises(panel_ops.PanelOpError):
+            pilot.require(_OFFICE_FINGERPRINT)
+        seen.append("disabled")
+        raise HomeAssistantError("stop")
+
+    office.async_update_agent = edit
+    with pytest.raises(HomeAssistantError, match="stop"):
+        await _call(hass, hass_admin_user, data)
+    assert seen == ["renamed", "disabled"]
+    assert await hass.config_entries.async_unload(entry.entry_id)
