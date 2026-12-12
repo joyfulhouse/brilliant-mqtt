@@ -4858,18 +4858,17 @@ class _RelayVersionAwareShell(FakeShell):
         return result
 
 
-class _FirstPutBytesFails(FakeShell):
-    """First streamed upload aborts mid-transfer; everything after succeeds."""
+class _FirstRestartRefused(_RelayVersionAwareShell):
+    """An explicit failure is not a lost acknowledgement."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._failed_once = False
-
-    async def put_bytes(self, data: bytes, remote_path: str, mode: int) -> None:
-        if not self._failed_once and remote_path.endswith("bus_watchdog.staging.tar.gz"):
-            self._failed_once = True
-            raise OSError("sftp write stalled")
-        await super().put_bytes(data, remote_path, mode)
+    async def run(self, command: str) -> RunResult:
+        result = await super().run(command)
+        if (
+            command == "systemctl restart brilliant-bus-watchdog"
+            and self.commands.count(command) == 1
+        ):
+            return RunResult(1, "", "restart refused")
+        return result
 
 
 @pytest.mark.allow_lingering_timers
@@ -4879,8 +4878,8 @@ async def test_update_agent_recovers_watchdog_relay_on_retry(
     payload_dir: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """One stalled tarball upload is retried once and converges without a warning."""
-    shell = _FirstPutBytesFails(
+    """Retry a refused restart, not a successful swap or an uncertain transfer."""
+    shell = _FirstRestartRefused(
         responses={
             panel_ops.BUS_WATCHDOG_INSPECT_COMMAND: RunResult(
                 0, "unit=1\nenabled=1\nactive=1\npayload=1\n0.1.0\n", ""
@@ -4888,8 +4887,8 @@ async def test_update_agent_recovers_watchdog_relay_on_retry(
         }
     )
     await _update_with(hass, shell, _bus_watchdog_entry_data())
-    assert any(u[0].endswith("bus_watchdog.staging.tar.gz") for u in shell.uploads)
-    assert shell.commands.count("systemctl restart brilliant-bus-watchdog") == 1
+    assert sum(path.endswith("bus_watchdog.staging.tar.gz") for path, _, _ in shell.uploads) == 1
+    assert shell.commands.count("systemctl restart brilliant-bus-watchdog") == 2
     assert "bus watchdog update failed" not in caplog.text
     assert "systemctl restart brilliant-mqtt" in shell.commands
 
@@ -4912,12 +4911,12 @@ async def test_update_agent_force_restarts_watchdog_when_converged_but_failed(
         responses={
             panel_ops.BUS_WATCHDOG_INSPECT_COMMAND: RunResult(
                 0, "unit=1\nenabled=1\nactive=1\npayload=1\n0.1.0\n", ""
-            )
+            ),
+            "systemctl restart brilliant-bus-watchdog": RunResult(1, "", "restart refused"),
         },
-        run_errors={"systemctl restart brilliant-bus-watchdog": OSError("restart dropped")},
     )
     await _update_with(hass, shell, _bus_watchdog_entry_data())
-    # attempt 1 + attempt 2 (redeploy path) + forced restart after the final
+    # attempt 1 + attempt 2 + forced restart after the final
     # inspect saw the live VERSION marker
     assert shell.commands.count("systemctl restart brilliant-bus-watchdog") == 3
     assert "bus watchdog update failed" in caplog.text

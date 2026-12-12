@@ -281,7 +281,7 @@ _SAFE_PANEL_OP_DETAILS["baseline_retained_finalize_first"] = (
     "see docs/canary-rollback.md"
 )
 _SAFE_PANEL_OP_DETAILS["provisioning_recovery_required"] = (
-    "provisioning_recovery_required: another panel's interrupted provisioning transaction "
+    "provisioning_recovery_required: an interrupted provisioning transaction "
     "must be recovered first; check diagnostics and see docs/canary-rollback.md"
 )
 
@@ -352,8 +352,10 @@ def _log_connect_failure(panel: str, error: OSError | asyncssh.Error) -> None:
         details = (
             f"{code} {errno.errorcode.get(code, 'unknown')}" if code is not None else "no errno"
         )
+    elif isinstance(error, asyncssh.KeyExchangeFailed):
+        details = "key exchange failed"
     else:
-        details = str(error)
+        details = "SSH connection failed"
     _LOGGER.warning(
         "%s: panel connect failed: %s %s",
         panel,
@@ -830,9 +832,10 @@ class PanelManager:
                 try:
                     if self._shutting_down:
                         raise _PanelConnectFailed(failure, attempt - 1, shutdown=True)
-                    if attempt > 1 and _connect_retry_clock() > connect_deadline:
+                    if attempt > 1 and _connect_retry_clock() >= connect_deadline:
                         raise _PanelConnectFailed(failure, attempt - 1)
                     self.update_status = {"stage": "connect", "attempt": attempt}
+                    await self._async_require_update_slot()
                     await intent.checkpoint(
                         "connect",
                         attempt=attempt,
@@ -1485,7 +1488,7 @@ class PanelManager:
         service is restarted ONLY when code was redeployed: `enable --now` does not
         reload a running service, and a needless restart would just churn it.
 
-        A failed converge is retried once after a short delay (the relay runs
+        A known failure is retried once after a short delay (the relay runs
         inside a longer operation — a repair or an Update-entity install —
         whose SSH session is often slow on marginal links). A restart owed by
         this call's deploy is carried across the retry even when the VERSION
@@ -1512,10 +1515,14 @@ class PanelManager:
                 state = await spec.inspect(shell)
                 # Outside the canaried update the transaction keeps differing installed
                 # watchdog code (#220): re-lay its own unit and service, never upgrade.
-                if not panel_ops.release_keeps_incumbent(spec.payload_subdir) and (
-                    not state.payload_present
-                    or state.version != version
-                    or panel_ops.release_component_changed(spec.payload_subdir)
+                if (
+                    not owes_restart
+                    and not panel_ops.release_keeps_incumbent(spec.payload_subdir)
+                    and (
+                        not state.payload_present
+                        or state.version != version
+                        or panel_ops.release_component_changed(spec.payload_subdir)
+                    )
                 ):
                     await spec.deploy(shell, str(payload_dir / spec.payload_subdir), version)
                     owes_restart = True
@@ -1529,6 +1536,8 @@ class PanelManager:
                     await spec.restart(shell)
                     owes_restart = False
             except (OSError, asyncssh.Error, PanelOpError, tarfile.TarError) as err:
+                if isinstance(shell, AuthorizedShell):
+                    shell.require_acknowledged()
                 if isinstance(err, panel_ops.ReleaseIdentityBlocked):
                     raise
                 if isinstance(err, panel_ops.ReleaseCodeChangeRefused):
@@ -1559,8 +1568,8 @@ class PanelManager:
         OTA wipes /etc/systemd/system/ (units) — and for hue-ca also /data — even
         though the code in /var survives, so each selected component gets its unit
         re-laid, its code redeployed when missing or version-skewed (watchdogs),
-        and its service (re)enabled. Every failure is logged and swallowed: a
-        companion outage must never block or fail the bridge operation itself.
+        and its service (re)enabled. A known relay failure is best effort, but
+        an unacknowledged dispatch during a managed update requires recovery.
         *context* selects the warning suffix ("repair" / "refresh" / "update").
         """
         from .components import selected_ids  # lazy: components imports manager
@@ -1572,7 +1581,10 @@ class PanelManager:
             (COMPONENT_BUS_WATCHDOG, _BUS_WATCHDOG_RELAY),
         ):
             if component_id in selected:
-                if await self._relay_watchdog(shell, spec, version):
+                failure = await self._relay_watchdog(shell, spec, version)
+                if isinstance(shell, AuthorizedShell):
+                    shell.require_acknowledged()
+                if failure:
                     _LOGGER.warning("%s: %s %s", self.panel, spec.label, suffix)
         if COMPONENT_HUE_CA in selected and not await panel_ops.baseline_retained(shell):
             if await self._relay_hue_ca(shell):
@@ -1898,6 +1910,20 @@ class PanelManager:
                 code = "canary_operation_failed"
             raise HomeAssistantError(f"{code}: see docs/canary-rollback.md") from None
 
+    async def _async_require_update_slot(self) -> None:
+        """Protect recovery evidence before replacing an intent or enrolling a release."""
+        journal = ProvisioningJournal(self.hass)
+        pin = self.store.data.get(DATA_SSH_HOST_KEY)
+        try:
+            if await journal.async_load() is not None:
+                raise PanelOpError("provisioning_recovery_required")
+            for row in await journal.async_retained_records():
+                request = row.record.panel_request
+                if request.public_key == pin or request.slug == self.panel:
+                    raise PanelOpError("baseline_retained_finalize_first")
+        except ProvisioningJournalError:
+            raise PanelOpError("baseline_read_failed") from None
+
     async def _async_retry_layout(self, intent: UpdateIntent, shell: AuthorizedShell) -> RunResult:
         """Repeat only the first read-only layout command, never capture or admission."""
         attempt = int(intent.data["attempt"])
@@ -1923,15 +1949,7 @@ class PanelManager:
         async def verify() -> None:
             await intent.verify_checkpoint()
             await intent.check_candidate(str(_payload_dir()))
-            journal = ProvisioningJournal(self.hass)
-            # The same refusals, and codes, as the managed update's own entry checks.
-            if await journal.async_load() is not None:
-                raise PanelOpError("provisioning_recovery_required")
-            if any(
-                item.record.panel_request.public_key == pin
-                for item in await journal.async_retained_records()
-            ):
-                raise PanelOpError("baseline_retained_finalize_first")
+            await self._async_require_update_slot()
             if (
                 not admission.active
                 or shell.pinned_host_key() != pin
@@ -1952,6 +1970,11 @@ class PanelManager:
             await verify()
             await intent.checkpoint("baseline", attempt=attempt + 1)
             self.update_status["attempt"] = attempt + 1
+            if (
+                intent.deadline - _connect_retry_clock()
+                <= panel_ops.SNAPSHOT_SAMPLING.deadline_seconds
+            ):
+                raise PanelOpError("snapshot_probe_failed")
             result = await shell.run(panel_ops.SNAPSHOT_LAYOUT_COMMAND)
             if result.exit_status == 0 and not result.interrupted:
                 await verify()
@@ -2000,7 +2023,11 @@ class PanelManager:
                 self.update_status.pop("next_attempt", None)
                 self.update_status.pop("retry_in_seconds", None)
             await intent.check_candidate(str(_payload_dir()))
+            if _connect_retry_clock() >= intent.deadline:
+                raise TimeoutError
             await intent.checkpoint("transfer", attempt=attempt + 1)
+            if _connect_retry_clock() >= intent.deadline:
+                raise TimeoutError
             await self._async_close_shell_or_raise(raw)
             await intent.check_candidate(str(_payload_dir()))
             if _connect_retry_clock() >= intent.deadline:
@@ -2166,6 +2193,8 @@ class PanelManager:
                 try:
                     _p(25)
                     self.update_status["stage"] = "admission"
+                    if await panel_ops.baseline_retained(shell):
+                        raise PanelOpError("baseline_capture_interrupted")
                     await intent.check_candidate(str(_payload_dir()))
                     retirement_result: bool | None = None
                     async with panel_ops.release_transaction(
@@ -2216,8 +2245,7 @@ class PanelManager:
                             # Ship the selected companion components with the bridge so an
                             # Update-entity install can no longer leave a watchdog on the previous
                             # release (0.10.0 bus-phase contract: bridge + bus watchdog move as a
-                            # pair). Runs before the bridge restart so both come up on *version*;
-                            # relay failures are logged and never fail the update.
+                            # pair). Runs before the bridge restart so both come up on *version*.
                             await self._relay_selected_components(
                                 shell, context="update", version=version
                             )

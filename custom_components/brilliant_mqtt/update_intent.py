@@ -117,6 +117,7 @@ class AuthorizedShell:
         self._shell = shell
         self._intent = intent
         self._revoked = False
+        self._unknown_dispatch = False
         self._path = path
         self._active: ProvisioningRecord | None = None
         self._replaying = False
@@ -128,6 +129,11 @@ class AuthorizedShell:
 
     def authorize_owner(self) -> None:
         self._intent.authorize()
+
+    def require_acknowledged(self) -> None:
+        """Never let a best-effort relay retry or swallow a lost write reply."""
+        if self._unknown_dispatch:
+            raise panel_ops.PanelOpError("panel_writer_unsettled")
 
     def guard_uploads(self, check: Callable[[], Awaitable[None]]) -> None:
         self._rollback_check = check
@@ -217,6 +223,7 @@ class AuthorizedShell:
         await self._intent.check_candidate(self._path)
         if (await self.run("true")).exit_status != 0:
             raise panel_ops.PanelOpError("panel_writer_unsettled")
+        await self._intent.verify_checkpoint()
 
     async def connect(self) -> None:
         raise RuntimeError("already connected")
@@ -238,7 +245,14 @@ class AuthorizedShell:
         retry = None
         if command == panel_ops.SNAPSHOT_LAYOUT_COMMAND:
             retry, self.retry_layout = self.retry_layout, None
-        result = await self._shell.run(command)
+        try:
+            result = await self._shell.run(command)
+        except (OSError, asyncssh.Error):
+            self._unknown_dispatch = True
+            raise
+        if result.interrupted or result.exit_status < 0:
+            self._unknown_dispatch = True
+            self.require_acknowledged()
         self._authorize()
         if (
             retry is not None
@@ -269,7 +283,11 @@ class AuthorizedShell:
             except (OSError, asyncssh.Error) as error:
                 await retry(error, data)
         else:
-            await self._shell.put_bytes(data, remote_path, mode)
+            try:
+                await self._shell.put_bytes(data, remote_path, mode)
+            except (OSError, asyncssh.Error):
+                self._unknown_dispatch = True
+                raise
         self._authorize()
 
     async def _check_upload_owner(self) -> None:
