@@ -11,7 +11,7 @@ import sys
 from collections.abc import Callable, Mapping
 from importlib import import_module
 from pathlib import Path
-from typing import Generic, Protocol, TypeVar
+from typing import Any, Generic, Protocol, TypeVar
 
 from tools.kiosk_renderer import Assignment, render
 
@@ -19,6 +19,9 @@ READY_SECONDS = 25.0
 ATTENDED_SECONDS = 120.0
 ARM_SECONDS = 125.0
 STOP_SECONDS = 1.0
+# A visibility probe evaluates in the page; only a driver-side timeout bounds a busy page.
+VIEW_TIMEOUT_MS = 1000
+DASHBOARD = "home-assistant ha-panel-lovelace"
 
 
 class Binding(Protocol):
@@ -192,6 +195,18 @@ class RoomHost(Generic[Bound, Stream]):
             raise
 
 
+def _view_check(page: Any, target: str, *, demo: bool) -> Callable[[], None]:
+    """Fail within the view bound, never wait on page script that never yields."""
+
+    def check_view() -> None:
+        if page.url != target or len(page.context.pages) != 1:
+            raise ValueError("room changed")
+        if not demo:
+            page.locator(DASHBOARD).wait_for(state="visible", timeout=VIEW_TIMEOUT_MS)
+
+    return check_view
+
+
 def _worker(control: socket.socket, video: socket.socket) -> None:
     control.settimeout(STOP_SECONDS)
     request = bytearray()
@@ -224,14 +239,9 @@ def _worker(control: socket.socket, video: socket.socket) -> None:
             else:
                 page.goto(target, wait_until="domcontentloaded", timeout=15000)
 
-            def check_view() -> None:
-                if page.url != target or len(context.pages) != 1:
-                    raise ValueError("room changed")
-                if not demo and not page.locator("home-assistant ha-panel-lovelace").is_visible():
-                    raise ValueError("dashboard unavailable")
-
+            check_view = _view_check(page, target, demo=demo)
             if not demo:
-                page.locator("home-assistant ha-panel-lovelace").wait_for(timeout=110000)
+                page.locator(DASHBOARD).wait_for(timeout=110000)
             check_view()
             page.screenshot(type="png", scale="device", timeout=2200)
             check_view()

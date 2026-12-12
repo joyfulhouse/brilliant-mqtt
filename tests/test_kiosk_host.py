@@ -178,3 +178,44 @@ async def test_prepare_then_open_is_one_shot(worker: None) -> None:
         await host.wait_closed()
     with pytest.raises(ValueError):
         await host.open(Binding())
+
+
+class _Dashboard:
+    def __init__(self, calls: list[tuple[str, int]]) -> None:
+        self.calls = calls
+
+    def wait_for(self, *, state: str, timeout: int) -> None:
+        self.calls.append((state, timeout))
+
+    def is_visible(self) -> bool:
+        raise AssertionError("an unbounded probe can wait forever on page script")
+
+
+class _Page:
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.context = self
+        self.pages = [self]
+        self.calls: list[tuple[str, int]] = []
+
+    def locator(self, selector: str) -> _Dashboard:
+        assert selector == kiosk_host.DASHBOARD
+        return _Dashboard(self.calls)
+
+
+def test_dashboard_probe_is_bounded_by_the_driver() -> None:
+    target = "https://home.example/room-panel/office"
+    page = _Page(target)
+    kiosk_host._view_check(page, target, demo=False)()
+    assert page.calls == [("visible", kiosk_host.VIEW_TIMEOUT_MS)]
+    assert kiosk_host.VIEW_TIMEOUT_MS <= 1000
+
+
+def test_view_check_refuses_another_view_before_probing() -> None:
+    page = _Page("https://home.example/auth/authorize")
+    with pytest.raises(ValueError):
+        kiosk_host._view_check(page, "https://home.example/room-panel/office", demo=False)()
+    assert not page.calls
+    page.pages.append(page)
+    with pytest.raises(ValueError):
+        kiosk_host._view_check(page, page.url, demo=True)()
