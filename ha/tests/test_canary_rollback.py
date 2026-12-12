@@ -2614,6 +2614,112 @@ async def test_rollback_verification_refuses_crash_looping_restored_bridge(
 @pytest.mark.parametrize(
     "fault",
     [
+        "once",
+        "twice",
+        "invalid",
+        "interrupted",
+        "cancel",
+        "changed",
+        "expired",
+        "pin",
+        "file",
+        "capture",
+        "late",
+    ],
+)
+async def test_only_initial_snapshot_timing_failure_can_retry(
+    hass: HomeAssistant,
+    payload_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.brilliant_mqtt import fleet_manager
+    from custom_components.brilliant_mqtt import manager as manager_module
+    from custom_components.brilliant_mqtt.const import CONF_SSH_HOST_KEY
+    from custom_components.brilliant_mqtt.shell import RunResult
+    from tests.test_manager import _fleet_panel_manager
+    from tests.test_panel_provisioner import _FakeObserver, _health
+
+    (payload_dir / "VERSION").write_text("0.11.0")
+    shell = RehearsalShell(tmp_path / "panel")
+    shell.install()
+    shell._pinned = _record().panel_request.public_key
+    _, manager = _fleet_panel_manager(hass, panel_overrides={CONF_SSH_HOST_KEY: shell._pinned})
+    journal = ProvisioningJournal(hass)
+    provisioner = _Harness().provisioner(manager._ssh_lock)
+    provisioner._journal = journal
+    provisioner._operations = panel_ops
+    provisioner._health_observer_factory = lambda _slug: _FakeObserver([], _health())
+    monkeypatch.setattr(fleet_manager, "_get_recovery_provisioner", lambda _hass: provisioner)
+    monkeypatch.setattr(manager, "_shell", lambda: shell)
+    original = shell.run
+    probes = 0
+    waits = 0
+    now = 1000.0
+
+    async def probe(command: str) -> RunResult:
+        nonlocal probes, now
+        if fault == "file" and command in panel_ops.SNAPSHOT_FILE_COMMANDS.values():
+            return RunResult(46, "", "")
+        if command == panel_ops.SNAPSHOT_LAYOUT_COMMAND:
+            probes += 1
+            if fault in {"file", "capture"}:
+                return await original(command)
+            if probes == 1 or fault == "twice":
+                return RunResult(45 if fault == "invalid" else 46, "", "", fault == "interrupted")
+            if fault == "late":
+                now += 301
+        return await original(command)
+
+    async def backoff(delay: float) -> None:
+        nonlocal waits, now
+        waits += 1
+        assert delay > 0 and manager._ssh_lock.locked()
+        assert await journal.async_load() is None
+        assert not await journal.async_retained_records()
+        if fault == "cancel":
+            raise asyncio.CancelledError
+        if fault == "changed":
+            (payload_dir / "app/changed.py").write_text("changed")
+        if fault == "pin":
+            shell._pinned = "changed"
+        now += 301 if fault == "expired" else delay
+
+    monkeypatch.setattr(shell, "run", probe)
+    monkeypatch.setattr(manager_module, "_connect_retry_clock", lambda: now)
+    monkeypatch.setattr(manager_module, "_connect_retry_sleep", backoff)
+    if fault == "capture":
+        capture = AsyncMock(
+            side_effect=panel_ops.PanelOpError("snapshot_probe_failed", exit_status=46)
+        )
+        monkeypatch.setattr(panel_ops, "capture_baseline", capture)
+    try:
+        if fault == "once":
+            await manager.async_update_agent()
+            retained = await journal.async_retained_records()
+            assert len(retained) == 1 and retained[0].state == "soak"
+            assert shell.commands.count(panel_ops._swap_command()) == 1
+        else:
+            with pytest.raises(asyncio.CancelledError if fault == "cancel" else HomeAssistantError):
+                await manager.async_update_agent()
+            assert not await journal.async_retained_records()
+            assert panel_ops._swap_command() not in shell.commands
+            assert probes == (2 if fault in {"twice", "late"} else 1)
+        if fault == "capture":
+            capture.assert_awaited_once()
+        assert waits == (0 if fault in {"invalid", "interrupted", "file", "capture"} else 1)
+        assert await journal.async_load() is None
+        assert shell.connect_count == 1 and not manager._ssh_lock.locked()
+    finally:
+        await manager.async_shutdown()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
         "partial",
         "lost_ack",
         "twice",

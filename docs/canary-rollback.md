@@ -423,6 +423,16 @@ and digests, and compares the read-only probe to admission. MQTT availability
 cannot commit a deployment. The observer requires matching panel, version and
 fresh deployment ID, and a generation check must still succeed before commit.
 
+Before rehearsal or capture, the initial read-only layout sampler can start
+one fresh window on the same connection if a systemd call times out or the
+sample spacing exceeds its limit. Malformed responses, interrupted SSH,
+observed instability, or an exhausted sampling deadline do not qualify. The
+retry consumes the existing attempt and time budget and checks the update
+checkpoint, owner, pin, candidate, installed identities and absence of a
+conflicting journal or retained baseline. It never repeats a file probe,
+capture, rehearsal or activation. A generic `snapshot_probe_failed` alone
+does not establish a timing failure or imply the update was retried.
+
 For a pilot update the reconnect compares the original probe against the
 admission and the exact captured deployment ID, including the pilot's authorized
 rotation. An unrelated identity change still blocks replay. HA checks the

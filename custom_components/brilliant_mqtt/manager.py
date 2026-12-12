@@ -113,6 +113,7 @@ from .shell import (
 from .shell import (
     PanelIdentityError,
     PanelShell,
+    RunResult,
     _LegacyAsyncsshShell,
 )
 from .update_intent import AuthorizedShell, UpdateIntent
@@ -1880,6 +1881,64 @@ class PanelManager:
                 code = "canary_operation_failed"
             raise HomeAssistantError(f"{code}: see docs/canary-rollback.md") from None
 
+    async def _async_retry_layout(self, intent: UpdateIntent, shell: AuthorizedShell) -> RunResult:
+        """Repeat only the first read-only layout command, never capture or admission."""
+        attempt = int(intent.data["attempt"])
+        pin = self.store.data.get(DATA_SSH_HOST_KEY)
+        admission = panel_ops._RELEASE_ADMISSION.get()
+        failed = RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", "")
+        if (
+            attempt >= _CONNECT_RETRY_MAX_ATTEMPTS
+            or not pin
+            or shell.pinned_host_key() != pin
+            or admission is None
+            or not admission.active
+            or admission.shell is not shell
+            or admission.transaction != intent.data["audit"]
+            or intent.probe is None
+        ):
+            return failed
+        delay = _connect_retry_delay(attempt)
+        remaining = intent.deadline - _connect_retry_clock()
+        if remaining <= delay + panel_ops.SNAPSHOT_SAMPLING.deadline_seconds:
+            return failed
+
+        async def verify() -> None:
+            await intent.verify_checkpoint()
+            await intent.check_candidate(str(_payload_dir()))
+            journal = ProvisioningJournal(self.hass)
+            if await journal.async_load() is not None or any(
+                item.record.panel_request.public_key == pin
+                for item in await journal.async_retained_records()
+            ):
+                raise PanelOpError("provisioning_recovery_required")
+            if (
+                not admission.active
+                or shell.pinned_host_key() != pin
+                or await panel_ops._read_release_identities(shell, probe=True) != intent.probe
+                or _connect_retry_clock() >= intent.deadline
+            ):
+                raise PanelOpError("snapshot_probe_failed")
+
+        async with asyncio.timeout(remaining):
+            self.update_status.update(
+                next_attempt=attempt + 1, retry_in_seconds=delay, error="snapshot_probe_failed"
+            )
+            try:
+                await _connect_retry_sleep(delay)
+            finally:
+                self.update_status.pop("next_attempt", None)
+                self.update_status.pop("retry_in_seconds", None)
+            await verify()
+            await intent.checkpoint("baseline", attempt=attempt + 1)
+            self.update_status["attempt"] = attempt + 1
+            result = await shell.run(panel_ops.SNAPSHOT_LAYOUT_COMMAND)
+            if result.exit_status == 0 and not result.interrupted:
+                await verify()
+                self.update_status.pop("error", None)
+                return result
+            return failed
+
     async def _async_retry_archive(
         self,
         intent: UpdateIntent,
@@ -2085,6 +2144,7 @@ class PanelManager:
                         self.update_status["stage"] = "baseline"
                         await intent.checkpoint("baseline")
                         await intent.check_candidate(str(_payload_dir()))
+                        shell.retry_layout = partial(self._async_retry_layout, intent, shell)
                         async with self._async_canary_update(shell, version) as transaction:
                             self.update_status["stage"] = "transfer"
                             await intent.checkpoint("transfer", transaction=transaction.hex)
