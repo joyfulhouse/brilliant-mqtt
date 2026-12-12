@@ -83,9 +83,13 @@ remove it after the trial. The one-call action does not edit the environment.
 
 On an admitted upgrade or managed update the pilot subscribes, checks the live
 environment, changes only the deployment ID and requests one extra bridge
-restart. It allows up to 90 seconds for fresh matching MQTT evidence. SSH and
-subscription acknowledgements have separate 20-second limits. A successful
-trial captures the baseline **after** this check, including the new ID. The
+restart. It allows up to 90 seconds for fresh matching MQTT evidence. Service
+and subscription acknowledgements have separate 20-second limits. Release
+identity checks can take up to 60 seconds each. The post-health snapshot gets
+one 90-second budget for its 40-second service sampler and five file probes,
+not 20 seconds for all six commands. Rehearsal time still counts against the
+update retry budget, so a long check can leave no time for an upload retry.
+A successful trial captures the baseline **after** this check, including the new ID. The
 admission audit can already exist. Leave any existing retained baseline intact.
 
 If the check fails, candidate staging stops. The new ID may remain on disk.
@@ -97,6 +101,18 @@ proof of health and does not let the update proceed. Check the incumbent
 service, MQTT health and live configuration before retrying, especially after
 a disconnect or cancellation. Never copy an old environment over a newer edit.
 A timed-out remote operation may still be in flight.
+
+For an explicit update, the runtime diagnostics and HA action error use
+`rehearsal_<stage>_timeout` or `rehearsal_<stage>_failed`. A `health` error
+concerns fresh MQTT proof; `health_mismatch` means the observed identity did
+not match. A `snapshot`, `correlation` or `close` error occurs after health
+was observed, before baseline capture. `rehearsal_snapshot_changed` means
+that a completed resample did not match the expected state. Do not infer an
+unhealthy bridge or repeat a restart from those codes. Actionable panel
+evidence keeps its own code instead: `service_crash_looping` means the
+restarted bridge or a watchdog kept restarting after fresh health, and
+`release_identity_changed` means installed release bytes changed. A rotated deployment
+ID can invalidate a previous override; verify current identity afresh.
 
 Before considering wider use, record the pilot build and layout, restart
 count, service downtime, time to fresh metadata/state/discovery, total elapsed

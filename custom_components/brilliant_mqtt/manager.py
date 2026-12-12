@@ -104,7 +104,7 @@ from .entry_data import (
     PanelConfigStore,
     effective_hue_ca_cert,
 )
-from .incumbent_health import UpdatePilot
+from .incumbent_health import REHEARSAL_ERRORS, UpdatePilot
 from .mqtt_payload import decode_mqtt_payload
 from .mutation_fence import PanelWriterError
 from .panel_ops import PanelOpError
@@ -219,7 +219,8 @@ _SAFE_PANEL_OP_DETAILS = {
     ),
     "service_crash_looping": (
         "service_crash_looping: the installed bridge or a watchdog kept restarting, so no "
-        "safe rollback baseline was taken and nothing was changed; fix it so it stays up "
+        "safe rollback baseline was taken. An incumbent rehearsal may already have restarted "
+        "the bridge and changed its deployment ID. Fix it so it stays up "
         "(check broker credentials and reachability) or uninstall and re-add; "
         "see docs/TROUBLESHOOTING.md"
     ),
@@ -253,6 +254,7 @@ _SAFE_PANEL_OP_DETAILS = {
 }
 _PANEL_OP_CODE_PREFIX_LIMIT = 64
 for _canary_code in (
+    *REHEARSAL_ERRORS,
     "update_state_failed",
     "update_owner_changed",
     "update_audit_uncertain",

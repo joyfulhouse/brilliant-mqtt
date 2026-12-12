@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-12
+
+Integration and panel agent 0.17.1 use ordinal 13. Voice remains 0.1.1.
+
+### Fixed
+
+- The opt-in incumbent rehearsal now allows 90 seconds for the post-health
+  snapshot, including the service sampler and all file probes. Release identity
+  checks have a separate 60-second limit. Managed update errors distinguish
+  observation, snapshot and identity failures. No candidate is installed
+  unless the exact post-restart state is verified. The pilot remains off by
+  default. See [the canary procedure](docs/canary-rollback.md).
+
 ## [0.17.0] - 2026-12-12
 
 Integration and panel agent 0.17.0 use release ordinal 12. Voice stays at

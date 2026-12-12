@@ -223,7 +223,7 @@ async def test_hung_acknowledgements_are_bounded(
     monkeypatch.setattr(pilot, "_ACK_SECONDS", 0.02)
     try:
         async with asyncio.timeout(2):
-            with pytest.raises(panel_ops.PanelOpError, match="health_failed"):
+            with pytest.raises(panel_ops.PanelOpError, match="rehearsal_restart_timeout"):
                 await pilot._restart(shell)
     finally:
         release.set()
@@ -252,7 +252,7 @@ async def test_wrong_incumbent_evidence_blocks_managed_update(
     token = panel_ops._RELEASE_ADMISSION.set(admission)
     try:
         async with provisioner._lock:
-            with pytest.raises(panel_ops.PanelOpError, match="health_failed"):
+            with pytest.raises(panel_ops.PanelOpError, match="rehearsal_health_mismatch"):
                 async with provisioner.async_managed_update(
                     shell, request, record.fleet_profile, "0.11.0", subentry_id="office"
                 ):
@@ -261,3 +261,35 @@ async def test_wrong_incumbent_evidence_blocks_managed_update(
         panel_ops._RELEASE_ADMISSION.reset(token)
     assert not (shell.panel / ".rollback").exists()
     assert ("health_close",) in harness.events
+
+
+@pytest.mark.parametrize(
+    ("inner", "reported"),
+    [
+        ("service_crash_looping", "service_crash_looping"),
+        ("release_identity_changed: inspect", "release_identity_changed"),
+        ("snapshot_payload_invalid", "rehearsal_snapshot_failed"),
+    ],
+)
+async def test_post_health_snapshot_keeps_actionable_panel_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inner: str, reported: str
+) -> None:
+    shell = RehearsalShell(tmp_path)
+    shell.install()
+    before = await panel_ops.snapshot_panel(shell)
+    incumbent = await panel_ops._read_release_identities(shell)
+    monkeypatch.setenv(pilot.PILOT_ENV, PIN)
+
+    async def resample(_shell: object) -> panel_ops.PanelSnapshot:
+        raise panel_ops.PanelOpError(inner)
+
+    monkeypatch.setattr(panel_ops, "snapshot_panel", resample)
+    admission = panel_ops.ReleaseAdmission(shell, {}, incumbent, {"bridge": True}, uuid4().hex)
+    with (
+        panel_ops._RELEASE_ADMISSION.set(admission),
+        pytest.raises(panel_ops.PanelOpError) as raised,
+    ):
+        await pilot.async_rehearse(shell, before, PIN, "office", _Harness().observer_factory, 90)
+    assert str(raised.value) == reported
+    assert shell.commands.count("systemctl restart brilliant-mqtt") == 1
+    assert "systemctl start brilliant-mqtt" not in shell.commands
