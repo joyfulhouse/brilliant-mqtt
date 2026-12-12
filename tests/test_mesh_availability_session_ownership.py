@@ -20,9 +20,9 @@ from tests.test_mesh_availability_ownership import _BrokerGate, _closed, _fault,
 from tests.test_mesh_capacity_removal import _load, _Rig
 
 
-@pytest.mark.parametrize("final_shutdown", [False, True])
+@pytest.mark.parametrize("outcome", ["reconcile", "shutdown", "reconnect", "resync"])
 async def test_actual_loss_tick_keeps_panel_loop_running_and_joins_old_owner_at_exit(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, final_shutdown: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str
 ) -> None:
     harness = _StartHarness(monkeypatch, gated_writes=True)
     harness.write_release.set()
@@ -137,7 +137,7 @@ async def test_actual_loss_tick_keeps_panel_loop_running_and_joins_old_owner_at_
         assert gate.attempts == attempts
         assert gate.maximum == 1
         assert rig.bridge._mesh_availability is None
-        if final_shutdown:
+        if outcome == "shutdown":
             session.cancel()
             await _turns()
             assert not session.done(), "final shutdown abandoned the actual-exit barrier"
@@ -153,8 +153,28 @@ async def test_actual_loss_tick_keeps_panel_loop_running_and_joins_old_owner_at_
             await _turns()
             assert rig.bridge._mesh_availability is None
             assert not rig.bridge._mesh_feedback_tasks
-            await rig.bridge.reconcile()
-            await _turns()
+            if outcome == "reconcile":
+                await rig.bridge.reconcile()
+                await _turns()
+            else:
+                members = raw.peripherals
+                raw.peripherals = {}
+                if outcome == "reconnect":
+                    adapter._on_proc_reconnect()
+                    await _turns(300)
+                else:
+                    clock.advance(settings.resync_seconds)
+                    await tick()
+                assert not rig.bridge.mesh_native_ready()
+                primary = "brilliant/mesh/load/set"
+                assert primary not in mqtt.subscriptions
+                raw.peripherals = members
+                await tick()
+                assert leader.is_leader
+                assert primary in mqtt.subscriptions
+                assert primary + "_enable_motion_score" in mqtt.subscriptions
+                await mqtt.inject(primary, '{"state":"OFF"}')
+                assert harness.write_starts == ["ble_mesh"]
             assert rig.availability()[-1] == "online"
             assert rig.bridge._mesh_availability == "online"
             await _native(rig)

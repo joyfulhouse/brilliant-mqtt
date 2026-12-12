@@ -698,27 +698,37 @@ class Bridge:
             if (topic := self._command_topic_for(pid, descriptor)) is not None
         )
 
+    def _release_mesh_binding(self, pid: str) -> None:
+        pending = self._mesh_pending_bindings.get(pid)
+        if (
+            pending is not None
+            and self._mesh_read is None
+            and not self._mesh_disabled
+            and pending.delivered_generation is not None
+            and pending.delivered_generation == self._command_generation.get(pid)
+            and (not pending.needs_commands or self._mesh_commands_ready(pid))
+        ):
+            del self._mesh_pending_bindings[pid]
+
     def _finish_mesh_read(self, delivery: tuple[MeshInventory, dict[str, int]] | None) -> None:
         # Keep native admission closed through all broker delivery awaits.
         if delivery is not None:
             evidence, bindings = delivery
-            current = self._mesh_read is evidence
-            if current:
+            if self._mesh_read is evidence:
                 self._mesh_read = None
                 self._mesh_empty_ok = False
-            if self._mesh_read is None and not self._mesh_disabled:
                 for pid, generation in bindings.items():
                     pending = self._mesh_pending_bindings.get(pid)
-                    if pending is None or self._command_generation.get(pid) != generation:
-                        continue
-                    if current:
+                    if pending is not None and self._command_generation.get(pid) == generation:
                         pending.delivered_generation = generation
-                    # A superseded caller can finish route work only for a
-                    # binding actually delivered by the latest complete read.
-                    if pending.delivered_generation == generation and (
-                        not pending.needs_commands or self._mesh_commands_ready(pid)
-                    ):
-                        del self._mesh_pending_bindings[pid]
+                        self._release_mesh_binding(pid)
+                if self._mesh_acquire_pending and all(
+                    pid in bindings
+                    and pid not in self._mesh_pending_bindings
+                    and self._mesh_commands_ready(pid)
+                    for pid in evidence.peripheral_ids
+                ):
+                    self._mesh_acquire_pending = False
         self._decide_mesh_availability()
 
     def _mesh_delivery_current(self, device: BrilliantDevice) -> bool:
@@ -737,7 +747,7 @@ class Bridge:
         )
 
     def _mesh_route_member(self, device: BrilliantDevice) -> BrilliantDevice | None:
-        """Continue route delivery across a poll using the latest matching binding."""
+        """Continue route delivery with the latest member while a new read is pending."""
         if device.device_id != _MESH_DEVICE_ID:
             return device
         if not self._mesh_capture_current(device):
@@ -745,10 +755,14 @@ class Bridge:
         pid = device.peripheral_id
         pending = self._mesh_pending_bindings.get(pid)
         if pending is not None and pending.delivered_generation is None:
-            if self._mesh_read is None or pid not in self._mesh_read.peripheral_ids:
+            # An unanswered read is not evidence of omission. It still
+            # prevents native admission until a fitting delivery completes.
+            if self._mesh_read is None or (
+                self._mesh_read.complete and pid not in self._mesh_read.peripheral_ids
+            ):
                 return None
         current = self._devices.get(pid)
-        if current is None or not self._same_binding(current, device):
+        if current is None or not self._mesh_capture_current(current):
             return None
         return current
 
@@ -867,6 +881,10 @@ class Bridge:
 
         def completed(child: asyncio.Task[None]) -> None:
             self._mesh_feedback_tasks.pop(child, None)
+            if subscription:
+                # The topic can survive a binding change. Only the latest
+                # delivered reservation can use its actual broker outcome.
+                self._release_mesh_binding(pid)
             if not child.cancelled():
                 # A cancelled waiter may leave a resistant child to exit later.
                 child.exception()
@@ -883,9 +901,7 @@ class Bridge:
         if task.cancelled():
             return False
         task.result()
-        return (
-            self._mesh_capture_current(device) and self._command_generation.get(pid) == generation
-        )
+        return self._mesh_route_member(device) is not None
 
     def _included(self, device: BrilliantDevice) -> bool:
         """True when *device* is in this bridge's scope (no filter = everything).
@@ -924,7 +940,12 @@ class Bridge:
             if device.device_id == _MESH_DEVICE_ID and (
                 self._mesh_read is not None or device.peripheral_id in self._mesh_pending_bindings
             ):
-                self._mesh_pending_bindings[device.peripheral_id] = _MeshReservation()
+                # Rebinding invalidates delivery proof, not an outstanding
+                # reconcile's obligation to install this load's commands.
+                pending = self._mesh_pending_bindings.setdefault(
+                    device.peripheral_id, _MeshReservation()
+                )
+                pending.delivered_generation = None
         if (
             device.device_id == _MESH_DEVICE_ID
             and device.peripheral_id not in self._mesh_write_generation
@@ -1100,7 +1121,8 @@ class Bridge:
             )
             return
         if self._panel == _MESH_PANEL:
-            self._mesh_acquire_pending = False
+            # A reconnect or resync may return no usable inventory. Only
+            # successful delivery can consume a queued acquisition.
             self._mesh_feedback_enabled = True
         lifecycle = self._wired_lifecycle
         if not self._read_feedback_alive(lifecycle):
@@ -1246,57 +1268,19 @@ class Bridge:
                 if not self._read_feedback_alive(lifecycle):
                     return
 
-            # Subscribe command topics: the primary JSON topic for light/switch,
-            # plus a per-variable topic for every aux switch/number/button.
-            for descriptor in descriptors:
-                updated = self._mesh_route_member(device)
-                if updated is None:
-                    break
-                if updated is not device and descriptor not in entities_for(updated, self._panel):
-                    continue
-                generation = self._command_generation.get(device.peripheral_id)
-                self._register_command_topic(device.peripheral_id, descriptor)
-                if mesh_read is not None and mesh_read[1].get(device.peripheral_id) == generation:
-                    mesh_read[1][device.peripheral_id] = self._command_generation[
-                        device.peripheral_id
-                    ]
-                topic = self._command_topic_for(device.peripheral_id, descriptor)
-                if topic is None or topic in self._subscribed:
-                    continue
-                if device.device_id == _MESH_DEVICE_ID:
-
-                    async def subscribe_command(target_topic: str = topic) -> None:
-                        # Waiting behind a cancelled child can end without an
-                        # attempt, or another caller can reserve this topic first.
-                        if (
-                            target_topic not in self._by_cmd_topic
-                            or target_topic in self._subscribed
-                        ):
-                            return
-                        self._subscribed.add(target_topic)
-                        try:
-                            await self._mqtt.subscribe(target_topic)
-                        except (Exception, asyncio.CancelledError):
-                            # A surviving topic needs a retry even after rebinding.
-                            # Retirement owns cleanup once it removes the route.
-                            if target_topic in self._by_cmd_topic:
-                                self._subscribed.discard(target_topic)
-                            raise
-
-                    if not await self._mesh_broker_operation(
-                        device, subscribe_command, subscription=True
-                    ):
-                        if mesh_read is not None:
-                            mesh_read[1].pop(device.peripheral_id, None)
-                        break
-                else:
-                    await self._mqtt.subscribe(topic)
+            if device.device_id == _MESH_DEVICE_ID:
+                await self._subscribe_mesh_commands(device, mesh_read)
                 if not self._read_feedback_alive(lifecycle):
                     return
-                if not self._mesh_capture_current(device):
-                    await self._mqtt.unsubscribe(topic)
-                    break
-                if device.device_id != _MESH_DEVICE_ID:
+            else:
+                for descriptor in descriptors:
+                    self._register_command_topic(device.peripheral_id, descriptor)
+                    topic = self._command_topic_for(device.peripheral_id, descriptor)
+                    if topic is None or topic in self._subscribed:
+                        continue
+                    await self._mqtt.subscribe(topic)
+                    if not self._read_feedback_alive(lifecycle):
+                        return
                     self._subscribed.add(topic)
 
         logger.info(
@@ -1306,12 +1290,47 @@ class Bridge:
             len(self._by_cmd_topic),
         )
         if self._read_feedback_alive(lifecycle):
-            if mesh_read is not None and self._mesh_read is mesh_read[0]:
-                self._mesh_acquire_pending = False
             self._finish_mesh_read(mesh_read)
             await asyncio.sleep(0)
             if self._read_feedback_alive(lifecycle):
                 await self._enforce_desired(devices)
+
+    async def _subscribe_mesh_commands(
+        self, device: BrilliantDevice, mesh_read: tuple[MeshInventory, dict[str, int]] | None
+    ) -> None:
+        pid = device.peripheral_id
+        # State publication and each SUBACK can span a new inventory. Derive
+        # remaining work from current topics, not an old list of display names.
+        while (current := self._mesh_route_member(device)) is not None:
+            generation = self._command_generation.get(pid)
+            missing = None
+            for descriptor in entities_for(current, self._panel):
+                self._register_command_topic(pid, descriptor)
+                topic = self._command_topic_for(pid, descriptor)
+                if missing is None and topic is not None and topic not in self._subscribed:
+                    missing = topic
+            if mesh_read is not None and mesh_read[1].get(pid) == generation:
+                mesh_read[1][pid] = self._command_generation[pid]
+            if missing is None:
+                return
+
+            async def subscribe_command(target: str = missing) -> None:
+                # A concurrent reconcile may already own this attempt.
+                if target not in self._by_cmd_topic or target in self._subscribed:
+                    return
+                self._subscribed.add(target)
+                try:
+                    await self._mqtt.subscribe(target)
+                except (Exception, asyncio.CancelledError):
+                    # Preserve cleanup ownership even when the SUBACK was lost.
+                    if target in self._by_cmd_topic:
+                        self._subscribed.discard(target)
+                    raise
+
+            if not await self._mesh_broker_operation(current, subscribe_command, subscription=True):
+                if mesh_read is not None:
+                    mesh_read[1].pop(pid, None)
+                return
 
     async def reconcile_after_reconnect(self) -> None:
         """Retire session-local wired evidence before reading a new bus generation."""
@@ -1347,8 +1366,16 @@ class Bridge:
         route = (peripheral_id, d if d.command_var is not None else None)
         previous = self._by_cmd_topic.get(topic)
         if previous is not None and previous != route:
-            self._command_generation[peripheral_id] = self._next_generation()
             device = self._devices[peripheral_id]
+            if (
+                device.device_id == _MESH_DEVICE_ID
+                and previous[0] == peripheral_id
+                and previous[1] is not None
+                and replace(previous[1], name=d.name, device_name=d.device_name) == d
+            ):
+                # A display rename leaves the installed command decoder intact.
+                return
+            self._command_generation[peripheral_id] = self._next_generation()
             if device.device_id == _MESH_DEVICE_ID and (
                 self._mesh_read is not None or peripheral_id in self._mesh_pending_bindings
             ):
@@ -2065,6 +2092,15 @@ class Bridge:
             logger.debug("COMMAND_ROUTE_UNKNOWN")
             return
         peripheral_id, descriptor = route
+        device = self._devices.get(peripheral_id)
+        if device is not None and device.device_id == _MESH_DEVICE_ID:
+            # Registered topics include cleanup obligations after lost ACKs.
+            # Dispatch only commands still exposed by the current member.
+            if topic not in self._subscribed or not any(
+                self._command_topic_for(peripheral_id, d) == topic
+                for d in entities_for(device, self._panel)
+            ):
+                return
 
         if descriptor is None:
             await self._handle_primary_command(topic, peripheral_id, payload)
