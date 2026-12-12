@@ -9,6 +9,7 @@ import platform
 import stat
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Protocol
@@ -17,6 +18,10 @@ from uuid import UUID
 STOCK = frozenset({"disable", "recover", "remove", "purge"})
 ACTIVATE = frozenset({"install", "enable", "update", "rollback"})
 UNIT = "switch_ui_app.service"
+MONITOR_SECONDS = 4
+STAGING_SECONDS = 30
+HANDOFF_SECONDS = 180
+HANDBACK_SECONDS = 180
 
 
 class KioskError(RuntimeError):
@@ -26,6 +31,13 @@ class KioskError(RuntimeError):
 def require(ok: bool) -> None:
     if ok is not True:
         raise KioskError("kiosk_evidence_missing")
+
+
+def _remaining(deadline: float) -> float:
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("kiosk_worker_deadline")
+    return seconds
 
 
 @dataclass(frozen=True)
@@ -153,6 +165,10 @@ class Firmware(Protocol):
         """Independent rescue owner verifies the saved image and offline stock readiness."""
         ...
 
+    def prove_stock_transition(self, origin: Identity, live: Identity, stock: StockImage) -> bool:
+        """Authenticate new stock and preserved operator policy, without changing either."""
+        ...
+
     def stage(self, release: Release, tree: Path) -> Path:
         """Seal a private immutable copy; retain prior code/config for rollback."""
         ...
@@ -190,6 +206,7 @@ class Record:
     previous: str = ""
     cleanup_pending: bool = False
     removal_pending: str = ""
+    retired_origin: Identity | None = None
 
     @property
     def active(self) -> str:
@@ -218,11 +235,22 @@ class KioskHelper:
         root: Path,
         firmware: Firmware,
         releases: dict[tuple[str, str, str], Release],
+        *,
+        stock_transitions: frozenset[tuple[str, str, str]] = frozenset(),
     ) -> None:
         self.path = root / "kiosk-v1.json"
         self.fw = firmware
         self.releases = releases
+        self.stock_transitions = stock_transitions
         self.frames = -1
+        self.arm_timer: Callable[[float], None] | None = None
+        self.last_health: float | None = None
+
+    def _deadline(self, seconds: int) -> float:
+        deadline = time.monotonic() + seconds
+        if self.arm_timer is not None:
+            self.arm_timer(_remaining(deadline))
+        return deadline
 
     def read(self) -> Record:
         try:
@@ -232,6 +260,8 @@ class KioskHelper:
         require(hashlib.sha256(data).hexdigest().encode() == checksum)
         fields = json.loads(data)
         fields["identity"] = Identity(**fields["identity"])
+        if fields.get("retired_origin") is not None:
+            fields["retired_origin"] = Identity(**fields["retired_origin"])
         if fields["baseline"] is not None:
             fields["baseline"] = StockImage(**fields["baseline"])
             fields["baseline"].check()
@@ -250,6 +280,7 @@ class KioskHelper:
             and all(asdict(identity).values())
             and record.phase in {"stock", "active"}
             and not record.cleanup_pending
+            and record.retired_origin is None
             and any(
                 key[:2] == (identity.panel_id, identity.firmware_profile)
                 and (not record.active or key[2] == record.active)
@@ -284,7 +315,9 @@ class KioskHelper:
         assert stock is not None
         sample = self.fw.health()
         require(sample.generation == record.generation and sample.frames > self.frames)
-        require(0 <= time.monotonic() - sample.sampled_at <= 2)
+        now = time.monotonic()
+        require(0 <= now - sample.sampled_at <= 2)
+        require(self.last_health is None or 0 <= now - self.last_health <= 5)
         require(
             all(
                 value is True
@@ -299,11 +332,13 @@ class KioskHelper:
             )
         )
         self.frames = sample.frames
+        self.last_health = now
 
     def _activate(self, record: Record, release: Release) -> Record:
         stock = record.baseline
         assert stock is not None
-        started = time.monotonic()
+        deadline = time.monotonic() + HANDOFF_SECONDS
+        ready_by = self._deadline(90)
         require(self.fw.identity() == record.identity and self.fw.evidence().verified())
         require(self.fw.exclusive_manager())
         self.fw.fence(record.generation)
@@ -313,29 +348,46 @@ class KioskHelper:
         require(self.fw.display_free())
         require(self.fw.core_ok(stock, offline=False))
         record = self.save(replace(record, phase="starting"))
+        _remaining(ready_by)
         self.fw.start(release, record.generation)
         self.frames = -1
+        self.last_health = None
         self._check_health(record)
         ready = time.monotonic()
-        require(ready - started <= 90)
+        _remaining(ready_by)
+        if self.arm_timer is not None:
+            self.arm_timer(_remaining(deadline))
         record = self.save(replace(record, phase="probation"))
         while time.monotonic() - ready < 60:
             time.sleep(1)
             self._check_health(record)
-        require(time.monotonic() - started <= 180)
+        _remaining(deadline)
         previous = record.previous if record.current == release.manifest_sha256 else record.current
         record = self.save(replace(record, phase="routing"))
+        _remaining(deadline)
         self.fw.route_kiosk(record.generation)
-        return self.save(
+        _remaining(deadline)
+        active = self.save(
             replace(record, phase="active", current=release.manifest_sha256, previous=previous)
         )
+        _remaining(deadline)
+        return active
 
     def _restore(self, record: Record, action: str) -> Record:
+        deadline = self._deadline(HANDBACK_SECONDS)
         stock = record.baseline
         live = self.fw.identity()
         require(live.panel_id == record.identity.panel_id)
         if stock is None:
-            return self._reconcile_stock(record, action, live)
+            return self._reconcile_stock(record, action, live, deadline)
+        # Only an authenticated, different profile is drift. An unreadable identity
+        # fences below without permanently retiring a baseline that may still apply.
+        if (
+            all(asdict(live).values())
+            and live.firmware_profile != record.identity.firmware_profile
+            and not record.retired_origin
+        ):
+            record = replace(record, retired_origin=record.identity)
         if action in {"remove", "purge"}:
             removal = "purge" if record.removal_pending == "purge" else action
             record = replace(record, cleanup_pending=True, removal_pending=removal)
@@ -346,10 +398,16 @@ class KioskHelper:
             require(self.fw.drained())
             # Another writer: plugin fenced, stock untouched, durable repair (no race).
             require(self.fw.exclusive_manager())
-            require(
-                live.firmware_profile == record.identity.firmware_profile and bool(live.boot_id)
-            )
-            if live.boot_id == record.identity.boot_id:
+            require(all(asdict(live).values()) and self.fw.identity() == live)
+            _remaining(deadline)
+            if record.retired_origin:
+                origin = record.retired_origin
+                transition = (live.panel_id, origin.firmware_profile, live.firmware_profile)
+                require(transition in self.stock_transitions)
+                stock = self.fw.snapshot()
+                stock.check()
+                require(self.fw.prove_stock_transition(origin, live, stock))
+            elif live.boot_id == record.identity.boot_id:
                 # Core may legitimately have restarted since the baseline was taken; it
                 # must not restart during this handback (checked by exact equality).
                 stock = stock.with_core(self.fw.snapshot())
@@ -363,32 +421,51 @@ class KioskHelper:
                 stock = fresh
             require(self.fw.stock_ready())
             require(self.fw.core_ok(stock, offline=True))
+            require(self.fw.snapshot() == stock and self.fw.exclusive_manager())
             require(live == self.fw.identity())
+            _remaining(deadline)
             clean = self.fw.route_stock(stock.routes, record.generation) is True
-            record = replace(record, identity=live, baseline=stock, phase="stock")
+            require(self.fw.identity() == live and self.fw.snapshot() == stock)
+            require(self.fw.exclusive_manager())
+            baseline = record.baseline if record.retired_origin else stock
+            record = replace(record, identity=live, baseline=baseline, phase="stock")
             if action in {"remove", "purge"}:
+                _remaining(deadline)
                 record = self.save(replace(record, phase="cleanup"))
                 purge = record.removal_pending == "purge"
                 clean = self.fw.cleanup(purge=purge).complete(purge) and clean
+                _remaining(deadline)
+                require(self.fw.identity() == live and self.fw.snapshot() == stock)
                 if clean:
                     record = replace(
-                        record, current="", previous="", baseline=None, removal_pending=""
+                        record,
+                        current="",
+                        previous="",
+                        baseline=None,
+                        removal_pending="",
+                        retired_origin=None,
                     )
-            pending = not clean or bool(record.removal_pending)
+            pending = not clean or bool(record.removal_pending) or record.retired_origin is not None
+            _remaining(deadline)
             return self.save(replace(record, phase="stock", cleanup_pending=pending))
         except Exception:
             self.save(replace(record, phase="recovery_required"))
             raise KioskError("kiosk_recovery_required") from None
 
-    def _reconcile_stock(self, record: Record, action: str, live: Identity) -> Record:
+    def _reconcile_stock(
+        self, record: Record, action: str, live: Identity, deadline: float
+    ) -> Record:
         """Verify untouched stock before settling an HA-only intent or deleting retained data."""
         require(action in {"recover", "remove", "purge"} and self.fw.exclusive_manager())
         # Interrupted or failed data cleanup must stay retryable: nothing is suppressed.
         require(record.phase in {"stock", "cleanup", "recovery_required"})
         require(not record.current and not record.previous)
+        require(record.retired_origin is None)
         if action == "recover":
-            require(record.phase != "cleanup" and not record.cleanup_pending)
-            require(not record.removal_pending)
+            if record.cleanup_pending:
+                require(record.removal_pending in {"remove", "purge"})
+            else:
+                require(record.phase != "cleanup" and not record.removal_pending)
         purge = action == "purge" or record.removal_pending == "purge"
         if action != "recover":
             record = self.save(
@@ -409,9 +486,11 @@ class KioskHelper:
             require(self.fw.core_ok(stock, offline=True))
             require(self.fw.snapshot() == stock and self.fw.identity() == live)
             require(self.fw.exclusive_manager())
+            _remaining(deadline)
             if action == "recover":
                 return self.save(replace(record, phase="stock", identity=live))
             clean = self.fw.cleanup(purge=purge).complete(purge)
+            _remaining(deadline)
         except Exception:
             self.save(replace(record, phase="recovery_required"))
             raise KioskError("kiosk_recovery_required") from None
@@ -424,7 +503,7 @@ class KioskHelper:
             )
         )
 
-    def monitor(self) -> None:
+    def monitor(self, *, interrupted: bool = False) -> None:
         """Called at startup and at least once per second by the rescue owner."""
         record = self.read()
         if record.phase == "recovery_required":
@@ -442,7 +521,7 @@ class KioskHelper:
             return
         if record.phase == "stock" and record.identity == self.fw.identity():
             return
-        if record.phase == "active":
+        if record.phase == "active" and not interrupted:
             try:
                 require(self.eligible(record))
                 self._check_health(record)
@@ -473,6 +552,7 @@ class KioskHelper:
             )
             result = self._restore(intent, action)
         else:
+            stage_by = self._deadline(MONITOR_SECONDS if record.active else STAGING_SECONDS)
             require(self.eligible(record) and tree is not None)
             assert tree is not None
             target = str(request["manifest_sha256"])
@@ -503,6 +583,7 @@ class KioskHelper:
                 require(self.fw.stock_ready())
                 require(self.fw.snapshot() == stock)
             require(self.eligible(record))
+            _remaining(stage_by)
             intent = self.save(replace(intent, baseline=stock, phase="handoff"))
             try:
                 result = self._activate(intent, release)
