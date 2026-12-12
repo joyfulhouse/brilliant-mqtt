@@ -21,11 +21,11 @@ _RESERVED = frozenset({"developer-tools", "media-browser", "shopping-list"})
 
 
 def dashboard_path(value: object) -> str:
-    """Accept a canonical dashboard and optional view, never a URL to resolve."""
+    """Require an explicit dashboard and view, never a URL to resolve."""
     if isinstance(value, str) and value.startswith("/") and len(value) <= 130:
         parts = value[1:].split("/")
         if (
-            len(parts) in (1, 2)
+            len(parts) == 2
             and parts[0] not in _RESERVED
             and _DASHBOARD.fullmatch(parts[0])
             and all(_SEGMENT.fullmatch(part) for part in parts)

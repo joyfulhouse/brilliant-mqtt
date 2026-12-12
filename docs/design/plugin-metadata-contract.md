@@ -10,7 +10,7 @@ form or opting in does not contact a panel.
 
 **Configure > Advanced > Assign a dashboard** is available with plugins off.
 Choose one physical panel. Enter `/lovelace` or a hyphenated dashboard slug
-such as `/dashboard-wall`, optionally followed by a view such as `/0` or
+such as `/dashboard-wall`, followed by an explicit view such as `/0` or
 `/overview`. Each segment starts with an ASCII letter or digit and contains
 up to 64 letters, digits, underscores or hyphens. Slashes are separators, not
 trailing delimiters. No other URL syntax, percent escapes or whitespace is

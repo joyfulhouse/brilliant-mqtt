@@ -25,6 +25,8 @@ def assignment() -> dict[str, Any]:
     [
         "/",
         "/admin",
+        "/lovelace",
+        "/room-panel",
         "/config/0",
         "//other/a",
         "/lovelace/x/y",

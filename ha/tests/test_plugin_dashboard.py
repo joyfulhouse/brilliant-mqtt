@@ -48,7 +48,9 @@ from tools.build_kiosk_client import bundle
 from tools.kiosk_renderer import Assignment
 
 
-@pytest.mark.parametrize("path", ["/lovelace", "/lovelace/0", "/dashboard-wall/main_floor"])
+@pytest.mark.parametrize(
+    "path", ["/room-panel/office", "/lovelace/0", "/dashboard-wall/main_floor"]
+)
 def test_dashboard_path(path: str) -> None:
     assert dashboard_path(path) == path
     assert (
@@ -69,6 +71,8 @@ def test_dashboard_path(path: str) -> None:
         "/",
         "dashboard-wall/0",
         "/api/states",
+        "/lovelace",
+        "/dashboard-wall",
         "/developer-tools/action",
         "/media-browser",
         "/shopping-list",

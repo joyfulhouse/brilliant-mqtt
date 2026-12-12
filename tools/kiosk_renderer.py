@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 INPUT = struct.Struct("!4sQBHH")
 SIZE = (720, 1280)
 PATH = re.compile(
-    r"/(?:lovelace|[a-z0-9][a-z0-9_]*(?:-[a-z0-9_]+)+)(?:/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63})?"
+    r"/(?:lovelace|[a-z0-9][a-z0-9_]*(?:-[a-z0-9_]+)+)/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}"
 )
 # Built-in Home Assistant panels whose names also satisfy the dashboard pattern.
 RESERVED = frozenset({"developer-tools", "media-browser", "shopping-list"})

@@ -76,10 +76,20 @@ in 254, 191 and 172 ms. A synthetic contact at 148/884 mapped to 74/442 CSS
 pixels. Local return took 2.196 s, stale-stream exit 5.174 s, and all three
 exit paths called display cleanup. Reported peak RSS was 18,736 KiB. No panel
 display, touch device, service or persistent storage was changed by this test.
+The operator also exercised the complete offscreen path on `3fb4720` with
+Home Assistant 20260527.5 Lovelace components, the sample room view, synthetic
+states and an operator relay. Five frames reached the in-memory office client.
+An injected fan tap triggered the expected mock switch action and changed the
+tile pixels. Local return and clear passed; peak RSS was 18,424 KiB. No HA
+account, real service call, physical touch or live framebuffer was involved.
+
 These results do not measure user-visible touch latency or physical controls,
 and do not qualify later client changes or a production profile.
 
 ## Kubernetes hosting option and release gates
+
+The [isolated Kubernetes preview](../../deploy/kiosk-renderer/README.md) runs
+only the synthetic one-shot test. It is not the production hosting profile.
 
 Use a separate renderer per panel, with no browser profile or image cache
 shared across rooms. A compatible future workload needs a sandboxed browser,
