@@ -169,14 +169,23 @@ class RetainedTopicLedger:
 
     async def async_publish(self, mqtt: MqttClient, topic: str, payload: str) -> None:
         """Claim *topic*, acknowledge changed ownership, then publish its value."""
+        await self._publish_with_qos(mqtt, topic, payload, qos=0)
+
+    async def async_publish_confirmed(self, mqtt: MqttClient, topic: str, payload: str) -> None:
+        """Also require the value's PUBACK before committing an ownership transfer."""
+        await self._publish_with_qos(mqtt, topic, payload, qos=1)
+
+    async def _publish_with_qos(
+        self, mqtt: MqttClient, topic: str, payload: str, *, qos: int
+    ) -> None:
         try:
-            await self._async_publish(mqtt, topic, payload)
+            await self._async_publish(mqtt, topic, payload, qos=qos)
         except RetainedLedgerError as error:
             if self._failure is None:
                 self._failure = error
             raise
 
-    async def _async_publish(self, mqtt: MqttClient, topic: str, payload: str) -> None:
+    async def _async_publish(self, mqtt: MqttClient, topic: str, payload: str, *, qos: int) -> None:
         state = self._state
         if (
             state.claim_pending
@@ -196,7 +205,7 @@ class RetainedTopicLedger:
                 count, idle = 0, asyncio.get_running_loop().create_future()
             state.in_flight[topic] = (count + 1, idle)
             try:
-                await mqtt.publish(topic, payload, retain=True, qos=0)
+                await mqtt.publish(topic, payload, retain=True, qos=qos)
             finally:
                 # Synchronous, so a cancelled publisher still releases a clear.
                 count, idle = state.in_flight[topic]
@@ -209,13 +218,15 @@ class RetainedTopicLedger:
         state.queued[topic] = state.queued.get(topic, 0) + 1
         try:
             async with state.lock:
-                await self._async_publish_locked(mqtt, topic, payload)
+                await self._async_publish_locked(mqtt, topic, payload, qos=qos)
         finally:
             state.queued[topic] -= 1
             if not state.queued[topic]:
                 del state.queued[topic]
 
-    async def _async_publish_locked(self, mqtt: MqttClient, topic: str, payload: str) -> None:
+    async def _async_publish_locked(
+        self, mqtt: MqttClient, topic: str, payload: str, *, qos: int
+    ) -> None:
         state = self._state
         self._require_loaded()
         _validate_topic(self._panel_slug, topic)
@@ -242,7 +253,7 @@ class RetainedTopicLedger:
             await mqtt.publish(self.ownership_topic, manifest_payload, retain=True, qos=1)
             self._manifest_acknowledged = True
             self._acknowledged_topics = acknowledged
-        await mqtt.publish(topic, payload, retain=True, qos=0)
+        await mqtt.publish(topic, payload, retain=True, qos=qos)
 
     async def async_clear(self, mqtt: MqttClient, topic: str) -> None:
         """Clear one owned retained topic, then persist and publish its removal."""

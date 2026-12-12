@@ -7,8 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-12
+
+The integration and panel agent use ordinal 11 for agent release 0.16.0.
+Voice stays at 0.1.1. Retain the previous verified payload and rollback record.
+
+### Added
+
+- Configure > Advanced > Managed plugins now supports per-panel consent,
+  pinned installation, update, rollback, disable, verified removal and purge.
+  Opting in does not install anything. No replacement has qualified yet.
+- Added a standalone kiosk recovery worker and screen routing for offline
+  qualification. Neither is enabled on a panel. The stock UI stays in control.
+- Offline checks distinguish measured responsiveness from missing evidence and
+  reject unknown Hue event references rather than counting them as regressions.
+
 ### Fixed
 
+- Update retries and compensation verify ownership of the original journal
+  and retained baseline. The opt-in incumbent rehearsal handles interruption
+  during restart. Re-add sampling gives late startup time to settle.
+- Smart Switch discovery withdraws obsolete controls when the load type
+  changes and no longer assumes that an unknown load can dim.
+- Slider verification checks the switch configuration peripheral. New touches
+  and spring-back writes no longer discard already classified gestures.
 - The read-only i350 diagnostic no longer treats truncated or wrong-endian
   ELF headers as AArch64 evidence or includes exception messages in bus import
   failures. Experimental per-panel opt-in is unchanged (#155).

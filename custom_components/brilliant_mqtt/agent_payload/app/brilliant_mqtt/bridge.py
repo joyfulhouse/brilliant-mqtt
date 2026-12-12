@@ -14,7 +14,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 
-from brilliant_mqtt import __version__
+from brilliant_mqtt import __version__, screen_handoff
 from brilliant_mqtt.commands import VarSet, translate_aux, translate_command
 from brilliant_mqtt.desired_state import RECONCILED_VARS, DesiredState
 from brilliant_mqtt.diagnostics import ResponseDiagnostics
@@ -29,11 +29,13 @@ from brilliant_mqtt.discovery import (
 )
 from brilliant_mqtt.mapping import (
     AUX_SPECS,
+    SCREEN_VARS,
     EntityDescriptor,
     _discovery_object_id,
     entities_for,
     has_calibrated_motion_thresholds,
     payload_fields,
+    screen_variable,
 )
 from brilliant_mqtt.mesh_pending import MeshPending, PendingMeshWrite
 from brilliant_mqtt.model import (
@@ -212,6 +214,7 @@ class Bridge:
         motion_native_passthrough: bool = False,
         motion_default_high_threshold: int | None = None,
         motion_default_low_threshold: int | None = None,
+        screen_hooks: screen_handoff.ScreenHooks | None = None,
     ) -> None:
         self._bus = bus
         self._mqtt = mqtt
@@ -323,6 +326,21 @@ class Bridge:
         self._mesh_availability: str | None = None
         self._mesh_decision = "offline"
         self._mesh_revision = self._next_generation()
+
+        self.screen: screen_handoff.ScreenHandoff | None = None
+        if screen_hooks is not None:
+            if panel == _MESH_PANEL:
+                raise ValueError("screen handoff is panel-local")
+            self.screen = screen_handoff.ScreenHandoff(
+                screen_hooks,
+                panel,
+                bus,
+                mqtt,
+                self._devices,
+                owned_topics,
+                wall_clock,
+                self._echo_state,
+            )
 
         bus.on_change(self._on_change, want_device=self._include)
         bus.on_mesh_inventory(
@@ -1312,6 +1330,12 @@ class Bridge:
                     continue
                 device = updated
             descriptors = entities_for(device, self._panel)
+            if self.screen is not None:
+                descriptors = [
+                    entity
+                    for entity in descriptors
+                    if not screen_variable(device, entity.command_var)
+                ]
             if not descriptors and not self._is_mesh_monitor(device):
                 self._remember_device(device)
                 continue
@@ -1401,6 +1425,8 @@ class Bridge:
                         return
                     self._subscribed.add(topic)
 
+        if self.screen is not None:
+            await self.screen.reconcile(sw_version)
         logger.info(
             "reconcile: %d devices -> %d entities, %d command topics registered",
             n_devices,
@@ -1695,6 +1721,12 @@ class Bridge:
                 continue
             drifted: list[VarSet] = []
             for var, want in wanted.items():
+                if (
+                    self.screen is not None
+                    and screen_variable(device, var)
+                    and not self.screen.allows(device, var)
+                ):
+                    continue
                 cur = device.variables.get(var)
                 if cur is None:
                     key = (device.peripheral_id, var)
@@ -1748,12 +1780,18 @@ class Bridge:
             writes += 1
             generation = self._command_generation.get(device.peripheral_id)
             try:
-                await self._bus.set_variables(
-                    device.device_id,
-                    device.peripheral_id,
-                    drifted,
-                    write_class=WriteClass.MAINTENANCE,
-                )
+                if self.screen is not None and any(
+                    screen_variable(device, item.name) for item in drifted
+                ):
+                    if not await self.screen.write_native(device, drifted, WriteClass.MAINTENANCE):
+                        continue
+                else:
+                    await self._bus.set_variables(
+                        device.device_id,
+                        device.peripheral_id,
+                        drifted,
+                        write_class=WriteClass.MAINTENANCE,
+                    )
                 if not self._feedback_alive(lifecycle):
                     return
             except WriteCancelled:
@@ -1837,6 +1875,13 @@ class Bridge:
         topic would stay stale until the value changed again.
         """
         peripheral_id = device.peripheral_id
+        if (
+            self.screen is not None
+            and device.device_id != _MESH_DEVICE_ID
+            and device.kind in SCREEN_VARS
+        ):
+            await self.screen.publish_native(peripheral_id, force=force)
+            return
         wired_primary = self._is_wired_primary(device)
         if wired_primary and (not self._wired_feedback_enabled or not self._included(device)):
             return
