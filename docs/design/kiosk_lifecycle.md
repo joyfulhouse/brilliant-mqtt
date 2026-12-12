@@ -17,7 +17,8 @@ and the [stock replacement design](component-plugins.md).
   Revoking activation must retain the helper pin for stock handback.
 - A future reviewed launcher at `/var/lib/brilliant-plugin-recovery/system/kiosk`
   must bind the **entire** helper and profile, not import writable bridge or
-  kiosk code. `KioskService.dispatch` serves `probe`, `prepare UUID`,
+  kiosk code. The worker is the separate `brilliant_kiosk_recovery` package; it
+  is never part of the bridge's `agent_payload`. `KioskService.dispatch` serves `probe`, `prepare UUID`,
   `submit UUID`, `result UUID` and a separately supervised `serve` process.
   The private recovery root (not the plugin tree) owns the journal, spool and
   lock. `serve` must be running before enrollment and independently restarted
@@ -39,7 +40,11 @@ private canonical persistent and boot-local snapshots, route map and core
 PIDs. An inactive or masked stock UI is ineligible for this fallback profile.
 The independent rescue owner must be able to restore the image, not simply
 enable the service. Same-boot restore requires exact snapshot equality;
-reboot uses persistent policy only. A different firmware profile fences the
+reboot uses persistent policy only. Core PIDs are identity evidence, not
+restorable state: each transaction binds the stock image to the core running
+when it starts and requires those PIDs to stay unchanged until it ends. A core
+restart while the kiosk is active is a regression that triggers handback; it
+must not make that handback impossible. A different firmware profile fences the
 candidate and requires repair, never replay of old system files.
 
 `fence(generation)` withdraws screen state, commands and retained discovery
@@ -58,12 +63,17 @@ installation. Remove and purge verify stock first, then require evidence that
 both secret copies, releases and retained topics are gone; purge additionally
 requires preferences removal. Cleanup debt blocks activation across restarts.
 Missing results, mismatched transaction identity or a failed restoration are
-not success. Keep the private recovery journal and require repair.
+not success. Keep the private recovery journal and require repair. `probe`
+reports `repair_required`, never `stock`, until a handback is verified. Loss
+of exclusive management fences the plugin, leaves stock untouched and records
+repair instead of racing another writer. After a verified removal nothing is
+suppressed: reboots and OTA only refresh identity, and a later `purge` only
+deletes retained data.
 
 ## Offline checks
 
 ```sh
-uv run --offline --frozen pytest tests/test_kiosk_helper.py tests/test_check_kiosk_release.py
+uv run --offline --frozen pytest tests/test_kiosk_helper.py tests/test_check_kiosk_release.py tests/test_payload_parity.py
 uv run --offline --frozen --project ha --python 3.14 pytest -c ha/pyproject.toml ha/tests/test_kiosk_adapter.py ha/tests/test_kiosk_status.py
 ```
 
