@@ -380,7 +380,13 @@ class KioskHelper:
         require(live.panel_id == record.identity.panel_id)
         if stock is None:
             return self._reconcile_stock(record, action, live, deadline)
-        if live.firmware_profile != record.identity.firmware_profile and not record.retired_origin:
+        # Only an authenticated, different profile is drift. An unreadable identity
+        # fences below without permanently retiring a baseline that may still apply.
+        if (
+            all(asdict(live).values())
+            and live.firmware_profile != record.identity.firmware_profile
+            and not record.retired_origin
+        ):
             record = replace(record, retired_origin=record.identity)
         if action in {"remove", "purge"}:
             removal = "purge" if record.removal_pending == "purge" else action

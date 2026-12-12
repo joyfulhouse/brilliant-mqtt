@@ -776,3 +776,54 @@ def test_failed_or_interrupted_data_purge_stays_retryable(rig: Rig) -> None:
     rig.panel.stock = BASELINE
     assert rig.run("purge")["cleanup_complete"] is True
     assert rig.helper.probe()["owner"] == "stock"
+
+
+def _submit(service: KioskService, rig: Rig, action: str, release: Release | None) -> str:
+    request = rig.request(action, release)
+    transaction = str(request["transaction_id"])
+    service.command("prepare", transaction)
+    job = service.jobs / transaction
+    if release is not None:
+        shutil.copytree(rig.tree, job / "tree")
+    (job / "request").write_text(json.dumps(request))
+    service.command("submit", transaction)
+    return transaction
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "refused"])
+def test_failed_update_staging_keeps_healthy_kiosk_lease(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """Staging may use its whole lease budget; the worker's 1 s loop must not expire it."""
+    service = KioskService(rig.root, rig.helper)
+    rig.run("install", FIRST)
+    service.tick()
+    assert rig.helper.read().phase == "active"
+
+    def slow_self_test(release: Release) -> bool:
+        # The real interrupt fires at four seconds; delivery is never instantaneous.
+        rig.panel.clock.sleep(4.05 if outcome == "timeout" else 3.95)
+        return outcome != "refused"
+
+    monkeypatch.setattr(rig.panel, "self_test", slow_self_test)
+    transaction = _submit(service, rig, "update", SECOND)
+    service.tick()
+    assert service.command("result", transaction) == {"failed": transaction}
+    rig.panel.clock.sleep(1.2)  # serve() loop sleep plus result write and job cleanup
+    service.tick()
+    record = rig.helper.read()
+    assert record.phase == "active" and record.current == FIRST.manifest_sha256
+    assert rig.panel.running and rig.panel.events.count("start") == 1
+
+
+@pytest.mark.parametrize("missing", ["firmware_profile", "boot_id"])
+def test_unreadable_identity_fences_without_retiring_the_baseline(rig: Rig, missing: str) -> None:
+    rig.run("install", FIRST)
+    rig.panel.live = replace(IDENTITY, **{missing: ""})
+    with pytest.raises(KioskError, match="recovery_required"):
+        rig.helper.monitor()
+    assert not rig.panel.running and rig.helper.read().retired_origin is None
+    rig.panel.live = IDENTITY
+    assert rig.run("recover")["owner"] == "stock"
+    assert rig.panel.stock == BASELINE and rig.panel.routes == "stock"
+    assert rig.run("enable", FIRST)["owner"] == "brilliant-mqtt"

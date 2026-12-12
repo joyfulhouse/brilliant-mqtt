@@ -82,6 +82,9 @@ class KioskService:
         if (job / "tree").is_dir():
             shutil.rmtree(job / "tree")
         (job / "request").unlink(missing_ok=True)
+        # A job may spend its whole staging budget while a kiosk lease is live.
+        # Sample again now, not after the loop sleep, or the lease gap expires.
+        self.helper.monitor()
 
     def serve(self) -> None:
         """One supervised worker per panel; SSH and HA are not lifetime dependencies."""
