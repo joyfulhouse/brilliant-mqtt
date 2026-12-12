@@ -373,7 +373,7 @@ class PanelConnectionOwner:
             raise ConnectionOwnershipError("address_change_incomplete") from None
 
 
-async def async_resolve_panel_owner(hass: HomeAssistant, request: StoredPanelRequest) -> PanelOwner:
+def resolve_live_panel_owner(hass: HomeAssistant, request: StoredPanelRequest) -> PanelOwner:
     """Resolve an exact current owner, respecting a prior named operation binding."""
     bound = request.bound_owner
     matches: list[PanelOwner] = []
@@ -408,7 +408,13 @@ async def async_resolve_panel_owner(hass: HomeAssistant, request: StoredPanelReq
                 matches.append(owner)
     if len(matches) != 1:
         raise ConnectionOwnershipError("baseline_owner_mismatch")
-    await ProvisioningJournal(hass).async_assert_connection_available(
-        owner=matches[0], request=request
-    )
     return matches[0]
+
+
+async def async_resolve_panel_owner(hass: HomeAssistant, request: StoredPanelRequest) -> PanelOwner:
+    """Recheck live config after the last awaited connection admission."""
+    owner = resolve_live_panel_owner(hass, request)
+    await ProvisioningJournal(hass).async_assert_connection_available(owner=owner, request=request)
+    if resolve_live_panel_owner(hass, request) != owner:
+        raise ConnectionOwnershipError("baseline_owner_mismatch")
+    return owner

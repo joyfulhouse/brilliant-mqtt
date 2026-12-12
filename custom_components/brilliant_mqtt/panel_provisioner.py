@@ -74,6 +74,7 @@ from .provisioning_journal import (
     ProvisioningPhase,
     ProvisioningRecord,
     RetainedRollback,
+    ScopedProvisioningJournal,
     StoredFileSnapshot,
     StoredFleetProfile,
     StoredJournalError,
@@ -2058,7 +2059,7 @@ class PanelProvisioner:
                 raise
             except Exception as error:
                 raise PanelProvisioningError(recovery_connect_failure_code(error)) from None
-            await self._async_assert_named_live(record.panel_request)
+            await self._async_assert_recovery_live(record)
             if record.phase is ProvisioningPhase.STAGED:
                 await self._operations.cleanup_staged(shell, staged)
                 await self._journal.async_complete_cleanup(record.transaction_id)
@@ -2136,6 +2137,12 @@ class PanelProvisioner:
             cancellation = error
         except PanelProvisioningError as error:
             primary = error
+        except ProvisioningJournalError as error:
+            primary = PanelProvisioningError(
+                "provisioning_recovery_required"
+                if error.code == "journal_transaction_mismatch"
+                else "recovery_failed"
+            )
         except Exception:
             primary = PanelProvisioningError("recovery_failed")
 
@@ -2202,13 +2209,8 @@ class PanelProvisioner:
             if password is not None and password != current_password:
                 raise PanelProvisioningError("rollback_credentials_unavailable")
             password = current_password
-        if expected_retained is not None:
-            await self._async_assert_named_live(request)
-            if (
-                await self._journal.async_load() != record
-                or await self._journal.async_retained(record.transaction_id) != expected_retained
-            ):
-                raise PanelProvisioningError("provisioning_recovery_required")
+        if expected_retained is not None or isinstance(self._journal, ScopedProvisioningJournal):
+            await self._async_assert_recovery_live(record, expected_retained)
         try:
             return self._shell_factory(
                 host if host is not None else request.host,
@@ -2235,13 +2237,8 @@ class PanelProvisioner:
         again: only the transaction-owned candidate is pruned before the journal is
         cleared, exactly as the interrupted rollback would have done.
         """
-        await self._async_assert_named_live(record.panel_request)
         retained = expected_retained
-        if (
-            await self._journal.async_retained(record.transaction_id) != retained
-            or await self._journal.async_load() != record
-        ):
-            raise PanelProvisioningError("provisioning_recovery_required")
+        await self._async_assert_recovery_live(record, retained)
         staged, _snapshot = await self._async_recovery_artifacts(record, False)
         shell = await self._async_recovery_shell(
             record, host, password, False, expected_retained=retained
@@ -2257,19 +2254,9 @@ class PanelProvisioner:
                 raise
             except Exception as error:
                 raise PanelProvisioningError(recovery_connect_failure_code(error)) from None
-            await self._async_assert_named_live(record.panel_request)
-            if (
-                await self._journal.async_load() != record
-                or await self._journal.async_retained(record.transaction_id) != retained
-            ):
-                raise PanelProvisioningError("provisioning_recovery_required")
+            await self._async_assert_recovery_live(record, retained)
             await self._operations.cleanup_staged(shell, staged)
-            await self._async_assert_named_live(record.panel_request)
-            if (
-                await self._journal.async_load() != record
-                or await self._journal.async_retained(record.transaction_id) != retained
-            ):
-                raise PanelProvisioningError("provisioning_recovery_required")
+            await self._async_assert_recovery_live(record, retained)
             if record.prior_snapshot.layout is StoredPanelLayout.ABSENT:
                 await self._journal.async_complete_absent_rollback(record.transaction_id)
             else:
@@ -2302,7 +2289,7 @@ class PanelProvisioner:
         )
 
     async def _async_assert_ownerless_journal(
-        self, expected: ProvisioningRecord
+        self, expected: ProvisioningRecord, expected_retained: RetainedRollback | None = None
     ) -> RetainedRollback:
         await self._async_admit_connection(expected.panel_request)
         current = await self._journal.async_load()
@@ -2311,15 +2298,17 @@ class PanelProvisioner:
             if isinstance(expected, ProvisioningRecord)
             else None
         )
+        if expected_retained is not None and (current != expected or retained != expected_retained):
+            raise PanelProvisioningError("provisioning_recovery_required")
         if (
             current is None
             or not _same_journal_transaction(current, expected)
             or not ownerless_journal_recovery_allowed(current, retained)
             or retained is None
             or self._retained_owner_exists is None
-            or await self._retained_owner_exists(retained)
             or (await self._transaction_lookup(current.transaction_id)).state
             is not TransactionLookupState.FLOW_ABORTED_OR_ABSENT
+            or await self._retained_owner_exists(retained)
         ):
             raise PanelProvisioningError("ownerless_recovery_unavailable")
         return retained
@@ -2421,6 +2410,11 @@ class PanelProvisioner:
         except Exception:
             failure_code = "rollback_failed"
         if failure_code is not None:
+            if isinstance(self._journal, ScopedProvisioningJournal):
+                await self._async_assert_recovery_live(current)
+                row = await self._journal.async_retained(current.transaction_id)
+                if row is not None and row.state == "restored":
+                    raise PanelProvisioningError(failure_code)
             await self._journal.async_retained_state(current.transaction_id, "rollback_failed")
             await self._journal.async_record_error(
                 current.transaction_id, StoredJournalError(stage="rollback", code=failure_code)
@@ -2442,11 +2436,12 @@ class PanelProvisioner:
         snapshot: PanelSnapshot,
         staged: StagedRelease,
     ) -> None:
-        await self._async_assert_named_live(record.panel_request)
+        await self._async_assert_recovery_live(record)
         await self._operations.rollback_snapshot(shell, snapshot, staged)
-        await self._async_assert_named_live(record.panel_request)
+        await self._async_assert_recovery_live(record)
         if snapshot.layout is PanelLayout.ABSENT:
             await self._operations.cleanup_staged(shell, staged)
+            await self._async_assert_recovery_live(record)
             await self._journal.async_complete_absent_rollback(record.transaction_id)
             return
         if snapshot.baseline is None or "bridge" not in snapshot.baseline.identities:
@@ -2456,7 +2451,7 @@ class PanelProvisioner:
         observer = self._health_observer_factory(record.panel_request.slug)
         try:
             await observer.async_subscribe()
-            await self._async_assert_named_live(record.panel_request)
+            await self._async_assert_recovery_live(record)
             await self._operations.restart_restored(
                 shell,
                 snapshot,
@@ -2473,12 +2468,14 @@ class PanelProvisioner:
             )
             if not verified:
                 raise PanelHealthError("panel_health_version_mismatch")
-            await self._async_assert_named_live(record.panel_request)
+            await self._async_assert_recovery_live(record)
             # Durable evidence precedes candidate cleanup and journal removal.
             await self._journal.async_retained_state(
                 record.transaction_id, "restored", evidence=deployment_id
             )
+            await self._async_assert_recovery_live(record)
             await self._operations.cleanup_staged(shell, staged)
+            await self._async_assert_recovery_live(record)
             await self._journal.async_complete_rollback(record.transaction_id, verified=verified)
         finally:
             await _settle_close(observer.async_close)
@@ -2501,6 +2498,27 @@ class PanelProvisioner:
                     else "journal_failed"
                 )
                 raise PanelProvisioningError(code) from None
+
+    async def _async_assert_recovery_live(
+        self, record: ProvisioningRecord, expected_retained: RetainedRollback | None = None
+    ) -> None:
+        """Finish in-flight work, then reauthorize the next action after durable reads."""
+        if expected_retained is not None and not isinstance(
+            self._journal, ScopedProvisioningJournal
+        ):
+            await self._async_assert_ownerless_journal(record, expected_retained)
+            return
+        await self._async_assert_named_live(record.panel_request)
+        if isinstance(self._journal, ScopedProvisioningJournal):
+            try:
+                # The scoped journal compares the entire row against this runner's
+                # last successful write, including deployment proof and phase.
+                await self._journal.async_retained(record.transaction_id)
+            except ProvisioningJournalError as error:
+                if error.code == "journal_transaction_mismatch":
+                    raise PanelProvisioningError("provisioning_recovery_required") from None
+                raise
+            self._journal.assert_live_owner()
 
     async def _async_assert_named_live(self, request: StoredPanelRequest) -> None:
         await self._async_admit_connection(request)
@@ -2554,22 +2572,23 @@ class PanelProvisioner:
             or (self._named_owner_resolver is not None and record.panel_request.bound_owner is None)
         ):
             raise PanelProvisioningError("provisioning_recovery_required")
-        if retained.state == "restored" and (
-            record.phase not in {ProvisioningPhase.ROLLBACK_PENDING, ProvisioningPhase.ROLLED_BACK}
-            or (
-                record.prior_snapshot.layout is StoredPanelLayout.ABSENT
-                and record.phase is not ProvisioningPhase.ROLLBACK_PENDING
-            )
-            or (
-                record.prior_snapshot.layout is not StoredPanelLayout.ABSENT
-                and retained.recovery_deployment_id is None
-            )
-        ):
+        if not retained.resumable_scope:
             raise PanelProvisioningError("provisioning_recovery_required")
         await self._async_assert_named_live(record.panel_request)
         password = await self._resolve_credential(record.panel_request)
         if await journal.async_retained(retained.record.transaction_id) != retained:
             raise PanelProvisioningError("provisioning_recovery_required")
+
+        def check_owner(hass: HomeAssistant, request: StoredPanelRequest) -> None:
+            from .connection_owner import resolve_live_panel_owner
+
+            if request.bound_owner is not None:
+                try:
+                    resolve_live_panel_owner(hass, request)
+                except ValueError:
+                    raise PanelProvisioningError("baseline_owner_mismatch") from None
+
+        scoped.guard_recovery(retained, check_owner)
         self._journal = scoped
         try:
             if retained.state == "restored":
@@ -2629,7 +2648,9 @@ class PanelProvisioner:
         if retained is None:
             raise PanelProvisioningError("baseline_incomplete")
         await self._async_admit_connection(retained.record.panel_request)
-        if retained.state == "finalizing":
+        if retained.state == "finalizing" or (
+            retained.recovery_record is not None and not retained.resumable_scope
+        ):
             raise PanelProvisioningError("provisioning_recovery_required")
         if (
             retained.recovery_record is not None

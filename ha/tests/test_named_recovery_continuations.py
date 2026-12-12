@@ -649,11 +649,19 @@ async def test_restored_scoped_cleanup_fault_keeps_original_proof(
     elif fault == "close":
         harness.shell.fail_close_once = True
     else:
+        # Trigger the real recovery deadline at the selected boundary. A short
+        # wall-clock budget can expire during the preceding journal reads.
+        timeout = asyncio.timeout
+        deadline = timeout(pp.RECOVERY_TIMEOUT_SECONDS)
+
+        def recovery_timeout(delay: float | None) -> asyncio.Timeout:
+            return deadline if delay == pp.RECOVERY_TIMEOUT_SECONDS else timeout(delay)
 
         async def blocked(*_args: Any) -> None:
+            deadline.reschedule(asyncio.get_running_loop().time())
             await asyncio.Event().wait()
 
-        monkeypatch.setattr(pp, "RECOVERY_TIMEOUT_SECONDS", 0.03)
+        monkeypatch.setattr(asyncio, "timeout", recovery_timeout)
         if fault == "connect_timeout":
             monkeypatch.setattr(harness.shell, "connect", blocked)
         else:
@@ -729,7 +737,17 @@ async def test_restored_scoped_cleanup_rechecks_original_owner(
 
 
 @pytest.mark.parametrize("reader", ["explicit", "cold", "generic"])
-@pytest.mark.parametrize("proof", ["missing_evidence", "invalid_phase", "invalid_absent_phase"])
+@pytest.mark.parametrize(
+    "proof",
+    [
+        "missing_evidence",
+        "invalid_phase",
+        "invalid_absent_phase",
+        "unfinished_staged",
+        "absent_evidence",
+        "unfinished_evidence",
+    ],
+)
 async def test_unproven_restored_scope_refuses_without_contact(
     hass: HomeAssistant,
     durable_connection_storage: None,
@@ -739,9 +757,15 @@ async def test_unproven_restored_scope_refuses_without_contact(
 ) -> None:
     _entry, owner = _owner(hass)
     row = await _scoped(
-        owner, restored=proof != "missing_evidence", absent=proof == "invalid_absent_phase"
+        owner,
+        restored=proof not in {"missing_evidence", "unfinished_staged", "unfinished_evidence"},
+        absent=proof in {"invalid_absent_phase", "absent_evidence"},
     )
-    if proof == "missing_evidence":
+    if proof in {"absent_evidence", "unfinished_evidence"}:
+        await owner.journal.async_retained_state(
+            row.record.transaction_id, row.state, evidence=_EVIDENCE
+        )
+    elif proof == "missing_evidence":
         await owner.journal.async_retained_state(row.record.transaction_id, "restored")
     else:
         assert row.recovery_record is not None
@@ -856,3 +880,150 @@ async def test_public_canary_redacts_unexpected_errors(
         HomeAssistantError, match="^canary_operation_failed: see docs/canary-rollback.md$"
     ):
         await manager.async_canary_operation("finalize", str(uuid4()))
+
+
+@pytest.mark.parametrize("boundary", ["contact", "cleanup", "completion"])
+async def test_removed_owner_during_final_retained_read(
+    hass: HomeAssistant,
+    durable_connection_storage: None,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    entry, owner = _owner(hass)
+    row = await _scoped(owner, restored=True)
+    provisioner, harness, transport, credentials = _runner(hass, owner.journal, monkeypatch)
+    paused, resume = asyncio.Event(), asyncio.Event()
+    read = ScopedProvisioningJournal.async_retained
+
+    async def pause_read(journal: ScopedProvisioningJournal, *args: Any) -> RetainedRollback | None:
+        result = await read(journal, *args)
+        events = [event[0] for event in harness.events]
+        if (
+            credentials.await_count == 2
+            and events
+            == {
+                "contact": [],
+                "cleanup": ["shell_connect"],
+                "completion": ["shell_connect", "cleanup_staged"],
+            }[boundary]
+        ):
+            paused.set()
+            await resume.wait()
+        return result
+
+    monkeypatch.setattr(ScopedProvisioningJournal, "async_retained", pause_read)
+    task = asyncio.create_task(_dispatch(provisioner, row, owner, "explicit"))
+    try:
+        await asyncio.wait_for(paused.wait(), 5)
+        hass.config_entries.async_remove_subentry(entry, str(owner.owner.subentry_id))
+    finally:
+        resume.set()
+        with pytest.raises(pp.PanelProvisioningError, match="baseline_owner_mismatch"):
+            await task
+    assert await owner.journal.async_retained(row.record.transaction_id) == row
+    if boundary == "contact":
+        transport.assert_not_called()
+    else:
+        assert harness.shell.close_count == 1
+    assert ("cleanup_staged" in [event[0] for event in harness.events]) == (
+        boundary == "completion"
+    )
+
+
+@pytest.mark.parametrize("boundary", ["connect", "cleanup"])
+async def test_ownerless_cleanup_stops_when_owner_appears(
+    hass: HomeAssistant,
+    durable_connection_storage: None,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    journal = ProvisioningJournal(hass)
+    original = _baseline()
+    await journal.async_create(original)
+    transaction = original.transaction_id
+    await journal.async_retained_state(transaction, "restore_requested")
+    await journal.async_begin_restore(transaction, original.panel_request.root_password)
+    await journal.async_retained_state(transaction, "restored", evidence=_EVIDENCE)
+    current = await journal.async_load()
+    row = await journal.async_retained(transaction)
+    assert current is not None and row is not None
+    provisioner, harness, _transport, credentials = _runner(hass, journal, monkeypatch)
+    harness.lookup = pp.TransactionLookup(pp.TransactionLookupState.FLOW_ABORTED_OR_ABSENT)
+    monkeypatch.setattr(
+        provisioner, "_retained_owner_exists", partial(fm._async_retained_owner_exists, hass)
+    )
+    operation = (
+        harness.shell.connect if boundary == "connect" else harness.operations.cleanup_staged
+    )
+
+    async def add_owner(*args: Any) -> None:
+        await operation(*args)
+        _owner(hass)
+
+    if boundary == "connect":
+        monkeypatch.setattr(harness.shell, "connect", add_owner)
+    else:
+        monkeypatch.setattr(harness.operations, "cleanup_staged", add_owner)
+    request = current.panel_request
+    identity = await harness.fetch_identity(request.host)
+    with pytest.raises(pp.PanelProvisioningError, match="ownerless_recovery_unavailable"):
+        await provisioner.async_recover_ownerless_journal(
+            current, request.host, request.root_password, identity
+        )
+    credentials.assert_not_awaited()
+    assert await journal.async_load() == current
+    assert await journal.async_retained(transaction) == row
+    assert harness.shell.close_count == 1
+    assert ("cleanup_staged" in [event[0] for event in harness.events]) == (boundary == "cleanup")
+
+
+@pytest.mark.parametrize("complete", [False, True])
+@pytest.mark.parametrize("boundary", ["login", "marker"])
+async def test_unfinished_scope_never_overwrites_newer_progress(
+    hass: HomeAssistant,
+    durable_connection_storage: None,
+    monkeypatch: pytest.MonkeyPatch,
+    complete: bool,
+    boundary: str,
+) -> None:
+    _entry, owner = _owner(hass)
+    row = await _scoped(owner)
+    transaction = row.record.transaction_id
+    provisioner, harness, transport, credentials = _runner(hass, owner.journal, monkeypatch)
+
+    async def advance() -> None:
+        await owner.journal.async_retained_state(transaction, "restored", evidence=_EVIDENCE)
+        if complete:
+            await owner.journal.scoped(transaction).async_complete_rollback(
+                transaction, verified=True
+            )
+
+    async def login(request: Any) -> str | None:
+        password = await fm._async_rollback_credential(hass, request)
+        if credentials.await_count == 2:
+            await advance()
+        return password
+
+    write = ScopedProvisioningJournal.async_retained_state
+
+    async def change_before_write(
+        journal: ScopedProvisioningJournal, *args: Any, **kwargs: Any
+    ) -> None:
+        await advance()
+        await write(journal, *args, **kwargs)
+
+    if boundary == "login":
+        credentials.side_effect = login
+    else:
+        monkeypatch.setattr(ScopedProvisioningJournal, "async_retained_state", change_before_write)
+    with pytest.raises(pp.PanelProvisioningError, match="provisioning_recovery_required"):
+        await _dispatch(provisioner, row, owner, "explicit")
+    assert await owner.journal.async_retained(transaction) == replace(
+        row,
+        state="restored",
+        recovery_deployment_id=_EVIDENCE,
+        recovery_record=None if complete else row.recovery_record,
+    )
+    if boundary == "login":
+        transport.assert_not_called()
+    assert not any(event[0] in {"rollback", "cleanup_staged"} for event in harness.events)

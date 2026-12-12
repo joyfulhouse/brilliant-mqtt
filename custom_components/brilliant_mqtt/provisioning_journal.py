@@ -1104,6 +1104,28 @@ class RetainedRollback:
     finalization_origin: str | None = None
     recovery_record: ProvisioningRecord | None = field(default=None, repr=False)
 
+    @property
+    def resumable_scope(self) -> bool:
+        """Only resume combinations the scoped rollback writer can produce."""
+        recovery = self.recovery_record
+        if recovery is None or recovery != replace(
+            self.record,
+            operation=ProvisioningOperation.ROLLBACK,
+            phase=recovery.phase,
+            last_error=recovery.last_error,
+        ):
+            return False
+        pending = recovery.phase is ProvisioningPhase.ROLLBACK_PENDING
+        if self.state in {"restore_requested", "rollback_failed"}:
+            return pending and self.recovery_deployment_id is None
+        if self.state != "restored":
+            return False
+        if recovery.prior_snapshot.layout is StoredPanelLayout.ABSENT:
+            return pending and self.recovery_deployment_id is None
+        return (
+            pending or recovery.phase is ProvisioningPhase.ROLLED_BACK
+        ) and self.recovery_deployment_id is not None
+
     def __post_init__(self) -> None:
         if self.state not in _RETAINED_STATES or self.record.prior_snapshot.baseline is None:
             raise _invalid()
@@ -1781,7 +1803,12 @@ class ProvisioningJournal:
                 phase=ProvisioningPhase.ROLLBACK_PENDING,
                 last_error=None,
             )
-            records[key] = replace(expected, state="restore_requested", recovery_record=recovery)
+            records[key] = replace(
+                expected,
+                state="restore_requested",
+                recovery_record=recovery,
+                recovery_deployment_id=None,
+            )
             await self._async_retained_save(records)
 
     def scoped(self, transaction_id: UUID) -> ScopedProvisioningJournal:
@@ -2206,14 +2233,46 @@ class ProvisioningJournal:
 class ScopedProvisioningJournal(ProvisioningJournal):
     """Run an existing rollback state machine inside exactly one retained row."""
 
-    __slots__ = ("_transaction_id",)
+    __slots__ = ("_transaction_id", "_expected", "_check_owner")
 
     def __init__(self, journal: ProvisioningJournal, transaction_id: UUID) -> None:
         super().__init__(journal._hass)
         self._transaction_id = _uuid4(transaction_id)
+        self._expected: RetainedRollback | None = None
+        self._check_owner: Callable[[HomeAssistant, StoredPanelRequest], None] | None = None
         self._coordinator = _JournalCoordinator(lock=journal._coordinator.lock)
         self._store = journal._store
         self._retained_store = journal._retained_storage()
+
+    def guard_recovery(
+        self,
+        expected: RetainedRollback,
+        check_owner: Callable[[HomeAssistant, StoredPanelRequest], None],
+    ) -> None:
+        """Pin this runner's row. The owner check must not acquire the journal lock."""
+        self._expected = expected
+        self._check_owner = check_owner
+
+    def assert_live_owner(self) -> None:
+        """Check HA config synchronously at the point an action starts."""
+        if self._check_owner is not None and self._expected is not None:
+            self._check_owner(self._hass, self._expected.record.panel_request)
+
+    async def _async_retained_load(self) -> dict[str, RetainedRollback]:
+        records = await super()._async_retained_load()
+        if self._expected is not None and records.get(str(self._transaction_id)) != self._expected:
+            raise ProvisioningJournalError("journal_transaction_mismatch")
+        return records
+
+    async def _async_retained_save(
+        self, records: dict[str, RetainedRollback], *, secrets: tuple[str, ...] = ()
+    ) -> None:
+        # The shared journal lock spans the checked load and save. Advance our
+        # expectation only for writes this runner successfully persisted.
+        self.assert_live_owner()
+        await super()._async_retained_save(records, secrets=secrets)
+        if self._expected is not None:
+            self._expected = records[str(self._transaction_id)]
 
     async def _async_reload(self) -> None:
         row = (await self._async_retained_load()).get(str(self._transaction_id))
