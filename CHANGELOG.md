@@ -20,7 +20,11 @@ Both values remain valid in commands and configuration.
 - After a verified panel address change, use the explicit named finalize or
   rollback action for a retained baseline. Interrupted manual actions stay
   manual. See [canary rollback](docs/canary-rollback.md) for recovery (#259).
-- Added offline component bundle inspection and default-off pilot rehearsal.
+- Added offline component bundle inspection and a disabled-by-default pilot
+  rehearsal. Atmosphere is experimental and ships with activation and voice off.
+- Added read-only payload and installed component identity comparisons for
+  legacy layouts. The [qualification guide](docs/reference/release-qualification.md)
+  distinguishes fixed-layout updates from conversion during onboarding (#164).
 
 ### Reliability
 
@@ -28,10 +32,17 @@ Both values remain valid in commands and configuration.
   Capacity overflow and uncertain inventory suspend new mesh writes.
 - Improved re-add and experimental aarch64 consent errors, blocked outbox
   reporting, and watchdog recovery when a marker cannot be truncated.
-
+- Panel updates now check mutation generation support before enrollment.
+  A stale writer cannot resume after recovery takes ownership. Ambiguous
+  operations still require explicit recovery (#285).
 
 ### Fixed
 
+- Expose type 46 mesh switches when the load advertises its own writable
+  binary power control. Honor disabled dimming and leave motion-only devices
+  alone. The affected installation still needs confirmation (#307).
+- Serialize mesh availability across polling, recovery and leadership changes.
+  Explicit whole-device deletion retires loads. Empty inventories preserve them.
 - A mesh light or switch write that takes longer than the 5 second bus
   deadline no longer publishes the old state as truth (#225). Previously the
   next poll treated the mirror's pre-write value as a contradiction, and the
@@ -57,12 +68,6 @@ unchanged voice payload 0.1.1.
 
 ### Fixed
 
-- Mesh availability uses one serialized publisher across polling, recovery and
-  leadership withdrawal. Healthy complete reads preserve ONLINE and existing
-  write eligibility while fencing new admissions; capacity uncertainty closes
-  new native starts until settled recovery and current ONLINE acceptance.
-  Explicit whole-device deletion retires mesh loads; empty inventories do not
-  (Refs #225).
 - Broker validation now returns to the form with an error when Home Assistant
   MQTT is unavailable, avoiding a loop that could freeze Core during setup or
   broker changes (#304, also shipped in stable 0.12.3 for #303).
@@ -142,29 +147,6 @@ existing panel code.
   explicit per-panel opt-in. See `docs/brilliant-panel/i350-support.md` for the
   qualification gates (#155).
 
-
-
-- `bundle_manifest.py` has two identity modes for comparing a panel with a
-  release without the `panel-release` leg, which needs the release-link layout
-  (#164). `payload-identities` prints the version, release ordinal and code
-  digest of each selected payload component. `component-identities` prints the
-  same for the installed components, plus their layout, or `missing`.
-  `component-identities` is strictly read-only: it never creates or updates
-  the panel's identity records, so it is safe to run over SSH on a production
-  panel. An ordinal that no existing record proves is shown as `unknown`.
-
-### Documentation
-
-- The release qualification runbook describes both upgrade paths for a legacy
-  fixed-layout panel: the Update entity and `brilliant_mqtt.redeploy`, which
-  keep the fixed layout with a journaled rollback baseline and are qualified,
-  and onboarding's conversion to the `current`/`releases` layout, which is not
-  yet qualified. It replaces the inline identity collector with the new modes
-  (#164).
-- The runbook records the live rollback rehearsal of 2026-10-26 from the legacy
-  fixed layout (105 s, predecessor digests restored exactly) as met. The
-  responsiveness measurement remains outstanding and is recorded as FAIL /
-  confounded by a native peer-forwarding fault.
 ### Fixed
 
 - Screen brightness now exposes the full panel bus range of 0–15, allowing

@@ -18,6 +18,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 _BUFFER_SIZE = 1024 * 1024
 _DIRECTORY_FLAGS = (
@@ -1334,10 +1335,15 @@ def _selection_evidence(
     )
 
 
+class _IdentityOverrides(TypedDict, total=False):
+    unit_root: Path
+    env_path: Path
+
+
 def _component_identities(
     root: Path,
     components: list[str],
-    overrides: dict[str, Path],
+    overrides: _IdentityOverrides,
 ) -> list[str]:
     if not os.path.isdir(root):
         raise ManifestError("installed root is unavailable")
@@ -1348,7 +1354,7 @@ def _component_identities(
 
     selections = {component: evidence(component) for component in components}
     proven = [name for name, selection in selections.items() if not isinstance(selection, str)]
-    scan_overrides = dict(overrides)
+    scan_overrides = overrides.copy()
     if (
         unit_root.parts[-3:] == ("etc", "systemd", "system")
         and unit_root.parents[2] != Path("/")
@@ -1427,7 +1433,7 @@ def _identity_lines(
         seen.add(component)
     if layout == "payload-identities":
         return _payload_identities(root, components)
-    overrides: dict[str, Path] = {}
+    overrides: _IdentityOverrides = {}
     if unit_root is not None:
         overrides["unit_root"] = unit_root
     if env_path is not None:

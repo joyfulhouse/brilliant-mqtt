@@ -216,7 +216,8 @@ async def _wait_for_bus_commands(bus: FakeBus, count: int) -> None:
     populated once that task runs. Assertions on ``bus.commands`` must wait for
     it rather than assuming it completed synchronously with ``mqtt.inject``.
     """
-    for _ in range(200):
+    # The durable command claim can wait on filesystem I/O in a worker.
+    for _ in range(5000):
         if len(bus.commands) >= count:
             return
         await asyncio.sleep(0.001)

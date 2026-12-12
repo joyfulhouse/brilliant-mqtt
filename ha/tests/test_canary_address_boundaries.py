@@ -26,6 +26,7 @@ from custom_components.brilliant_mqtt.canary_actions import (
 from custom_components.brilliant_mqtt.const import CONF_HOST, DOMAIN
 from custom_components.brilliant_mqtt.entry_data import FleetPanelStore
 from custom_components.brilliant_mqtt.manager import PanelManager
+from custom_components.brilliant_mqtt.mutation_fence import MutationFence
 from custom_components.brilliant_mqtt.panel_provisioner import (
     PanelProvisioningError,
     TransactionLookup,
@@ -1232,12 +1233,13 @@ async def test_revoke_upload_after_preparation(
     _patch_connect(monkeypatch, conn)
     opened = False
 
-    async def prepare() -> _FakeSFTP:
+    async def prepare(_fence: MutationFence, connection: _SftpConnection) -> _FakeSFTP:
         nonlocal opened
+        assert connection is conn
         opened = True
-        return sftp
+        return await connection.start_sftp_client()
 
-    monkeypatch.setattr(conn, "start_sftp_client", prepare)
+    monkeypatch.setattr(MutationFence, "open_sftp", prepare)
 
     async def authorize() -> None:
         if opened and (cut == "channel" or sftp.modes):
