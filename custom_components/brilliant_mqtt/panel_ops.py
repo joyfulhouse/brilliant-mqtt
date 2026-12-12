@@ -106,6 +106,8 @@ class PanelOpError(RuntimeError):
 
     exit_status: int | None
     stderr: str
+    # Set by a shell guard (not a command) whose code must reach the operator.
+    authoritative: bool = False
 
     def __init__(
         self,
@@ -977,6 +979,10 @@ async def _provisioning_run(
             result = await shell.run(command)
     except asyncio.CancelledError:
         raise
+    except PanelOpError as error:
+        if error.authoritative:
+            raise
+        failed = True
     except Exception:
         failed = True
     if failed or result is None or result.exit_status != 0:

@@ -1922,11 +1922,14 @@ class PanelManager:
             await intent.verify_checkpoint()
             await intent.check_candidate(str(_payload_dir()))
             journal = ProvisioningJournal(self.hass)
-            if await journal.async_load() is not None or any(
+            # The same refusals, and codes, as the managed update's own entry checks.
+            if await journal.async_load() is not None:
+                raise PanelOpError("provisioning_recovery_required")
+            if any(
                 item.record.panel_request.public_key == pin
                 for item in await journal.async_retained_records()
             ):
-                raise PanelOpError("provisioning_recovery_required")
+                raise PanelOpError("baseline_retained_finalize_first")
             if (
                 not admission.active
                 or shell.pinned_host_key() != pin
@@ -1952,7 +1955,8 @@ class PanelManager:
                 await verify()
                 self.update_status.pop("error", None)
                 return result
-            return failed
+            # Keep the fresh window's own verdict, e.g. exit 45 restart evidence.
+            return result if result.exit_status != 0 else RunResult(-1, "", "", True)
 
     async def _async_retry_archive(
         self,
