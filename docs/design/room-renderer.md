@@ -30,6 +30,67 @@ The fixture is `ha/tests/fixtures/kiosk_renderer_hall.json`. The host must
 confirm the expected panel independently of that file. Changing or replacing
 the physical panel requires rechecking the binding, not just matching a slug.
 
+## Supervised loopback
+
+On a Linux development host with the Chromium headless shell installed as
+above, exercise the whole display stream without an HA account or a panel:
+
+```sh
+PYTHONPATH=src uv run --no-project --python 3.13 --with playwright==1.66.0 --with pillow==13.0.0 python -m tools.kiosk_loopback
+```
+
+This starts a disposable Chromium child, the integration's `RoomRelay` and
+`OfficeDisplay` with three anonymous memory pages and a synthetic event pipe.
+It checks that a touch is ignored during simulated probation, that a committed
+tap changes pixels and that a corner hold returns locally and releases the
+descriptors. Expect `probation=blocked tap=verified local_return=verified
+released=verified`. Frame counts vary. This test uses synthetic stock evidence;
+it does not run a physical takeover or prove that firmware restoration works.
+
+`tools.kiosk_host.RoomHost` owns one child for one exact `RoomBinding`. A
+trusted provider must independently authorize that binding before constructing
+the host. The assignment, boot, transaction, generation, release and hardware
+identity all have to match. The producer never accepts a browser origin or a
+channel supplied by a dashboard. `prepare()` may be called before admission
+for attended browser setup on the trusted machine (120 seconds); otherwise
+`open` has a 25-second readiness budget. The host renders a private preflight
+image and discards it. No pixels leave the worker before the relay has both
+streams, rechecks consent and calls `start`. The first draw must complete in
+three seconds and the relay must receive its acknowledgement in four.
+
+The host checks the assigned view before and after capture and before input.
+Closing the stream, revoking the grant or losing the browser ends this one
+worker. The parent must close the host and await `wait_closed()` at shutdown.
+An interrupted start is not a grant to launch a replacement. See the
+[room handoff contract](plugin-metadata-contract.md#private-room-handoff)
+and the independent [stock recovery requirements](kiosk-launcher.md).
+
+### Office readiness checklist
+
+1. **Allowed without a display handoff:** compare sanitized ABI and unit
+   records with both offline launcher images. `abi_match: true` must still
+   report `eligible: false`. Keep the stock UI running. A separately authorized
+   trusted office run may use anonymous memory and synthetic input to measure
+   frame timing, exit, resource use and non-interference. Never infer stock
+   restoration from a process that did not stop stock.
+2. **Missing software:** no live firmware profile, descriptor broker, real
+   rescue guard or authenticated cross-host relay provider ships. The memory
+   profile rejects physical devices. Browser preparation cannot authenticate
+   the panel. Operator consent alone does not supply these implementations.
+3. **Before requesting physical approval:** provide an on-site repair owner,
+   a tested independent recovery path, a maintenance window, separate verified
+   runtime pins, actual stock inventory and rollback evidence. Qualify exclusive
+   display and touch leases, device denial and writer shutdown, offline wired
+   controls, service restart policy, resource headroom and OTA recovery. Keep
+   the core bus intact. Any unknown or failed proof blocks the handoff.
+4. **Before sharing a view:** select the single approved room and hardware
+   identity, dedicated least-privilege account and isolated renderer host.
+   Supply private, authenticated transport to both ends. Verify the explicit
+   view, pins and current-generation recovery ownership before each consent.
+   No browser credentials, account state or user input belong in telemetry.
+
+## Standalone renderer
+
 `tools.kiosk_renderer` accepts this file with `--assignment`, the expected
 `--panel` and a connected private Unix stream `--fd`. `--demo` renders only
 the synthetic page. `--origin` is for an attended, trusted desktop preview
