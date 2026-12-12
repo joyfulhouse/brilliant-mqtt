@@ -123,6 +123,36 @@ def _audit(harness: _Harness) -> list[dict[str, object]]:
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+async def test_blocked_after_suspect_reports_prior_failures_without_counting_drop(
+    tmp_path: Path,
+) -> None:
+    harness = _Harness(tmp_path)
+    bridge, _, _ = await harness.session(execution_scene=_POISON_SCENE)
+    await _failures_reach(harness, 1)
+    await bridge.async_shutdown()
+
+    bridge, _, _ = await harness.session(healthy=False)
+    await _until(lambda: harness.quarantine().blocked is not None, "blocked marker")
+    await bridge.async_shutdown()
+
+    bridge, _, mqtt = await harness.session("hold")
+    try:
+        await _offered(mqtt)
+        assert _last_status(mqtt, "scene")["reason"] == "outbox_blocked"
+        details = harness.diagnostics.meta()["outbox"]
+        assert isinstance(details, dict)
+        assert details["state"] == "blocked"
+        assert details["failure_count"] == 1
+        status, output = _run(harness, tmp_path, "list")
+        assert status == 0
+        assert output.splitlines()[1].split("\t")[4:6] == ["blocked", "1"]
+        mqtt.release_hold.set()
+        await _until(lambda: harness.quarantine() == oq.QuarantineState(), "evidence cleared")
+        await _until(lambda: _last_status(mqtt, "scene")["available"] is True, "status cleared")
+    finally:
+        await bridge.async_shutdown()
+
+
 async def test_list_shows_key_kind_size_hash_and_status_without_payloads(
     tmp_path: Path,
 ) -> None:

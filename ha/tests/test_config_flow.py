@@ -6132,6 +6132,51 @@ async def _restored_ownerless_record(hass: HomeAssistant) -> RetainedRollback:
     return RetainedRollback(record, "restored", "a" * 32)
 
 
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        (asyncssh.HostKeyNotVerifiable("changed"), "host_key_changed"),
+        (asyncssh.PermissionDenied("denied"), "panel_authentication_failed"),
+        (OSError("unreachable"), "cannot_connect"),
+        (PanelCompatibilityError("firmware_unknown"), "firmware_unknown"),
+        (RuntimeError("unknown"), "inspection_failed"),
+    ],
+)
+async def test_aarch64_reinspection_failure_requires_fresh_connection_and_consent(
+    hass: HomeAssistant, failure: Exception, code: str
+) -> None:
+    entry = _fleet_entry(hass)
+    manager = hass.config_entries.subentries
+    form = await manager.async_init(
+        (entry.entry_id, SUBENTRY_TYPE_PANEL), context={"source": "user"}
+    )
+    flow_id = form["flow_id"]
+    identity = _identity()
+    refused = PanelCompatibilityError("unsupported_architecture", architecture="aarch64")
+    with (
+        patch.object(flow_gateway, "async_fetch_host_identity", return_value=identity),
+        patch.object(
+            flow_gateway, "_async_inspect_candidate", side_effect=[refused, failure, refused]
+        ) as inspect,
+        patch.object(flow_gateway, "_get_panel_provisioner") as factory,
+    ):
+        opt_in = await manager.async_configure(flow_id, _PANEL_INPUT)
+        assert opt_in["step_id"] == "experimental_aarch64"
+        result = await manager.async_configure(flow_id, {CONF_ALLOW_AARCH64: True})
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "panel_connect"
+        assert result["errors"] == {"base": code}
+        assert _ROOT_PASSWORD not in repr(result)
+        handler = cast(config_flow.PanelSubentryFlow, manager._progress[flow_id])
+        assert handler._panel_root_password is None
+        assert handler._idle_unsub is not None
+        retry = await manager.async_configure(flow_id, _PANEL_INPUT)
+        assert retry["step_id"] == "experimental_aarch64"
+        assert _schema_defaults(retry)[CONF_ALLOW_AARCH64] is False
+        assert inspect.await_count == 3
+        factory.assert_not_called()
+
+
 @pytest.mark.parametrize("candidate_kind", ["journal", "restored", "unactivated"])
 async def test_aarch64_ownerless_recovery_preserves_candidate_and_requires_both_consents(
     hass: HomeAssistant,
@@ -6311,8 +6356,12 @@ async def test_unactivated_armed_baseline_requires_explicit_discard(
     provisioner.async_discard_unactivated_ownerless_baseline.assert_awaited_once()
 
 
+@pytest.mark.parametrize("probe_error", [None, "snapshot_probe_failed", "service_crash_looping"])
 async def test_v0122_persisted_armed_baseline_can_be_discarded_then_panel_readded(
-    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    probe_error: str | None,
 ) -> None:
     from custom_components.brilliant_mqtt.provisioning_journal import JOURNAL_STORAGE_KEY
     from tests.test_panel_ops import _absent_snapshot
@@ -6378,6 +6427,35 @@ async def test_v0122_persisted_armed_baseline_can_be_discarded_then_panel_readde
         assert discard["step_id"] == "panel_discard_unactivated"
         assert discard["errors"] == {}
         baseline_action.assert_not_awaited()
+        if probe_error is not None:
+            live_snapshot.side_effect = panel_ops.PanelOpError(probe_error, stderr=fresh_password)
+            refused = await hass.config_entries.subentries.async_configure(
+                form["flow_id"], {"confirm_discard": True}
+            )
+            assert refused["step_id"] == "panel_connect"
+            assert refused["errors"] == {"base": "unactivated_baseline_not_proven"}
+            placeholders = refused["description_placeholders"]
+            assert isinstance(placeholders, Mapping)
+            assert placeholders["storage_detail"] == (
+                f" Verification reported: panel proof failed: {probe_error}"
+            )
+            assert fresh_password not in repr(refused)
+            assert await ProvisioningJournal(hass).async_retained_records() == (retained,)
+            assert await journal.async_load() is None
+            baseline_action.assert_not_awaited()
+            candidate_probe.assert_not_awaited()
+            assert not shell.connected
+
+            live_snapshot.reset_mock(side_effect=True)
+            shell_factory.reset_mock()
+            fresh_password = "SECRET-retry-password"
+            retry = await hass.config_entries.subentries.async_configure(
+                form["flow_id"],
+                {CONF_HOST: retained.record.panel_request.host, CONF_ROOT_PASSWORD: fresh_password},
+            )
+            assert retry["step_id"] == "panel_discard_unactivated"
+            live_snapshot.assert_not_awaited()
+            baseline_action.assert_not_awaited()
         confirm = await hass.config_entries.subentries.async_configure(
             form["flow_id"], {"confirm_discard": True}
         )

@@ -45,6 +45,7 @@ from .const import (
 )
 from .entry_data import FleetConfig
 from .errors import OperationError, OperationStage
+from .incumbent_health import async_rehearse
 from .panel_health import PanelHealthError, PanelHealthEvidence
 from .panel_inspection import (
     PANEL_TOOLCHAIN_CAPABILITIES,
@@ -1313,6 +1314,14 @@ class PanelProvisioner:
         ):
             raise PanelProvisioningError("baseline_retained_finalize_first")
         snapshot = await self._operations.snapshot_panel(shell)
+        snapshot = await async_rehearse(
+            shell,
+            snapshot,
+            request.fingerprint,
+            request.slug,
+            self._health_observer_factory,
+            self._health_timeout,
+        )
         snapshot = await self._operations.capture_baseline(shell, snapshot)
         if snapshot.baseline is None:
             raise PanelProvisioningError("baseline_incomplete")
@@ -1505,6 +1514,14 @@ class PanelProvisioner:
         state.failure_code = "snapshot_failed"
         state.failure_stage = "snapshot"
         state.snapshot = await self._operations.snapshot_panel(state.shell)
+        state.snapshot = await async_rehearse(
+            state.shell,
+            state.snapshot,
+            identity.fingerprint,
+            request.slug,
+            self._health_observer_factory,
+            self._health_timeout,
+        )
         state.snapshot = await self._operations.capture_baseline(state.shell, state.snapshot)
         if state.snapshot.baseline is None:
             raise PanelProvisioningError("snapshot_failed")

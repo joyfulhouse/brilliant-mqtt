@@ -583,8 +583,48 @@ def test_unrecordable_failed_attempt_keeps_its_evidence(
     assert bus_failure_age(str(phase), now=250.0, observer=BusFailureObserver()) == 150.0
 
 
-def test_refused_revocation_truncate_stays_best_effort(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("transition", ["success", "rate-limited", "pre_bus"])
+def test_failed_truncate_invalidates_version_before_unlock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, transition: str
+) -> None:
+    phase = tmp_path / "bus-phase"
+    assert write_phase(str(phase), "bus", monotonic_clock=lambda: 100.0)
+    original = phase.read_bytes()
+    _deny_path_writes(monkeypatch, rewrite=True)
+    real_pwrite = os.pwrite
+
+    def refuse_truncate(fd: int, length: int) -> None:
+        raise OSError(errno.EPERM, "truncate denied")
+
+    def overwrite(fd: int, data: bytes, offset: int) -> int:
+        with phase.open("rb") as probe, pytest.raises(BlockingIOError):
+            fcntl.flock(probe.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return real_pwrite(fd, data, offset)
+
+    monkeypatch.setattr(os, "ftruncate", refuse_truncate)
+    monkeypatch.setattr(os, "pwrite", overwrite)
+    if transition == "rate-limited":
+        assert not write_phase(str(phase), "bus", monotonic_clock=lambda: 199.0)
+        assert phase.read_bytes() == original
+    if transition == "pre_bus":
+        assert not write_phase(str(phase), "pre_bus", monotonic_clock=lambda: 200.0)
+    else:
+        assert not write_phase(
+            str(phase), "bus", bus_read_succeeded=True, monotonic_clock=lambda: 200.0
+        )
+    assert str(phase) not in heartbeat._phase_leases
+    assert phase.read_bytes() == b"!" + original[1:]
+    assert heartbeat.read_phase_record(str(phase)) is None
+    _simulate_writer_death(monkeypatch, phase)
+    assert bus_failure_age(str(phase), now=250.0, observer=BusFailureObserver()) is None
+
+
+@pytest.mark.parametrize("zero_write", [False, True])
+def test_refused_revocation_stays_best_effort(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    zero_write: bool,
 ) -> None:
     phase = tmp_path / "bus-phase"
     assert write_phase(str(phase), "bus", monotonic_clock=lambda: 100.0)
@@ -595,6 +635,13 @@ def test_refused_revocation_truncate_stays_best_effort(
         raise OSError(errno.EPERM, "append-only inode")
 
     monkeypatch.setattr("brilliant_mqtt.heartbeat.os.ftruncate", _refused)
+
+    def refuse_overwrite(fd: int, data: bytes, offset: int) -> int:
+        if zero_write:
+            return 0
+        raise OSError(errno.EROFS, "read-only filesystem")
+
+    monkeypatch.setattr(os, "pwrite", refuse_overwrite)
     with caplog.at_level(logging.WARNING, logger="brilliant_mqtt.heartbeat"):
         assert not write_phase(
             str(phase), "bus", bus_read_succeeded=True, monotonic_clock=lambda: 200.0

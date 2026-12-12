@@ -34,7 +34,7 @@ _PERIPHERAL_TYPE_MAP: dict[int, DeviceKind] = {
     40: DeviceKind.SWITCH,  # OUTLET
     5: DeviceKind.BINARY_SENSOR,  # MOTION_SENSOR
     80: DeviceKind.SENSOR,  # CLIMATE_SENSOR
-    46: DeviceKind.ALWAYS_ON,  # ALWAYS_ON (power monitoring only — no light/switch)
+    46: DeviceKind.ALWAYS_ON,  # ALWAYS_ON (monitoring by default, see normalize_peripheral)
     22: DeviceKind.HARDWARE,  # HARDWARE (panel diagnostics + controls)
     12: DeviceKind.UI,  # UI (presence / child-lock / identify)
     29: DeviceKind.WIFI,  # WIFI (connectivity diagnostics)
@@ -144,7 +144,11 @@ class BrilliantDevice:
 
     @property
     def is_dimmable(self) -> bool:
-        """True iff an "intensity" variable is present."""
+        """Mesh relays can retain intensity even when dimming is disabled."""
+        if self.device_id == "ble_mesh":
+            dimmable = self.variables.get("dimmable")
+            if self.peripheral_type == 46 or (dimmable is not None and dimmable.value == "0"):
+                return False
         return "intensity" in self.variables
 
     @property

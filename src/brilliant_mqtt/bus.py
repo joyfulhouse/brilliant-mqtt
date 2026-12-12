@@ -363,7 +363,8 @@ def normalize_peripheral(
     both the direct reads (``get_all``/``get_peripheral``) and delivery.
 
     Mapping rules (poc-findings §4/§6):
-    - ``kind`` from :func:`kind_for_peripheral_type`.
+    - ``kind`` from :func:`kind_for_peripheral_type`, with an instance-level
+      check for switchable BLE mesh loads.
     - ``name`` from the ``display_name`` variable's value when present and
       non-empty, else the raw peripheral ``name``, else ``peripheral_id``.
     - ``variables`` is a dict of
@@ -400,6 +401,13 @@ def normalize_peripheral(
             externally_settable=bool(raw_var.externally_settable),
             timestamp_ms=timestamp_ms,
         )
+
+    # ALWAYS_ON is a valid native mesh switch type. Require positive control
+    # evidence on the load itself, never infer it from motion or a slider binding.
+    if device_id == "ble_mesh" and kind is DeviceKind.ALWAYS_ON:
+        on = variables.get("on")
+        if on is not None and on.externally_settable and on.value in ("0", "1"):
+            kind = DeviceKind.SWITCH
 
     name = _resolve_name(variables, raw, peripheral_id)
 

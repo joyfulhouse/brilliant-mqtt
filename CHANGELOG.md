@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-11
+
+The integration and agent both use version 0.14.0 at release ordinal 9. Voice remains
+at 0.1.1. Check automations reading slider mode before updating. The published
+value for a continuous virtual dimmer changes from `virtual` to `virtual_dimmer`.
+Both values remain valid in commands and configuration.
+
+### Added
+
+- Added stepped and spring-back slider modes and gesture feedback (#246).
+- After a verified panel address change, use the explicit named finalize or
+  rollback action for a retained baseline. Interrupted manual actions stay
+  manual. See [canary rollback](docs/canary-rollback.md) for recovery (#259).
+- Added offline component bundle inspection and default-off pilot rehearsal.
+
+### Reliability
+
+- Mesh command readiness now waits for current subscriptions after reconnect.
+  Capacity overflow and uncertain inventory suspend new mesh writes.
+- Improved re-add and experimental aarch64 consent errors, blocked outbox
+  reporting, and watchdog recovery when a marker cannot be truncated.
+
+
 ### Fixed
 
 - A mesh light or switch write that takes longer than the 5 second bus
@@ -26,7 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   response received!" timeout is still contradicted on the next poll. The
   peer churn that makes these writes slow is native firmware behaviour and
   is not changed here.
-
 
 ## [0.13.1] - 2026-12-11
 

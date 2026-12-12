@@ -61,7 +61,7 @@ async def slider(
     try:
         await controller.start()
         state = controller.state_for("mesh_slider")
-        assert state.binding_ready and state.mode.value == "virtual"
+        assert state.binding_ready and state.mode.value == "virtual_dimmer"
         assert rig.harness.write_starts == ["ble_mesh"]
         yield controller, config
     finally:
@@ -97,11 +97,11 @@ async def test_refused_mode_preserves_readiness_until_fresh_request(
     await command
     await rig.bridge.reconcile()
     await controller.reconcile_mesh_bindings()
-    assert state.mode.value == "virtual" and rig.harness.write_starts == ["ble_mesh"]
+    assert state.mode.value == "virtual_dimmer" and rig.harness.write_starts == ["ble_mesh"]
     assert state.binding_ready
     assert not state.mesh_deferred
     assert config.variables["slider_config"].value == original
-    _assert_published(rig, offset, "virtual")
+    _assert_published(rig, offset, "virtual_dimmer")
     await controller.reconcile_mesh_bindings()
     assert rig.harness.write_starts == ["ble_mesh"]
     offset = len(rig.mqtt.published)

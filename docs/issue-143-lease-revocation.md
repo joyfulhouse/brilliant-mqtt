@@ -96,11 +96,13 @@ retry) truncates its marker only once path-based writes (atomic replacement,
 in-place rewrite, and unlink) have failed. Normally it tries all of them in
 that call. Within the retry interval after a failed write, a rate-limited
 recovery does not retry them. Either way it calls `ftruncate(fd, 0)` on the
-leased descriptor while still holding the exclusive `flock`, and then
-releases the lease. The watchdog therefore never sees the stale attempt
-unleased: it sees either the leased record or an empty marker, which parses as
-no evidence. This holds after writer death and across watchdog restarts, so it
-does not depend on sampling.
+leased descriptor while still holding the exclusive `flock`. If truncation
+fails, the writer tries `pwrite(fd, b"!", 0)` before releasing the lease.
+An existing byte can sometimes be overwritten even when resizing fails.
+Changing the first byte invalidates the version token for both the watchdog
+and a successor bridge inheriting failure history. Either successful operation
+rejects the stale attempt after writer death and across watchdog restarts,
+even when the watchdog missed the release.
 
 Revocation runs on these paths:
 
@@ -120,9 +122,8 @@ this process leaves bus attribution. With fully broken storage, a later
 `pre_bus` in the same process truncates its own earlier failed-attempt record.
 That is the safe direction: the process is alive and has moved on, so the
 record no longer describes a crash.
-If the kernel refuses the truncate, the writer logs one warning and keeps the
-earlier best-effort behaviour: it releases the lease with the stale bytes in
-place.
+If both operations fail, including a zero-byte overwrite, the writer logs one
+warning and releases the lease with potentially stale bytes in place.
 
 The lease stream is opened unbuffered and binary (`io.FileIO`). With no
 userspace buffer, no stale bytes can be flushed into the inode after a truncate
@@ -145,8 +146,9 @@ persistent storage, since tmpfs supports the immutable flag only from Linux
 
 The remaining cases are:
 
-- The kernel refuses `ftruncate` on an open writable descriptor, for example
-  an append-only or immutable inode on persistent storage, or an LSM policy.
+- The kernel refuses both `ftruncate` and the one-byte overwrite on an open
+  writable descriptor. Examples include an immutable inode or a read-only
+  mount that becomes writable again before the watchdog samples it.
 - The writer dies in the few syscalls between a successful read and the
   truncate.
 - Sampling gaps. If no revocation was needed or possible, the watchdog's
@@ -169,20 +171,20 @@ watchdog restarts.
 ## Regression evidence
 
 `tests/test_bus_wd_health.py` includes synchronized child processes using real
-Linux `/proc` identity and `flock`. The read-only writer test is parametrized
-on an inode that accepts `ftruncate` versus one that refuses it. With a
-writable inode, the recovered variant empties its marker, so both the existing
-observer and a newly started one reject it after exit. With a refused
-truncate, the recovered variant keeps identical old marker bytes: the existing
+Linux `/proc` identity and `flock`. The writer test covers a successful
+truncate, a refused truncate with a successful one-byte overwrite, and
+refusal of both operations. In the first two cases both the existing observer
+and a newly started one reject the recovered writer's marker after exit.
+When both fail, the recovered variant keeps identical old marker bytes. The existing
 observer keeps it revoked after process exit, while a new observer
 demonstrates the remaining restart ambiguity. The failed-attempt variant keeps
-its evidence in both. Other watchdog tests cover the descriptor-based read-only
+its evidence in all three cases. Other watchdog tests cover the descriptor-based read-only
 and unknown storage gate, pathname and symlink swaps before PID checks,
 read-only/unknown-to-writable remounts with intervening gaps and record copies,
 live leased writers on read-only or unknown storage, replacement-inode and
 first-unleased samples, fresh leased rearming, fresh writable-storage crashes,
 and the unsampled native-crash ambiguity. A synchronized child also recovers
-after a live RO/unknown sample while rewrite, unlink, and truncate all fail,
+after a live RO/unknown sample while rewrite, unlink, truncate, and overwrite all fail,
 then exits before the next poll. The same observer rejects its stale dead
 record on writable storage. Controls distinguish unchanged live writable
 samples, fresh unsafe live records, changed records first seen dead, and fresh

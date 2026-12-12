@@ -188,28 +188,30 @@ def read_phase_record(path: str) -> PhaseRecord | None:
         return None
 
 
-def _truncate_phase_marker(path: str, fd: int) -> bool:
-    """Empty the leased marker inode through its descriptor.
-
-    Called while the exclusive lease is still held, so the watchdog never
-    sees the stale attempt unleased. A refusal keeps the old best-effort
-    behaviour: the lease is still released with the stale bytes in place.
-    """
+def _revoke_phase_marker(path: str, fd: int) -> None:
+    """Invalidate the leased inode before dropping its exclusive lock."""
     try:
         os.ftruncate(fd, 0)
-    except OSError as error:
+    except OSError as truncate_error:
+        # A size change can fail even when overwriting existing bytes works.
+        # Break the version token for both the watchdog and the next bridge.
+        try:
+            if os.pwrite(fd, b"!", 0) == 1:
+                return
+            reason = "zero-byte write"
+        except OSError as write_error:
+            reason = str(write_error)
         logger.warning(
-            "bus phase marker revocation refused for %s: %s; stale marker remains "
-            "but its live-writer lease is released",
+            "bus phase marker revocation refused for %s (truncate: %s, overwrite: %s); "
+            "stale marker may remain after lease release",
             path,
-            error,
+            truncate_error,
+            reason,
         )
-        return False
-    return True
 
 
 def _release_phase_lease(path: str, *, revoke: bool = False) -> None:
-    """Drop the marker lease; with *revoke*, empty the leased inode first.
+    """Drop the marker lease, optionally invalidating the leased inode first.
 
     Revocation only runs on leave-attribution paths (a successful read or a
     ``pre_bus`` transition) once path-based writes (atomic replace, in-place
@@ -226,7 +228,7 @@ def _release_phase_lease(path: str, *, revoke: bool = False) -> None:
         except ValueError:
             logger.debug("bus phase lease for %s already closed; nothing to revoke", path)
         else:
-            _truncate_phase_marker(path, fd)
+            _revoke_phase_marker(path, fd)
     try:
         lease.stream.close()
     except OSError:

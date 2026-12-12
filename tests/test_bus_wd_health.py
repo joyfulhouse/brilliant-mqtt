@@ -594,10 +594,10 @@ def test_first_unleased_observation_does_not_prove_a_lease_release(
 
 
 @_requires_linux_proc
-@pytest.mark.parametrize("truncate_refused", [False, True])
+@pytest.mark.parametrize("revocation", ["truncate", "overwrite", "refused"])
 @pytest.mark.parametrize("recovered", [False, True])
 def test_readonly_writer_release_sample_distinguishes_recovery_from_crashloop(
-    tmp_path: Path, recovered: bool, truncate_refused: bool
+    tmp_path: Path, recovered: bool, revocation: str
 ) -> None:
     phase = tmp_path / "bus-phase"
     observer = health_mod.BusFailureObserver()
@@ -606,7 +606,7 @@ import sys
 from brilliant_mqtt import heartbeat
 path = sys.argv[1]
 recovered = sys.argv[2] == "True"
-truncate_refused = sys.argv[3] == "True"
+revocation = sys.argv[3]
 for now in range(100, 1901, 300):
     assert heartbeat.write_phase(path, "bus", monotonic_clock=lambda: float(now))
 print("leased", flush=True)
@@ -616,8 +616,10 @@ def readonly(*args, **kwargs):
 heartbeat._atomic_write = readonly
 heartbeat._rewrite_phase_lease = lambda path, text: False
 heartbeat.os.unlink = readonly
-if truncate_refused:
+if revocation != "truncate":
     heartbeat.os.ftruncate = readonly
+if revocation == "refused":
+    heartbeat.os.pwrite = readonly
 assert not heartbeat.write_phase(
     path, "bus", bus_read_succeeded=recovered, monotonic_clock=lambda: 1901.0
 )
@@ -625,7 +627,7 @@ print("failed-write", flush=True)
 input()
 """
     with subprocess.Popen(
-        [sys.executable, "-c", writer, str(phase), str(recovered), str(truncate_refused)],
+        [sys.executable, "-c", writer, str(phase), str(recovered), revocation],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -639,10 +641,11 @@ input()
             process.stdin.write("recover\n")
             process.stdin.flush()
             assert process.stdout.readline().strip() == "failed-write"
-            # A recovered writer revokes through its lease descriptor unless the
-            # kernel refuses ftruncate on that inode.
-            revoked = recovered and not truncate_refused
-            assert phase.read_bytes() == (b"" if revoked else original)
+            revoked = recovered and revocation != "refused"
+            if revoked:
+                assert heartbeat.read_phase_record(str(phase)) is None
+            else:
+                assert phase.read_bytes() == original
             age = bus_failure_age(str(phase), now=1901.0, observer=observer)
             assert age == (None if recovered else 1801.0)
             process.stdin.write("exit\n")
@@ -660,8 +663,7 @@ input()
                 )
                 is not recovered
             )
-            # A restarted observer has lost in-memory revocation evidence; only
-            # an emptied marker still rejects the recovered writer's attempt.
+            # A restarted observer can only see revocation on the inode.
             assert bus_failure_age(
                 str(phase), now=1902.0, observer=health_mod.BusFailureObserver()
             ) == (None if revoked else 1802.0)
@@ -987,6 +989,7 @@ heartbeat._atomic_write = readonly
 heartbeat._rewrite_phase_lease = lambda path, text: False
 heartbeat.os.unlink = readonly
 heartbeat.os.ftruncate = readonly
+heartbeat.os.pwrite = readonly
 assert not heartbeat.write_phase(
     path, "bus", bus_read_succeeded=True, monotonic_clock=lambda: 1899.5
 )

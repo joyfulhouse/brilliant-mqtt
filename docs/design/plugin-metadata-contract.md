@@ -1,6 +1,6 @@
 # Plugin metadata contract, version 1
 
-This is Phase 2 slice 1 of [the component-plugin design](component-plugins.md)
+This covers the first two offline slices of Phase 2 of [the component-plugin design](component-plugins.md)
 ([#283](https://github.com/joyfulhouse/brilliant-mqtt/issues/283)). It supplies
 pure metadata checks in `plugin_manifest.py` and `plugin_catalog.py`, plus an
 internal integration option, `plugins_enabled`, which defaults to `false` and
@@ -25,10 +25,9 @@ in this first contract.
 Artifact SHA-256 values are 64 lowercase hex characters. URLs require HTTPS,
 no user information or fragment, and an exact reviewed scheme/host/port origin
 for artifacts. Limits are 64 MiB compressed bytes, 256 MiB expanded bytes and
-4,096 files, all positive integers. These are metadata ceilings, not an
-extractor implementation. Entrypoints are canonical relative paths without
-parent traversal, backslashes or command arguments. A later staging boundary
-must prove the named entry is a regular file in the verified inventory.
+4,096 files, all positive integers. Entrypoints are canonical relative paths
+without parent traversal, backslashes or command arguments. Offline staging
+requires the entrypoint to be a regular file in the verified inventory.
 Origin comparisons use scheme, host and effective port tuples, preserving
 bracketed IPv6 URL syntax and treating implicit HTTPS port 443 as explicit 443.
 An origin grant cannot contain a path other than `/`, or a query.
@@ -114,8 +113,36 @@ matching any revocation is refused. The supplied digest-to-manifest-byte map
 must match the catalog exactly. Semantically equivalent JSON with different
 whitespace does not match a pin. `verify_artifact_bytes` compares exact bytes
 and SHA-256 with the authenticated manifest's artifact descriptor. It performs
-no I/O. Future download, cache and staging paths must call identity checks at
-each boundary and add their own streaming/extraction bounds.
+no I/O. Future download and cache readers must bound input while reading and
+repeat identity checks at each boundary.
+
+## Offline staging
+
+`plugin_staging.stage_plugin` is an isolated inspection helper with no runtime
+callers. It takes a catalog-validated manifest and an ordered inventory
+reviewed with the integration. Never derive this inventory from the incoming
+archive. Each `ReviewedFile` specifies path, byte count, SHA-256 and mode.
+No inventory or real release ships. The v1 JSON schemas stay unchanged.
+
+This offline profile treats the bundle as a detached manifest plus a gzip
+compressed tar payload. The detached bytes must exactly match the reviewed
+manifest. Keeping them outside the payload avoids having the manifest hash
+an archive containing its own digest. Every call checks the payload size
+and digest before decompression, including when reusing cached bytes.
+
+Only canonical USTAR regular files in inventory order are accepted. Use
+Python `tarfile.TarInfo(path)` defaults with only size and mode set, zero
+padding and the standard 10,240-byte record boundary. The entrypoint mode
+is 0755 and all others are 0644. Directories are implicit. Paths use the
+entrypoint grammar with at most eight components and 100 ASCII bytes total.
+The reviewed counts and sizes bound the entire extraction, including exact
+header and padding lengths. No archive-supplied names or modes are applied.
+
+Callers supply a trusted local scratch parent. Only a complete, verified
+tree is yielded, inside a private temporary directory with files set to
+0400. Context exit removes it, including on ordinary exceptions. Abrupt
+process death, durable recovery, disk reserve admission, downloads and
+panel staging remain outside this offline helper. Nothing is executed.
 
 ## Protected-core guard
 

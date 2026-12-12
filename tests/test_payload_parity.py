@@ -30,7 +30,7 @@ PAYLOAD_WORKFLOWS = (
 )
 PAYLOAD_RELATIVE_PATH = Path("custom_components/brilliant_mqtt/agent_payload")
 PAYLOAD_VERSION_FILE = REPOSITORY_ROOT / PAYLOAD_RELATIVE_PATH / "VERSION"
-EXPECTED_PAYLOAD_VERSION = "0.12.1"
+EXPECTED_PAYLOAD_VERSION = "0.14.0"
 RELEASE_SERVICE_TEMPLATES = (
     "brilliant-mqtt-release.service",
     "brilliant-wifi-watchdog-release.service",
@@ -123,7 +123,7 @@ def test_release_tag_guard_preserves_voice_asset_url(tag_template: str, accepted
     manifest = json.loads(
         (REPOSITORY_ROOT / "custom_components/brilliant_mqtt/manifest.json").read_text()
     )
-    assert manifest["version"] == "0.13.1"
+    assert manifest["version"] == EXPECTED_PAYLOAD_VERSION
     tag = tag_template.format(version=manifest["version"])
     result = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", commands],

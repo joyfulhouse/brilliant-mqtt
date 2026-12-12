@@ -1102,11 +1102,18 @@ class _RecoveryRig:
         self.bus = _ConfigurableFakeBus([self.face])
         self.mqtt = FakeMqtt()
 
-    def controller(self, *pairs: tuple[str, int]) -> VirtualSliderController:
+    def controller(
+        self, *pairs: tuple[str, int], default_mode: str = "virtual"
+    ) -> VirtualSliderController:
         specs = parse_virtual_slider_specs(
             json.dumps(
                 [
-                    {"slider_id": sid, "slider_index": index, "load_peripheral_id": "fallback"}
+                    {
+                        "slider_id": sid,
+                        "slider_index": index,
+                        "load_peripheral_id": "fallback",
+                        "default_mode": default_mode,
+                    }
                     for sid, index in pairs
                 ]
             ),
@@ -1121,6 +1128,29 @@ class _RecoveryRig:
         await ctrl.start()
         await ctrl.shutdown()
         return ctrl
+
+
+@pytest.mark.parametrize("mode", list(SliderMode))
+async def test_rollback_compatible_modes_with_missing_slider_backup(
+    tmp_path: Path, mode: SliderMode
+) -> None:
+    rig = _RecoveryRig(tmp_path / "state.json")
+    del rig.face.variables["slider_config:1"]
+    pairs = (("A", 0), ("B", 1))
+    ctrl = rig.controller(*pairs, default_mode=mode.value)
+    await ctrl.start()
+    await ctrl.shutdown()
+
+    data = json.loads(rig.path.read_text())
+    assert data["A"]["original_slider_config"] == REAL_PANEL_SLIDER_CONFIG_0_B64
+    assert data["B"]["original_slider_config"] is None
+    # One unrecognized mode on an unbound row breaks recovery for the entire old agent.
+    legacy_mode = "passthrough" if mode is SliderMode.PASSTHROUGH else "virtual"
+    assert [data[sid]["mode"] for sid in ("A", "B")] == [legacy_mode, legacy_mode]
+    restarted = rig.controller(*pairs)
+    assert all(restarted.state_for(sid).mode is mode for sid in ("A", "B"))
+    assert await restore_all_persisted_slider_bindings(rig.path, bus=rig.bus)
+    assert rig.face.variables["slider_config:0"].value == REAL_PANEL_SLIDER_CONFIG_0_B64
 
 
 async def test_retarget_passthrough_read_failure_cannot_synthesize_original(
@@ -1447,3 +1477,218 @@ async def test_typed_recovery_row_requires_a_valid_original(tmp_path: Path) -> N
         rig.controller(("A", 1))
     assert rig.path.read_text() == saved
     assert rig.bus.commands == commands
+
+
+class _InputRig(_RecoveryRig):
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.clock = FakeClock()
+        self.sleep = FakeSleeper()
+        self.host: FakeVirtualPeripheralHost
+
+    def make_host(self, spec: VirtualPeripheralSpec, cb: Any) -> FakeVirtualPeripheralHost:
+        self.host = FakeVirtualPeripheralHost(spec, cb)
+        return self.host
+
+    async def start(self, mode: str = "virtual") -> VirtualSliderController:
+        specs = parse_virtual_slider_specs(
+            json.dumps(
+                [{"slider_id": "fan", "slider_index": 0, "num_steps": 6, "default_mode": mode}]
+            ),
+            PANEL_DEV_ID,
+        )
+        ctrl = VirtualSliderController(
+            self.bus,
+            self.mqtt,
+            "test",
+            PANEL_DEV_ID,
+            specs,
+            self.make_host,
+            self.path,
+            clock=self.clock,
+            sleep=self.sleep,
+        )
+        await ctrl.start()
+        return ctrl
+
+    def events(self) -> list[dict[str, Any]]:
+        return [
+            json.loads(p)
+            for t, p, retained in self.mqtt.published
+            if t.endswith("/event") and not retained
+        ]
+
+
+_INPUT_TOPIC = "brilliant/test/virtual_slider/fan/"
+
+
+async def test_live_modes_migrate_legacy_cancel_timers_and_restore(tmp_path: Path) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start()
+    select = next(
+        json.loads(p) for t, p, _ in rig.mqtt.published if t.startswith("homeassistant/select/")
+    )
+    assert set(select["options"]) == {"passthrough", "virtual_dimmer", "stepped", "gesture_50"}
+    assert ctrl.state_for("fan").mode.value == "virtual_dimmer"
+    rig.bus.commands.clear()
+    await rig.host.simulate_bus_write("on", 0)
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_mode", "gesture_50")
+    assert rig.host.variables["intensity"] == 500
+    await rig.host.simulate_bus_write("intensity", 900)
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_mode", "stepped")
+    await rig.sleep.release_all()
+    assert not rig.events()
+    assert not rig.bus.commands
+    await ctrl.shutdown()
+    ctrl = await rig.start()
+    assert ctrl.state_for("fan").mode.value == "stepped"
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_mode", "passthrough")
+    assert rig.face.variables["slider_config:0"].value == REAL_PANEL_SLIDER_CONFIG_0_B64
+    await rig.host.simulate_bus_write("on", 0)
+    await rig.host.simulate_bus_write("intensity", 100)
+    await rig.sleep.release_all()
+    assert not rig.events()
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_mode", "virtual")
+    assert ctrl.state_for("fan").mode.value == "virtual_dimmer"
+    await ctrl.shutdown()
+
+
+async def test_gesture_spring_back_while_logically_off(tmp_path: Path) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("gesture_50")
+    assert rig.host.variables["intensity"] == 500
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_light", '{"state":"OFF","brightness":5}')
+    assert rig.host.variables["on"] == 1
+    assert rig.host.variables["intensity"] == 500
+    for raw in (700, 501):
+        await rig.host.simulate_bus_write("intensity", raw)
+    assert not rig.events()
+    await rig.sleep.release_all()
+    assert rig.host.variables["intensity"] == 500
+    await rig.host.simulate_bus_write("intensity", 499)
+    await rig.sleep.release_all()
+    await rig.host.simulate_bus_write("intensity", 500)
+    await rig.sleep.release_all()
+    assert [(e["event_type"], e["step_delta"]) for e in rig.events()] == [
+        ("swipe_up", 1),
+        ("swipe_down", 2),
+    ]
+    assert not ctrl.state_for("fan").is_on
+    assert rig.host.variables["intensity"] == 500
+    await ctrl.shutdown()
+
+
+async def test_stepped_snap_hysteresis_and_dynamic_discovery(tmp_path: Path) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("stepped")
+    discovery = next(
+        json.loads(p) for t, p, _ in rig.mqtt.published if t.startswith("homeassistant/event/")
+    )
+    assert "step_6" in discovery["event_types"]
+    await rig.host.simulate_bus_write("intensity", 700)
+    await rig.host.simulate_bus_write("intensity", 260)
+    assert not rig.events()
+    await rig.sleep.release_all()
+    assert rig.sleep.requested[-1] == 0.4
+    assert rig.host.variables["intensity"] == 280
+    for raw in (371, 369, 1000):
+        await rig.host.simulate_bus_write("intensity", raw)
+        await rig.sleep.release_all()
+    assert [e["event_type"] for e in rig.events()] == ["step_2", "step_6"]
+    assert rig.host.variables["intensity"] == 1000
+    await ctrl.shutdown()
+
+
+async def test_bottom_out_and_return_are_not_taps_and_real_taps_still_toggle(
+    tmp_path: Path,
+) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("virtual_dimmer")
+    await rig.host.simulate_bus_write("intensity", 170)
+    rig.clock.advance(0.74)
+    await rig.host.simulate_bus_write("on", 0)
+    assert rig.host.variables["on"] == 1
+    assert rig.host.variables["intensity"] == 100
+    assert ctrl.state_for("fan").brightness == 1
+    await rig.host.simulate_bus_write("on", 1)
+    await rig.sleep.release_all()
+    assert not any(e["event_type"].endswith("_tap") for e in rig.events())
+    rig.clock.advance(0.76)
+    await rig.host.simulate_bus_write("on", 0)
+    await rig.sleep.release_all()
+    assert rig.events()[-1]["event_type"] == "single_tap"
+    assert not ctrl.state_for("fan").is_on
+    assert rig.host.variables["on"] == 1
+    await ctrl.shutdown()
+    ctrl = await rig.start()
+    assert not ctrl.state_for("fan").is_on
+    assert rig.host.variables["on"] == 1
+    for value in (0, 1, 0):
+        await rig.host.simulate_bus_write("on", value)
+    await rig.sleep.release_all()
+    assert rig.events()[-1]["event_type"] == "triple_tap"
+    assert ctrl.state_for("fan").is_on
+    await ctrl.shutdown()
+
+
+async def test_ble_replay_ignored_and_double_scene_plus_raw_tap(tmp_path: Path) -> None:
+    class ReplayingHost(FakeVirtualPeripheralHost):
+        async def start(self) -> None:
+            await super().start()
+            await self.simulate_bus_write("on", 0)
+            await self.simulate_bus_write("intensity", 750)
+
+    hosts: list[ReplayingHost] = []
+
+    def factory(spec: VirtualPeripheralSpec, cb: Any) -> ReplayingHost:
+        hosts.append(ReplayingHost(spec, cb))
+        return hosts[-1]
+
+    spec = VirtualSliderSpec.for_ble_switch(
+        "fan",
+        "Fan",
+        "switch",
+        default_mode=SliderMode.GESTURE_50,
+        scene_double_tap="double",
+    )
+    switch = BrilliantDevice(
+        device_id="ble_mesh",
+        peripheral_id=spec.config_peripheral_id,
+        name="Switch",
+        kind=DeviceKind.UNKNOWN,
+        variables={"slider_config": Variable("slider_config", REAL_PANEL_SLIDER_CONFIG_0_B64)},
+    )
+    sleeper = FakeSleeper()
+    ctrl = VirtualSliderController(
+        _ConfigurableFakeBus([switch]),
+        FakeMqtt(),
+        "test",
+        PANEL_DEV_ID,
+        [spec],
+        factory,
+        tmp_path / "slider.json",
+        sleep=sleeper,
+        clock=FakeClock(),
+    )
+    await ctrl.start()
+    await sleeper.release_all()
+    assert ctrl.state_for("fan").event_seq == 0
+    assert hosts[0].variables["on"] == 1
+    assert hosts[0].variables["intensity"] == 500
+    await ctrl.on_bus_device_change(
+        BrilliantDevice(
+            device_id=PANEL_DEV_ID,
+            peripheral_id="execution_peripheral",
+            name="Execution",
+            kind=DeviceKind.UNKNOWN,
+            variables={
+                "last_executed_scene_id": Variable(
+                    "last_executed_scene_id", "double", timestamp_ms=1
+                )
+            },
+        )
+    )
+    await hosts[0].simulate_bus_write("on", 0)
+    await sleeper.release_all()
+    assert ctrl.state_for("fan").last_event == "triple_tap"
+    await ctrl.shutdown()

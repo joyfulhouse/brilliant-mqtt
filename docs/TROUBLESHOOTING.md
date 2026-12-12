@@ -162,8 +162,8 @@ panel.
 the network path before restarting. The service makes a best-effort attempt to
 disable Wi-Fi power-save on each start (`deploy/brilliant-mqtt.service`), so a
 restart can change inbound delivery if that setting previously failed. Read the
-current power-save state first using the full qualification runbook linked below;
-do not change it during the diagnostic baseline. The agent already limits each
+current power-save state first using the runbook linked below.
+Do not change it during the diagnostic baseline. The agent already limits each
 connect attempt to 10 s (aiomqtt `timeout=10.0` in `src/brilliant_mqtt/mqttio.py`).
 It then retries with a backoff of 5, 10, 20 and 40 s, capped at 60 s
 (`run()` in `src/brilliant_mqtt/__main__.py`).
@@ -193,13 +193,30 @@ ss -tn state syn-recv '( sport = :1883 or sport = :8883 )'
 timeout 15 tcpdump -ni <vlan-iface> -c 200 'arp and host <panel-ip>'
 ```
 
-Run the same checks against a healthy panel on the same VLAN and the same AP. If
-the host sends ARP requests for the failing panel and gets no replies, while the
-healthy panel answers, group-addressed frame delivery on the AP is one possible
-cause. Broker-only evidence cannot distinguish request loss, panel nonresponse,
-or reply loss. Correlate panel and, where needed, AP captures with the broker
-capture before attributing the fault to AP delivery or taking AP recovery action;
-follow the full qualification runbook linked below.
+Compare with a receiver on the same VLAN that demonstrably receives fresh
+broadcasts. Include a comparable **different AP** if available. A connected
+panel on the suspect AP can share the fault. Broker-only evidence cannot
+distinguish request loss, panel nonresponse, or reply loss. Correlate bounded,
+concurrent broker, receiver and AP observations before attributing the fault.
+Keep raw captures and identities private. Missing controls, capture drops or
+truncated windows make absence of traffic inconclusive.
+
+The [broadcast and ARP runbook](brilliant-panel/runbooks/broadcast-arp-vs-mqtt-diagnostics.md)
+covers two **established** MQTT sessions. Follow its preflight and hard stops,
+including accounting for Wi-Fi watchdog state before any RF change. A panel
+stuck in the handshake fails that session prerequisite. Stop there and use
+separately authorized incident evidence for the failed connection. Any recovery
+needs a separate approval, one justified change and a restoration plan.
+
+**Recovery evidence for #173.** The October 26 AP restart restored ARP and
+broker-host-to-panel TCP connectivity. Verify a fresh panel-to-broker MQTT
+session and command delivery separately under approved conditions. Record
+broadcast reception and connectivity for every affected panel and a control
+beyond the recurrence interval. The planned 48-hour watch at 30-minute intervals
+needs actual results, coverage gaps and any recurrence recorded. Retained
+`online`, temporary neighbour recovery and elapsed calendar time cannot establish
+durable recovery. Keep software identity, responsiveness and release soak
+qualification separate.
 
 **Rule out the other causes:**
 
@@ -213,9 +230,6 @@ follow the full qualification runbook linked below.
 **Do not** flush neighbour tables, add permanent neighbour entries, or restart
 panels while you diagnose. Each can make the symptom disappear temporarily and
 hide the fault.
-
-For the full qualification procedure see
-[broadcast-arp-vs-mqtt-diagnostics.md](brilliant-panel/runbooks/broadcast-arp-vs-mqtt-diagnostics.md).
 
 ### Update fails with "could not connect to the panel"
 

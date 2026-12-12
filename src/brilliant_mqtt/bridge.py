@@ -2026,7 +2026,7 @@ class Bridge:
             variables = {}
             for name, variable in previous.variables.items():
                 current = device.variables.get(name, variable)
-                if name == "max_intensity_value":
+                if name in ("dimmable", "max_intensity_value"):
                     current = variable
                 elif current.externally_settable != variable.externally_settable:
                     current = replace(current, externally_settable=variable.externally_settable)

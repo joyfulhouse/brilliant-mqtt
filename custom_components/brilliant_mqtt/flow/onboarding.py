@@ -84,6 +84,23 @@ _LOGGER = logging.getLogger(__name__)
 PANEL_ADD_IDLE_TIMEOUT_SECONDS = 15 * 60
 
 
+def _inspection_failure(error: Exception) -> _FlowFailure:
+    """Report the same safe Add panel errors before and after pilot consent."""
+    if isinstance(error, asyncssh.HostKeyNotVerifiable):
+        return _panel_failure("host_key_changed", stage="panel_ssh")
+    if isinstance(error, asyncssh.PermissionDenied):
+        return _panel_failure("panel_authentication_failed", stage="panel_ssh")
+    if isinstance(error, PanelIdentityError):
+        return _panel_failure(error.code, stage="panel_identity")
+    if isinstance(error, PanelProvisioningError):
+        return _provisioning_failure(error)
+    if isinstance(error, PanelCompatibilityError):
+        return _panel_failure(error.code, stage="panel_inspection")
+    if isinstance(error, (OSError, asyncssh.Error)):
+        return _panel_failure("cannot_connect", stage="panel_ssh")
+    return _panel_failure("inspection_failed", stage="panel_inspection")
+
+
 def _serialize_confirmation[Step: Callable[..., Awaitable[_OnboardingResult]]](
     step: Step,
 ) -> Step:
@@ -423,35 +440,17 @@ class _PanelOnboardingMixin:
         except asyncio.CancelledError:
             self._panel_root_password = None
             raise
-        except asyncssh.HostKeyNotVerifiable:
-            return {}, _panel_failure("host_key_changed", stage="panel_ssh"), None
-        except asyncssh.PermissionDenied:
-            self._panel_root_password = None
-            return (
-                {},
-                _panel_failure(
-                    "panel_authentication_failed",
-                    stage="panel_ssh",
-                ),
-                None,
-            )
-        except PanelIdentityError as error:
-            return {}, _panel_failure(error.code, stage="panel_identity"), None
-        except PanelProvisioningError as error:
-            self._panel_root_password = None
-            return {}, _provisioning_failure(error), None
-        except PanelCompatibilityError as error:
-            if error.code == "unsupported_architecture" and error.architecture == "aarch64":
+        except Exception as error:
+            if (
+                isinstance(error, PanelCompatibilityError)
+                and error.code == "unsupported_architecture"
+                and error.architecture == "aarch64"
+            ):
                 self._panel_identity = identity
                 self._aarch64_opt_in_required = True
                 return {}, None, None
-            return {}, _panel_failure(error.code, stage="panel_inspection"), None
-        except (OSError, asyncssh.Error):
             self._panel_root_password = None
-            return {}, _panel_failure("cannot_connect", stage="panel_ssh"), None
-        except Exception:
-            self._panel_root_password = None
-            return {}, _panel_failure("inspection_failed", stage="panel_inspection"), None
+            return {}, _inspection_failure(error), None
 
         self._panel_identity = identity
         self._panel_facts = facts
@@ -499,6 +498,7 @@ class _PanelOnboardingMixin:
             ),
         )
 
+    @_serialize_confirmation
     async def async_step_experimental_aarch64(
         self,
         user_input: dict[str, Any] | None = None,
@@ -525,17 +525,15 @@ class _PanelOnboardingMixin:
                         identity,
                         allow_aarch64=True,
                     )
-                except PanelCompatibilityError as error:
-                    return flow.async_show_form(
-                        step_id="experimental_aarch64",
-                        data_schema=experimental_aarch64_schema(),
-                        errors={"base": error.code},
-                        description_placeholders={
-                            "documentation_url": _PANEL_ONBOARDING_DOCUMENTATION_URL
-                        },
-                    )
-                except Exception:
-                    return flow.async_abort(reason="cannot_connect")
+                except asyncio.CancelledError:
+                    self._panel_root_password = None
+                    raise
+                except Exception as error:
+                    self._panel_root_password = None
+                    self._panel_identity = None
+                    self._aarch64_opt_in_required = False
+                    self._panel_failure = _inspection_failure(error)
+                    return await self.async_step_panel_connect()
                 self._allow_aarch64 = True
                 self._aarch64_opt_in_required = False
                 self._panel_facts = facts
@@ -548,6 +546,7 @@ class _PanelOnboardingMixin:
                     return await self.async_step_panel_finalize_retained()
                 return await self.async_step_panel_confirm()
 
+        self._arm_preprovision_idle_timeout()
         return flow.async_show_form(
             step_id="experimental_aarch64",
             data_schema=experimental_aarch64_schema(),

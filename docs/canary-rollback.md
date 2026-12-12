@@ -18,7 +18,7 @@ publishes are needed for these operations.
    payload ends with no staging or layout change. A migration with a mixture of
    unchanged and differing components is refused so unchanged selectors survive;
    use the targeted component management path instead.
-2. Run the targeted update. Before any CA, config, or code mutation, the integration
+2. Run the targeted update. Before any candidate CA, config, or code mutation, the integration
    captures a complete baseline and durably records `armed`. Capture fails closed
    if code is missing, deployment correlation is unsupported, the prior bridge
    cannot run, storage is insufficient, or a bound is exceeded. An existing
@@ -36,6 +36,35 @@ publishes are needed for these operations.
    any state including `restored`. They still restore the installed release's
    units, configuration and services, and refuse with
    `baseline_retained_finalize_first` when code would be needed.
+
+## Incumbent restart pilot (off by default)
+
+Only for a supervised trial on the designated i.MX6, set the HA process
+environment variable `BRILLIANT_INCUMBENT_PILOT_FINGERPRINT` to that one
+verified SSH SHA256 fingerprint. Leave it unset in normal use and remove it
+after the trial. Avoid concurrent panel or broker edits. First installs with no
+prior bridge skip the check. Use a running bridge with a single existing
+32-character lowercase hexadecimal deployment ID and deployment-aware metadata.
+
+On an admitted upgrade or managed update the pilot subscribes, checks the live
+environment, changes only the deployment ID and requests one extra bridge
+restart. It allows up to 90 seconds for fresh matching MQTT evidence. SSH and
+subscription acknowledgements have separate 20-second limits. A successful
+trial captures the baseline **after** this check, including the new ID. The
+admission audit can already exist. Leave any existing retained baseline intact.
+
+If the check fails, candidate staging stops. The new ID may remain on disk.
+A missing acknowledgement can mean the restart ran. HA attempts a bounded
+service start after a failed or unacknowledged restart. Check the incumbent
+service, MQTT health and live configuration before retrying, especially after
+a disconnect or cancellation. Never copy an old environment over a newer edit.
+A timed-out remote operation may still be in flight.
+
+Before considering wider use, record the pilot build and layout, restart
+count, service downtime, time to fresh metadata/state/discovery, total elapsed
+time versus an ordinary operation, CPU and memory peaks and UI responsiveness.
+Check disconnect and cancellation recovery separately. No live measurements
+have been recorded here. Off-device tests do not qualify this for default use.
 
 ## Roll back now
 
