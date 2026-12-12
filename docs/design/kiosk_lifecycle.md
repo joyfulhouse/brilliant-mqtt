@@ -70,6 +70,12 @@ repair instead of racing another writer. After a verified removal nothing is
 suppressed: reboots and OTA only refresh identity, and a later `purge` only
 deletes retained data.
 
+If HA saved intent but the worker never took a baseline, `recover` can settle
+that intent only after independently verifying stable stock, offline control,
+exclusive management and an empty plugin runtime. It advances the journal
+generation without touching services, routes or retained data. Missing images
+for an installed release and existing cleanup debt cannot use this path.
+
 ## Offline checks
 
 ```sh

@@ -514,11 +514,67 @@ def test_purge_after_completed_remove_deletes_preferences(rig: Rig) -> None:
     assert rig.helper.probe()["eligible"] is True
 
 
-@pytest.mark.parametrize("action", ["disable", "recover"])
-def test_nothing_to_restore_without_baseline(rig: Rig, action: str) -> None:
+def test_nothing_to_disable_without_baseline(rig: Rig) -> None:
     with pytest.raises(KioskError):
-        rig.run(action)
+        rig.run("disable")
     assert not rig.panel.events
+
+
+def test_recover_ha_intent_before_first_panel_mutation(rig: Rig) -> None:
+    abandoned = rig.request("install", FIRST)
+    rig.panel.broker = False
+    for generation in (1, 2):
+        result = rig.run("recover")
+        assert result["healthy"] is True and result["cleanup_complete"] is True
+        assert result["owner"] == "stock" and result["manifest_sha256"] == ""
+        assert result["generation"] == rig.helper.probe()["generation"] == generation
+        assert rig.helper.read().baseline is None
+    rig.panel.broker = True
+    with pytest.raises(KioskError):
+        rig.helper.apply(abandoned, rig.tree)
+    assert rig.panel.events == ["prove_restore", "prove_restore"]
+    assert rig.run("install", FIRST)["generation"] == 3
+
+
+@pytest.mark.parametrize("problem", ["running", "inactive", "unproven", "core", "boot"])
+def test_no_baseline_requires_independent_stock_evidence(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    if problem == "running":
+        rig.panel.running = True
+    elif problem == "inactive":
+        rig.panel.stock = replace(BASELINE, active=False)
+    elif problem == "unproven":
+        rig.panel.rescue = False
+    elif problem == "core":
+        monkeypatch.setattr(rig.panel, "core_ok", lambda stock, offline: False)
+    else:
+
+        def changed_boot() -> bool:
+            rig.panel.live = replace(IDENTITY, boot_id=str(uuid4()))
+            return True
+
+        monkeypatch.setattr(rig.panel, "stock_ready", changed_boot)
+    with pytest.raises(KioskError, match="recovery_required"):
+        rig.run("recover")
+    assert rig.helper.probe()["owner"] == "repair_required"
+    assert set(rig.panel.events) <= {"prove_restore"}
+
+
+def test_no_baseline_recover_never_clears_cleanup_debt_or_lost_baseline(rig: Rig) -> None:
+    rig.run("install", FIRST)
+    active = rig.helper.read()
+    rig.helper.save(replace(active, baseline=None))
+    with pytest.raises(KioskError):
+        rig.run("recover")
+    rig.helper.save(active)
+    rig.run("remove")
+    rig.panel.cleanup_ok = False
+    assert not rig.run("purge")["cleanup_complete"]
+    debt = rig.helper.read()
+    with pytest.raises(KioskError):
+        rig.run("recover")
+    assert rig.helper.read() == debt
 
 
 def test_probe_never_reports_unverified_handback_as_stock(rig: Rig) -> None:
