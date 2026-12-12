@@ -180,9 +180,9 @@ while obtaining redacted diagnostics and the HA repair/log code.
 | Code/state | Operator action |
 | --- | --- |
 | `baseline_capture_failed`, `baseline_verify_failed` | Candidate mutation is refused. Preserve the incumbent; investigate missing/drifting code, permissions, free space, or capture bounds before retrying. |
-| `baseline_capture_interrupted` | A capture re-check failed after publication, and removing its unused baseline also failed. Preserve artifacts and follow Interrupted baseline capture. |
+| `baseline_capture_interrupted` | An unused capture could not be retired, or the panel still reports a completed capture without a matching HA owner. Preserve artifacts and follow Interrupted baseline capture. |
 | `transaction_in_progress` | Another operation holds the shared panel lock. Allow it to finish and retry. |
-| `provisioning_recovery_required` | Another panel's interrupted provisioning journal must be recovered first. Diagnostics name it (`provisioning.name`, `panel`, `phase`, `last_error`). Resolve that journal's own code below; for an onboarding that never created an HA panel, see [Interrupted onboarding without an HA panel owner](#interrupted-onboarding-without-an-ha-panel-owner). Operations stay serialized; nothing is skipped. |
+| `provisioning_recovery_required` | An interrupted provisioning journal on this or another panel must be recovered first. Diagnostics name it (`provisioning.name`, `panel`, `phase`, `last_error`). Resolve that journal's own code below; for an onboarding that never created an HA panel, see [Interrupted onboarding without an HA panel owner](#interrupted-onboarding-without-an-ha-panel-owner). Operations stay serialized; nothing is skipped. |
 | `recovery_connection_failed` | Recovery could not reach the panel at the journal's recorded address. Bring the panel online. If its address or root password changed and it has no HA panel entry, settle it with Add Brilliant panel (below); otherwise repair the owning panel's address/credentials. |
 | `panel_authentication_failed` (stage `recovery`) | The recorded root password was rejected. Same remedy as above, with the current password. |
 | `panel_identity_mismatch` (stage `recovery`) | The host no longer proves the journal's pinned SSH identity. Do not trust a new key automatically; confirm the physical panel and address before any further action. |
@@ -369,8 +369,12 @@ state cannot be proven; preserve those records for investigation.
 
 ## Interrupted baseline capture
 
-`baseline_capture_interrupted` means the post-capture snapshot failed or changed
-and the bounded attempt to remove that capture's unused baseline also failed.
+`baseline_capture_interrupted` can mean the post-capture snapshot failed or
+changed and the bounded attempt to remove that unused baseline also failed.
+It also blocks a managed update before admission if a completed capture is
+still on the panel but HA has no matching retained record. For example,
+`baseline_capture_failed` can follow a lost reply **after** publication.
+Do not assume that error means there is nothing on the panel.
 No candidate mutation was authorized. The baseline may exist without an HA
 retained record, so the named `canary_finalize` action cannot necessarily settle
 it. Uninstall can refuse with `baseline_retained_finalize_first`.
@@ -495,6 +499,28 @@ original active and retained records together, including during replay, and
 refuses to adopt replacement evidence even under the same transaction ID.
 The durable update request must still match its last checkpoint.
 
+Before replacing an update request, HA checks for an active provisioning
+journal and for retained records matching the selected panel or pinned key.
+These checks run under the fleet lock, including when it is reacquired after
+backoff. A new update cannot stand in for recovery, even if the installed
+bytes now match the requested release. HA checks the request again after
+fresh health and writer verification, before committing the deployment.
+
+While a verified rollback is in `soak`, a repeated update, redeploy or
+rehearsal is refused **before connecting**, even if the installed bytes might
+already be current. Expect `baseline_retained_finalize_first`, not an unchanged
+result. A single normal soak matching the panel, pinned key and fingerprint is
+not a health fault and does not raise a new Repair. Preserve that rollback
+until sign-off. Unmatched or ambiguous records still need investigation.
+
+A selected watchdog's explicit command refusal and a lost command reply are
+different. During a managed update, an uncertain watchdog upload, swap or
+restart stops the update and enters guarded recovery. HA does not retry the
+watchdog on the strength of a VERSION file. A confirmed restart failure can
+still use the existing bounded fallback without redeploying the completed swap.
+For `panel_writer_unsettled`, do not infer whether the original command ran.
+Inspect the journal and retained state before taking any further action.
+
 Cancellation stops forward progress. An `activation_pending` record alone does
 not prove that the activation observer was acquired. Cancellation before that
 observer is acquired can leave a journal for recovery without same-session
@@ -584,6 +610,15 @@ commands and independently queued systemd jobs are outside this protocol.
 Do not mix writers during a rollout.
 
 ### Validation boundary
+
+Run the simulated intermittent update matrix from the repository root with
+`uv run --project ha --offline --frozen pytest -c ha/pyproject.toml ha/tests/test_intermittent_update.py`.
+It combines connect, layout and archive failures against one attempt budget,
+injects lost replies after publication and activation, and exercises stale
+MQTT evidence, cancellation, failed restoration and HA restart. The restart
+case uses a disposable filesystem, simulated service manager and a fresh
+journal reader to check predecessor files after the bundled version changes.
+These tests do not measure a real network, panel, broker or service manager.
 
 Off-device tests exercise a real delayed swap, closed pipes with SIGHUP,
 SIGTERM, orphaned descendants, stale dispatch after restore, interrupted
