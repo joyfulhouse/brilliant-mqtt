@@ -57,7 +57,7 @@ class Panel:
     import_rc: int = 1
     release_info: str | None = '{"release_tag": "v26.07.15.1", "other": "x"}'
     elf: tuple[int, int] | None = (2, 183)
-    bus_api_elf: tuple[int, int] | None = (2, 183)
+    bus_api_elf: tuple[int, int] | bytes | None = (2, 183)
     socket: bool = True
     mounts: str = (
         "/dev/mmcblk0p4 /var ext4 rw,relatime 0 0\n/dev/mmcblk0p3 /data ext4 ro,relatime 0 0\n"
@@ -102,12 +102,12 @@ def _fake_timeout(style: str, expire_rc: int | None) -> str:
     )
 
 
-def _elf_header(elf_class: int, machine: int) -> bytes:
+def _elf_header(elf_class: int, machine: int, *, encoding: int = 1, file_type: int = 3) -> bytes:
     return (
         b"\x7fELF"
-        + bytes([elf_class, 1, 1])
+        + bytes([elf_class, encoding, 1])
         + bytes(9)
-        + (3).to_bytes(2, "little")
+        + file_type.to_bytes(2, "little")
         + machine.to_bytes(2, "little")
         + bytes(44)
     )
@@ -171,11 +171,16 @@ def _build(tmp_path: Path, panel: Panel) -> tuple[Path, Path, dict[str, str]]:
         _write(sp / "lib" / "__init__.py", "")
         _write(pkg / "__init__.py", "")
         body = (
-            "class RPCObserver:\n    pass\n" if panel.import_ok else "raise ImportError('boom')\n"
+            "class RPCObserver:\n    pass\n"
+            if panel.import_ok
+            else f"raise ImportError('{_SECRET}')\n"
         )
         _write(pkg / "observer_interface.py", body)
         if panel.bus_api_elf is not None:
-            (pkg / "observer_native.cpython-310.so").write_bytes(_elf_header(*panel.bus_api_elf))
+            header = panel.bus_api_elf
+            (pkg / "observer_native.cpython-310.so").write_bytes(
+                header if isinstance(header, bytes) else _elf_header(*header)
+            )
         if panel.elf is not None:
             header = _elf_header(*panel.elf)
             for name in ("processor.cpython-310.so", "observer_core.cpython-310.so"):
@@ -349,9 +354,16 @@ def test_bus_import_is_isolated_and_uses_the_panel_venv(tmp_path: Path) -> None:
     assert f"1 -I -B -c {_IMPORT}" in calls
 
 
-def test_import_failure_reports_last_error_line(tmp_path: Path) -> None:
+def test_import_failure_reports_only_known_exception_type(tmp_path: Path) -> None:
     values, _root, _logs = _run(tmp_path, Panel(import_ok=False))
-    assert values["bus_library_import"] == "failed: exit 1: ImportError: boom"
+    assert values["bus_library_import"] == "failed: exit 1: ImportError"
+
+
+def test_arbitrary_import_error_text_is_not_shared(tmp_path: Path) -> None:
+    observer = f"{_SP310}/lib/message_bus_api/observer_interface.py"
+    panel = Panel(extra_files={observer: f"raise SystemExit('{_SECRET}: private path')\n"})
+    values, _root, _logs = _run(tmp_path, panel)
+    assert values["bus_library_import"] == "failed: exit 1"
 
 
 def test_release_info_missing(tmp_path: Path) -> None:
@@ -394,6 +406,28 @@ def test_non_elf_sample_is_not_elf(tmp_path: Path) -> None:
     values, _root, _logs = _run(tmp_path, panel)
     assert values["bus_library_elf_arch"] == "not_elf"
     assert values["bus_library_elf_class"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "header",
+    (
+        _elf_header(2, 183)[:19],
+        _elf_header(2, 183)[:63],
+        _elf_header(1, 40)[:51],
+        _elf_header(2, 183, encoding=2),
+        _elf_header(2, 183, file_type=2),
+    ),
+    ids=("partial-machine", "short-64", "short-32", "wrong-byte-order", "not-shared-object"),
+)
+def test_inconclusive_native_header_is_not_architecture_evidence(
+    tmp_path: Path, header: bytes
+) -> None:
+    values, _root, _logs = _run(tmp_path, Panel(bus_api_elf=header))
+    assert values["bus_library_import"] == "ok"
+    assert values["bus_library_elf_sample"] == "lib/message_bus_api/observer_native.cpython-310.so"
+    assert values["bus_library_elf_class"] == "unknown"
+    assert values["bus_library_elf_machine"] == "unknown"
+    assert values["bus_library_elf_arch"] == "unknown"
 
 
 def test_missing_od_reports_unknown_not_not_elf(tmp_path: Path) -> None:
@@ -708,7 +742,7 @@ def test_bounded_timeout_flavours(
     assert values["timeout_present"] == "1"
     assert values["timeout_mode"] == mode
     assert values["timeout_version"] == version
-    expected = "ok" if import_ok else "failed: exit 1: ImportError: boom"
+    expected = "ok" if import_ok else "failed: exit 1: ImportError"
     assert values["bus_library_import"] == expected
 
     (tmp_path / "expired").mkdir()
@@ -731,7 +765,7 @@ def test_unusable_timeout_runs_unbounded(
     if timeout_style is None:
         assert values["timeout_version"] == "missing"
     # 124 means "timed out" only when a timeout wrapper actually bounded the import.
-    expected = "ok" if import_ok else "failed: exit 124: ImportError: boom"
+    expected = "ok" if import_ok else "failed: exit 124: ImportError"
     assert values["bus_library_import"] == expected
     assert values["message_bus_active"] == "active"
 

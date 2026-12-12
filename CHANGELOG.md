@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The read-only i350 diagnostic no longer treats truncated or wrong-endian
+  ELF headers as AArch64 evidence or includes exception messages in bus import
+  failures. Experimental per-panel opt-in is unchanged (#155).
+
 ## [0.15.0] - 2026-12-12
 
 Integration and panel agent 0.15.0 use release ordinal 10. Voice remains at
