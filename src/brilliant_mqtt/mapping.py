@@ -618,6 +618,34 @@ _MESH_WRITE_STATUS = AuxSpec(
 )
 
 
+SCREEN_VARS: dict[DeviceKind, frozenset[str]] = {
+    DeviceKind.HARDWARE: frozenset({"screen_on", "screen_brightness"}),
+    DeviceKind.UI: frozenset({"enable_night_mode"}),
+    DeviceKind.MOTION_CONFIG: frozenset(
+        {"trigger_screen", "trigger_screen_off", "trigger_screen_off_timeout_sec"}
+    ),
+    DeviceKind.ART_CONFIG: frozenset(
+        {
+            "on",
+            "display_time_date",
+            "weather_widget_on_lock",
+            "music_widget_on_lock",
+            "device_status_on_lock",
+            "solar_savings_on_lock",
+        }
+    ),
+}
+
+
+def screen_variable(device: BrilliantDevice, variable: str | None) -> bool:
+    """Scope by kind: art's `on` must never match a wired or mesh load."""
+    return (
+        device.device_id != "ble_mesh"
+        and variable is not None
+        and variable in SCREEN_VARS.get(device.kind, ())
+    )
+
+
 def _has_mesh_feedback(device: BrilliantDevice) -> bool:
     return device.device_id == "ble_mesh" and device.kind in (DeviceKind.LIGHT, DeviceKind.SWITCH)
 

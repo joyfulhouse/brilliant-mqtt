@@ -216,3 +216,25 @@ def config_payload(e: EntityDescriptor, sw_version: str | None = None) -> str:
         payload["state_class"] = e.state_class
 
     return json.dumps(payload, sort_keys=True)
+
+
+def screen_config(
+    entity: EntityDescriptor,
+    *,
+    command: str,
+    state: str,
+    generation: int,
+    sw_version: str | None,
+) -> str:
+    """Keep the same entity identity, but fence even queued HA commands.
+
+    The per-topic issuance timestamp doubles as a monotonically increasing
+    command ID. The bridge checks freshness independently of the template.
+    """
+    config = json.loads(config_payload(entity, sw_version=sw_version))
+    config["state_topic"] = state
+    config["command_topic"] = command
+    config["command_template"] = (
+        f"{generation}:" + "{{ (now().timestamp() * 1000000) | int }}:{{ value }}"
+    )
+    return json.dumps(config, sort_keys=True)
