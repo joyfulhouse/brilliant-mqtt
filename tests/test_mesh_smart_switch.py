@@ -124,6 +124,89 @@ async def test_copied_mesh_entry_cannot_enable_brightness() -> None:
         await bridge.withdraw()
 
 
+@pytest.mark.parametrize(("original", "replacement"), [(27, 45), (46, 27)])
+async def test_mesh_reclassification_replaces_retained_primary(
+    original: int, replacement: int
+) -> None:
+    bus, mqtt, bridge, _, _ = _mesh_bridge([_load(original)])
+    old = "light" if original == 27 else "switch"
+    new = "switch" if original == 27 else "light"
+    old_topic = f"homeassistant/{old}/{_UID}/config"
+    new_topic = f"homeassistant/{new}/{_UID}/config"
+    try:
+        await bridge.reconcile()
+        bus.set_devices([_load(replacement)])
+        await bridge.poll_once()
+        await bridge.reconcile()
+        await bridge.reconcile()
+        retained = {topic: data for topic, data, keep in mqtt.published if keep}
+        assert not retained[old_topic]
+        assert json.loads(retained[new_topic])["command_topic"] == MESH_SET_TOPIC
+        assert [topic for topic, data, keep in mqtt.published if keep and not data] == [old_topic]
+        assert mqtt.subscriptions.count(MESH_SET_TOPIC) == 1
+        await mqtt.inject(MESH_SET_TOPIC, '{"state":"ON"}')
+        assert bus.commands == [("ble_mesh", MESH_PID, [VarSet("on", "1")])]
+    finally:
+        await bridge.withdraw()
+
+
+async def test_rebinding_during_tombstone_does_not_publish_obsolete_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus, mqtt, bridge, _, _ = _mesh_bridge([_load(27)])
+    light_topic = f"homeassistant/light/{_UID}/config"
+    switch_topic = f"homeassistant/switch/{_UID}/config"
+    publish = mqtt.publish
+
+    async def rebind(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
+        if topic == light_topic and not payload:
+            await bus.emit_full(_load(27))
+        await publish(topic, payload, retain, qos)
+
+    try:
+        await bridge.reconcile()
+        bus.set_devices([_load(46)])
+        monkeypatch.setattr(mqtt, "publish", rebind)
+        await bridge.reconcile()
+        bus.set_devices([_load(27)])
+        await bridge.reconcile()
+        retained = {topic: data for topic, data, keep in mqtt.published if keep}
+        assert retained[light_topic]
+        assert switch_topic not in retained
+    finally:
+        await bridge.withdraw()
+
+
+async def test_explicit_unknown_dimming_flag_does_not_advertise_brightness() -> None:
+    raw = SimpleNamespace(
+        name="Relay",
+        peripheral_type=27,
+        variables={
+            "on": _var("1", True),
+            "intensity": _var("500", True),
+            "dimmable": _var(None, False),
+        },
+    )
+    for capture in (raw, _snapshot_peripheral(raw)):
+        load = normalize_peripheral("ble_mesh", MESH_PID, capture)
+        assert not entities_for(load, "mesh")[0].supports_brightness
+        assert "brightness" not in payload_fields(load)
+        assert not translate_command(load, {"brightness": 12})
+        assert translate_command(load, {"state": "OFF"}) == [VarSet("on", "0")]
+
+    bus, mqtt, bridge, _, _ = _mesh_bridge([normalize_peripheral("ble_mesh", MESH_PID, raw)])
+    try:
+        await bridge.reconcile()
+        await bus.emit(_load(27, dimmable="1"))
+        await mqtt.inject(MESH_SET_TOPIC, '{"brightness": 128}')
+        assert not bus.commands
+        await bus.emit_full(_load(27, dimmable="1"))
+        await mqtt.inject(MESH_SET_TOPIC, '{"brightness": 128}')
+        assert bus.commands == [("ble_mesh", MESH_PID, [VarSet("intensity", "502")])]
+    finally:
+        await bridge.withdraw()
+
+
 @pytest.mark.parametrize("peripheral_type", [27, 40, 45, 46])
 def test_mesh_brightness_requires_a_light_with_writable_intensity(peripheral_type: int) -> None:
     raw = SimpleNamespace(

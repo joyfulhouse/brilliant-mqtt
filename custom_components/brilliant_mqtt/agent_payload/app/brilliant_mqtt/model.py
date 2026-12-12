@@ -152,6 +152,7 @@ class BrilliantDevice:
                 self.kind is DeviceKind.LIGHT
                 and intensity is not None
                 and intensity.externally_settable
+                and "dimmable" not in self.capture_unknown
                 and (dimmable is None or dimmable.value == "1")
             )
         return "intensity" in self.variables

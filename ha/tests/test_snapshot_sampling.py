@@ -259,6 +259,48 @@ def test_normal_start_is_accepted(tmp_path: Path) -> None:
     assert set(_activities(result.stdout).values()) == {ServiceActivity.RUNNING}
 
 
+def test_start_at_window_boundary_uses_remaining_rounds(tmp_path: Path) -> None:
+    plan = {
+        "rounds": _rounds(
+            (_RUNNING, _STOPPED, _RUNNING),
+            (_RUNNING, "activating|start|0", _RUNNING),
+            (_RUNNING, _RUNNING, _RUNNING),
+        )
+    }
+    result, observed = _run_sampler(tmp_path, _sampling(window=0, maximum=4), plan)
+
+    assert result.returncode == 0, result.stderr
+    assert observed["count"] == 3
+    assert set(_activities(result.stdout).values()) == {ServiceActivity.RUNNING}
+
+
+def test_unsettled_start_at_round_cap_still_refuses_snapshot(tmp_path: Path) -> None:
+    result, observed = _run_sampler(
+        tmp_path, _sampling(window=0, maximum=4), {"rounds": _steady("activating|start|0")}
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert observed["count"] == 4
+    with pytest.raises(panel_ops.PanelOpError, match="^snapshot_probe_failed$"):
+        _activities(result.stdout)
+
+
+@pytest.mark.parametrize("restart", ["activating|auto-restart|0", "activating|start|2"])
+def test_restart_evidence_at_window_boundary_is_not_retried(tmp_path: Path, restart: str) -> None:
+    plan = {
+        "rounds": _rounds(
+            (_RUNNING, _RUNNING, _RUNNING),
+            (restart, _RUNNING, _RUNNING),
+            (_RUNNING, _RUNNING, _RUNNING),
+        )
+    }
+    result, observed = _run_sampler(tmp_path, _sampling(window=0, maximum=4), plan)
+
+    assert result.returncode == 0, result.stderr
+    assert observed["count"] == 2
+    assert _activities(result.stdout)[COMPONENT_BRIDGE] is ServiceActivity.CRASH_LOOPING
+
+
 def test_transient_failed_then_auto_restart_is_refused(tmp_path: Path) -> None:
     plan = {
         "rounds": _rounds(

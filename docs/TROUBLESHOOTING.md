@@ -83,7 +83,10 @@ even when agent files are absent: a loaded service can outlive its files.
 A final `reloading` state counts as running; unsettled final states,
 malformed readings, timeouts, or spans from the previous round's start through
 the current round's end over four seconds fail closed with
-`snapshot_probe_failed`. The sampler has a 40-second deadline and 32-round cap.
+`snapshot_probe_failed`. If the normal window ends during `activating`, the
+sampler can use the remaining rounds for startup to settle. It does not extend
+for `unknown`, `deactivating`, an automatic restart or a changed restart count.
+It retains all samples and the original 40-second deadline and 32-round cap.
 Two consecutive all-stopped rounds may end sampling early. Two snapshots add
 about 27 seconds to a typical installed-panel add/update, and rollback
 verification uses the same sampler.
@@ -91,7 +94,11 @@ verification uses the same sampler.
 The screenshot in issue #226 proves `snapshot_probe_failed`. A crash loop is an
 inferred explanation for that report, not a confirmed hardware RCA. This change
 has off-device regression coverage; reporter/pilot validation remains needed.
-Refs #226.
+For a repeat failure, record the integration and HA versions, the exact error
+code, whether a panel subentry still exists, and whether Add panel offered
+journal recovery or a separate verified baseline discard. Include only
+redacted logs and diagnostics. Do not delete a retained baseline or an entry
+to get past the probe. Refs #226.
 
 Preserve the incumbent installation. Inspect service status and recent bridge
 or watchdog logs using read-only diagnostics, redacting credentials before

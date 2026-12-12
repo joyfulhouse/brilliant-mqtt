@@ -626,7 +626,12 @@ shipped restart delays (5 seconds for the bridge, 10 seconds for the watchdogs),
 so a restart in that window normally shows up as an `auto-restart` sample
 (the span from the previous round's start through the current round's end must
 not exceed 4 seconds). It stops after about a second once two consecutive rounds
-show every service stopped, and it is hard-bounded at 40 seconds and 32 rounds.
+show every service stopped. If a unit is still `activating` at the end of the
+normal window, the sampler can wait for startup within the same 40 seconds and
+32 rounds. This requires all other units to be settled or also activating,
+with no auto-restart or change in any sampled restart counter. The sampler
+keeps the original observations; a unit still in transition at the cap fails
+the probe.
 Each install or update on an existing panel takes two
 snapshots, about 27 seconds. A service whose last sample is `active` or
 `reloading` counts as running; `inactive` or `failed` counts as stopped. A unit
