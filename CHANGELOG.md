@@ -7,15 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-11
+
+Prerelease candidate with bundled agent 0.12.1, release ordinal 8 and
+unchanged voice payload 0.1.1. Installing the integration alone leaves
+the panel software unchanged.
+
 ### Fixed
 
 - Broker validation now returns to the form with an error when Home Assistant
   MQTT is unavailable, avoiding a loop that could freeze Core during setup or
-  broker changes (#303).
+  broker changes (#304, also shipped in stable 0.12.3 for #303).
 - Mesh binding admission now requires a reliable report for that peripheral or
   a complete read before adding a load or changing its command capabilities.
   Copied notification entries can refresh known values and names without
-  turning a sensor into a writable load (Refs #225).
+  turning a sensor into a writable load (#300, Refs #225).
+
+### Internal changes and documentation
+
+- Added plugin manifest and catalog validation. The internal option defaults
+  to off, the catalog is empty and there is no plugin installation or
+  execution support (#293).
+- Added regression tests for concurrent panel updates (#299).
+- Documented how to handle a network address change with a retained canary
+  baseline (#298). Automatic baseline relocation remains a proposal (#290).
+- Documented the proposed mesh availability design (#302). Mesh capacity and
+  availability work (A2, #301) is held and excluded from this prerelease.
+  Live validation remains open under #225.
+
+### Upgrade
+
+Before installing this agent on any armv7 panel, including the pilot and
+first-time Add panel, complete the designated pilot's read-only
+[controller-binding check](docs/brilliant-panel/i350-support.md#pre-release-check-on-the-existing-fleet).
+Keep existing rollback baselines through the agreed soak and finalize each
+named baseline only after sign-off, before the next agent update on that
+panel. See the [canary procedure](docs/canary-rollback.md).
 
 ## [0.13.0] - 2026-11-26
 
@@ -1523,7 +1550,8 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.12.2...v0.13.0
 [0.12.2]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.12.0...v0.12.1
