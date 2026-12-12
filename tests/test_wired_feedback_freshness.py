@@ -1321,6 +1321,7 @@ async def test_mesh_primary_feedback_is_unchanged() -> None:
         "brightness": 85,
         "mesh_requested": {"intensity": "333", "on": "1"},
         "mesh_write_deadline": 1080.0,
+        "mesh_write_rpc": "accepted",
         "mesh_write_status": "pending",
         "state": None,
     }

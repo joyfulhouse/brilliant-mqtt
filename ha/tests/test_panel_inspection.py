@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shlex
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 from custom_components.brilliant_mqtt import panel_inspection
 from custom_components.brilliant_mqtt.const import PANEL_VERSION_FILE
 from custom_components.brilliant_mqtt.panel_inspection import (
+    I350_BUS_CHECK,
     PANEL_INSPECTION_COMMAND,
     PanelCompatibilityError,
     PanelFacts,
@@ -140,6 +142,38 @@ async def test_inspection_returns_strict_facts_from_one_read_only_command() -> N
     assert shell.uploads == []
     assert shell.dir_uploads == []
     assert shell.file_uploads == []
+
+
+@pytest.mark.parametrize("failure", [None, "socket", "service", "import"])
+def test_i350_bus_check_requires_socket_active_service_and_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = tmp_path / "lib/message_bus_api/observer_interface.py"
+    module.parent.mkdir(parents=True)
+    module.write_text(
+        "raise ImportError('private path')" if failure == "import" else "class RPCObserver: pass"
+    )
+    # Use the test package in the isolated interpreter, never the real firmware.
+    command = I350_BUS_CHECK.replace("/var/run/brilliant/server_socket", "bus").replace(
+        panel_inspection._PANEL_PYTHON, shlex.quote(sys.executable)
+    )
+    command = command.replace("-I -B -c '", """-I -B -c 'import sys; sys.path.insert(0, "."); """)
+    service = 1 if failure == "service" else 0
+    with socket.socket(socket.AF_UNIX) as bus:
+        if failure != "socket":
+            bus.bind("bus")
+        result = subprocess.run(
+            ["/bin/sh", "-c", f"systemctl() {{ return {service}; }}; {command}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    assert (result.returncode == 0) is (failure is None)
+    assert result.stdout == ("ok\n" if failure is None else "")
+    assert result.stderr == ""
+    assert not list(module.parent.rglob("*.pyc"))
 
 
 def test_inspection_command_uses_fixed_read_only_compatibility_sources() -> None:

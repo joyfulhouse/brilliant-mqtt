@@ -24,6 +24,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from uuid import UUID
@@ -140,16 +141,11 @@ _BUS_LIB_DRIFT_SIGNATURE = re.compile(
 _UNREACHABLE_RECHECK_SECONDS = 300.0
 _LEGACY_RETIRE_TIMEOUT_SECONDS = 30.0
 _SHELL_CLOSE_TIMEOUT_SECONDS = 5.0
-# Bounded retry of the agent update's PRE-MUTATION SSH connect (#219). Transient
-# reachability faults (a stale neighbor entry on HA's VLAN leg, a panel Wi-Fi blip)
-# clear by waiting. Backoff before retry n is min(cap, base * 2**(n-1)) scaled by a
-# jitter factor in [0.5, 1.0]. The deadline starts when the FIRST attempt acquires
-# the fleet SSH lock, so time queued behind other panels' operations never consumes
-# the budget. After that: no retry is scheduled whose backoff would end past the
-# deadline, a retry's wait for the fleet lock is cut off at the deadline, and a retry
-# that gets the lock after the deadline does not connect. Total time after the first
-# lock acquisition is therefore at most the deadline plus one connect attempt (the
-# shell's connect timeout; two for an opt-in legacy re-pin, which is never retried).
+# One retry budget starts at first fleet SSH lock acquisition (#219). Connect
+# and identity probes have a shorter limit. Baseline rehearsal and the original
+# 120 s upload count against the overall deadline, leaving only the remainder
+# for one fenced replay, including backoff, reconnect and verification.
+_UPDATE_RETRY_DEADLINE_S = 300.0
 _CONNECT_RETRY_MAX_ATTEMPTS = 5
 _CONNECT_RETRY_BASE_DELAY_S = 5.0
 _CONNECT_RETRY_MAX_DELAY_S = 30.0
@@ -286,6 +282,10 @@ _SAFE_PANEL_OP_DETAILS["provisioning_recovery_required"] = (
 
 class _HostKeyChanged(Exception):
     """Pinned SSH host key no longer matches and auto-re-pin is disabled."""
+
+
+class ComponentSelectionChanged(Exception):
+    """The reviewed component operation no longer matches the panel."""
 
 
 @dataclass
@@ -795,18 +795,20 @@ class PanelManager:
         every lock acquisition and after every backoff and stops without connecting.
         The deadline runs from the first lock acquisition (see the constants).
         """
-        deadline: float | None = None
+        connect_deadline: float | None = None
         attempt = 0
         failure: OSError | asyncssh.Error | None = None
         try:
             while True:
                 attempt += 1
                 trace = _ConnectTrace(authorize=intent.authorize)
-                if deadline is None:
+                if connect_deadline is None:
                     await self._ssh_lock.acquire()
-                    deadline = _connect_retry_clock() + _CONNECT_RETRY_DEADLINE_S
+                    started = _connect_retry_clock()
+                    intent.deadline = started + _UPDATE_RETRY_DEADLINE_S
+                    connect_deadline = started + _CONNECT_RETRY_DEADLINE_S
                 else:
-                    remaining = deadline - _connect_retry_clock()
+                    remaining = connect_deadline - _connect_retry_clock()
                     if remaining <= 0:
                         raise _PanelConnectFailed(failure, attempt - 1) from None
                     try:
@@ -817,19 +819,19 @@ class PanelManager:
                 try:
                     if self._shutting_down:
                         raise _PanelConnectFailed(failure, attempt - 1, shutdown=True)
-                    if attempt > 1 and _connect_retry_clock() > deadline:
+                    if attempt > 1 and _connect_retry_clock() > connect_deadline:
                         raise _PanelConnectFailed(failure, attempt - 1)
                     self.update_status = {"stage": "connect", "attempt": attempt}
                     await intent.checkpoint(
                         "connect",
                         attempt=attempt,
                         max_attempts=_CONNECT_RETRY_MAX_ATTEMPTS,
-                        deadline=time.time() + deadline - _connect_retry_clock(),
+                        deadline=time.time() + intent.deadline - _connect_retry_clock(),
                     )
                     await intent.check_candidate(str(_payload_dir()))
                     shell: PanelShell | None = None
                     try:
-                        remaining = deadline - _connect_retry_clock()
+                        remaining = connect_deadline - _connect_retry_clock()
                         if remaining <= 0:
                             raise _PanelConnectFailed(failure, attempt - 1)
                         async with asyncio.timeout(remaining):
@@ -842,7 +844,7 @@ class PanelManager:
                                 shell, probe=True
                             )
                             await intent.check_candidate(str(_payload_dir()))
-                            if _connect_retry_clock() >= deadline:
+                            if _connect_retry_clock() >= connect_deadline:
                                 raise _PanelConnectFailed(None, attempt)
                     except (OSError, asyncssh.Error) as error:
                         if shell is not None:
@@ -880,7 +882,7 @@ class PanelManager:
                 if self._shutting_down:
                     raise _PanelConnectFailed(failure, attempt, shutdown=True) from None
                 delay = _connect_retry_delay(attempt)
-                if _connect_retry_clock() + delay > deadline:
+                if _connect_retry_clock() + delay > connect_deadline:
                     raise _PanelConnectFailed(failure, attempt) from None
                 _LOGGER.warning(
                     "%s: agent update connect attempt %d/%d failed (%s); retrying in %.1f s",
@@ -1867,6 +1869,58 @@ class PanelManager:
                 code = "canary_operation_failed"
             raise HomeAssistantError(f"{code}: see docs/canary-rollback.md") from None
 
+    async def _async_retry_archive(
+        self,
+        intent: UpdateIntent,
+        shell: AuthorizedShell,
+        raw: PanelShell,
+        error: Exception,
+        archive: bytes,
+    ) -> None:
+        """Retry only the immutable staging tarball, once, inside the original update."""
+        intent.authorize()
+        reason = _classify_transient_connect_failure(error)
+        if isinstance(error, (asyncssh.SFTPConnectionLost, asyncssh.SFTPNoConnection)):
+            reason = "connection_lost"
+        attempt = int(intent.data["attempt"])
+        pin = self.store.data.get(DATA_SSH_HOST_KEY)
+        if (
+            reason is None
+            or isinstance(error, PanelWriterError)
+            or not pin
+            or raw.pinned_host_key() != pin
+            or attempt >= _CONNECT_RETRY_MAX_ATTEMPTS
+        ):
+            raise error
+        delay = _connect_retry_delay(attempt)
+        remaining = intent.deadline - _connect_retry_clock()
+        if remaining <= delay:
+            raise error
+
+        # Keep both locks and the same adapter (including its MutationFence).
+        # A new adapter or the legacy re-pin path could rebase a stale writer.
+        async with asyncio.timeout(remaining):
+            self.update_status.update(
+                next_attempt=attempt + 1, retry_in_seconds=delay, error=reason
+            )
+            try:
+                await _connect_retry_sleep(delay)
+            finally:
+                self.update_status.pop("next_attempt", None)
+                self.update_status.pop("retry_in_seconds", None)
+            await intent.check_candidate(str(_payload_dir()))
+            await intent.checkpoint("transfer", attempt=attempt + 1)
+            await self._async_close_shell_or_raise(raw)
+            await intent.check_candidate(str(_payload_dir()))
+            if _connect_retry_clock() >= intent.deadline:
+                raise TimeoutError
+            self.update_status["attempt"] = attempt + 1
+            await shell.reconnect_for_transfer(pin)
+            if _connect_retry_clock() >= intent.deadline:
+                raise TimeoutError
+            await shell.put_bytes(archive, panel_ops._STAGING_TARBALL, 0o600)
+            self.update_status.pop("error", None)
+
     async def async_update_agent(
         self,
         progress: Callable[[int], None] | None = None,
@@ -1994,7 +2048,7 @@ class PanelManager:
                     self._escalate(summary)
                     raise self._translated_failure("update_failed", summary) from None
                 raw_shell = shell
-                shell = AuthorizedShell(shell, intent, str(_payload_dir()))
+                shell = AuthorizedShell(raw_shell, intent, str(_payload_dir()))
                 try:
                     _p(25)
                     self.update_status["stage"] = "admission"
@@ -2029,7 +2083,13 @@ class PanelManager:
                             env += f"\nBRILLIANT_DEPLOYMENT_ID={transaction.hex}\n"
                             await panel_ops.async_assert_no_mqtt_tls_downgrade(shell, env)
                             _p(40)
-                            await panel_ops.deploy_payload(shell, str(_payload_dir()), version)
+                            shell.retry_archive = partial(
+                                self._async_retry_archive, intent, shell, raw_shell
+                            )
+                            try:
+                                await panel_ops.deploy_payload(shell, str(_payload_dir()), version)
+                            finally:
+                                shell.retry_archive = None
                             self.update_status["stage"] = "activation"
                             _p(80)
                             await panel_ops.ensure_configs(shell, unit, env)
@@ -2298,7 +2358,9 @@ class PanelManager:
             data[CONF_HUE_CA_CERT] = ca_pem
         return data
 
-    async def _async_component_mutation(self, component_id: str, *, enabled: bool) -> None:
+    async def _async_component_mutation(
+        self, component_id: str, *, enabled: bool, authorized: Callable[[], bool] | None
+    ) -> None:
         """Settle remote command, close, flag, and repair state as one unit."""
         from .components import REGISTRY  # lazy: components imports manager
 
@@ -2311,6 +2373,8 @@ class PanelManager:
         # the Hue CA, so the prior state, the install inputs, the remote operation and
         # the persisted selection below form one serialized unit.
         async with self._ssh_lock:
+            if authorized is not None and (self._shutting_down or not authorized()):
+                raise ComponentSelectionChanged
             stored_components = self.store.data.get(CONF_COMPONENTS, {})
             stored_enabled = stored_components.get(component_id)
             previous_enabled = stored_enabled if isinstance(stored_enabled, bool) else not enabled
@@ -2321,6 +2385,14 @@ class PanelManager:
             try:
                 shell = await self._connect_for_repair()
                 try:
+                    if (
+                        not enabled
+                        and component_id in (COMPONENT_WIFI_WATCHDOG, COMPONENT_BUS_WATCHDOG)
+                        and await async_core_code_policy(self.hass, shell, self.panel) == "frozen"
+                    ):
+                        raise panel_ops.ReleaseCodeChangeRefused("baseline_retained_finalize_first")
+                    if authorized is not None and (self._shutting_down or not authorized()):
+                        raise ComponentSelectionChanged
                     if enabled and component_id == COMPONENT_BRIDGE:
                         await self._async_install_bridge(shell)
                     elif enabled:
@@ -2342,6 +2414,13 @@ class PanelManager:
                         close_ok = await self._async_close_shell(shell)
                     except asyncio.CancelledError as error:
                         failure = failure or error
+
+            if close_ok and isinstance(
+                failure, (ComponentSelectionChanged, panel_ops.ReleaseCodeChangeRefused)
+            ):
+                # Admission refused the change before mutation. Leave any existing
+                # repair and the exact selection untouched.
+                raise failure
 
             # A proven remote success is the strongest available desired-state
             # evidence even if SSH close is ambiguous. If the remote operation did
@@ -2380,12 +2459,15 @@ class PanelManager:
         component_id: str,
         *,
         enabled: bool,
+        authorized: Callable[[], bool] | None = None,
     ) -> None:
         """Drain one mutation through caller cancellation, then re-raise it."""
 
         async def settle() -> BaseException | None:
             try:
-                await self._async_component_mutation(component_id, enabled=enabled)
+                await self._async_component_mutation(
+                    component_id, enabled=enabled, authorized=authorized
+                )
             except BaseException as error:
                 # A shield abandoned by caller cancellation logs a later child
                 # exception before the caller can retrieve it. Return the outcome
@@ -2433,7 +2515,9 @@ class PanelManager:
         if failure is not None:
             raise failure
 
-    async def async_install_component(self, component_id: str) -> None:
+    async def async_install_component(
+        self, component_id: str, *, authorized: Callable[[], bool] | None = None
+    ) -> None:
         """SSH-install a component, then record it as selected.
 
         ``components.py`` imports ``manager`` at module top level, so REGISTRY is
@@ -2444,9 +2528,13 @@ class PanelManager:
         component = REGISTRY[component_id]
         if component.deprecated:
             raise PanelOpError("component_deprecated") from None
-        await self._async_settle_component_mutation(component_id, enabled=True)
+        await self._async_settle_component_mutation(
+            component_id, enabled=True, authorized=authorized
+        )
 
-    async def async_remove_component(self, component_id: str) -> None:
+    async def async_remove_component(
+        self, component_id: str, *, authorized: Callable[[], bool] | None = None
+    ) -> None:
         """SSH-remove a component, then clear its selection.
 
         ``components.py`` imports ``manager`` at module top level, so REGISTRY is
@@ -2460,7 +2548,9 @@ class PanelManager:
                 raise PanelOpError("legacy_ha_mirror_retirement_unverified") from None
             self._notify()
             return
-        await self._async_settle_component_mutation(component_id, enabled=False)
+        await self._async_settle_component_mutation(
+            component_id, enabled=False, authorized=authorized
+        )
 
     async def async_set_voice_enabled(self, enabled: bool) -> None:
         """Enable (deploy+start) or disable (uninstall) the voice satellite on the panel.

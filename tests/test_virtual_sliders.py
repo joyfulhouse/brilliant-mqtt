@@ -1650,6 +1650,79 @@ async def test_bottom_out_and_return_are_not_taps_and_real_taps_still_toggle(
     await ctrl.shutdown()
 
 
+@pytest.mark.parametrize("mode", ["virtual_dimmer", "stepped", "gesture_50"])
+async def test_light_feedback_does_not_clear_bottom_contact_window(
+    tmp_path: Path, mode: str
+) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start(mode)
+    await rig.host.simulate_bus_write("intensity", 310)
+    await rig.sleep.release_all()
+    rig.clock.advance(0.5)
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_light", '{"state":"OFF"}')
+    rig.clock.advance(0.25)
+    await rig.host.simulate_bus_write("on", 0)
+    assert rig.host.variables["on"] == 1
+    assert rig.host.variables["intensity"] == (500 if mode == "gesture_50" else 100)
+    await rig.host.simulate_bus_write("on", 1)
+    await rig.sleep.release_all()
+    assert not ctrl.state_for("fan").is_on
+    assert not any(e["event_type"].endswith("_tap") for e in rig.events())
+    if mode == "gesture_50":
+        assert [(e["event_type"], e["step_delta"]) for e in rig.events()] == [("swipe_down", 2)]
+    elif mode == "stepped":
+        assert [e["event_type"] for e in rig.events()] == ["step_2", "step_1"]
+
+    rig.clock.advance(0.001)
+    await rig.host.simulate_bus_write("on", 0)
+    await rig.sleep.release_all()
+    assert rig.events()[-1]["event_type"] == "single_tap"
+    assert ctrl.state_for("fan").is_on
+    await ctrl.shutdown()
+
+
+async def test_mode_change_during_state_publish_preserves_dimmer_swipe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("virtual_dimmer")
+    publish = rig.mqtt.publish
+
+    async def change_mode(topic: str, payload: str, retain: bool = False) -> None:
+        await publish(topic, payload, retain)
+        if retain and json.loads(payload)["mode"] == "virtual_dimmer":
+            await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_mode", "gesture_50")
+
+    monkeypatch.setattr(rig.mqtt, "publish", change_mode)
+    await rig.host.simulate_bus_write("intensity", 250)
+    assert rig.host.variables["intensity"] == 500
+    (event,) = rig.events()
+    assert event["event_type"] == "swipe_down"
+    assert event["raw_intensity"] == 250
+    assert "step_delta" not in event
+    await ctrl.shutdown()
+
+
+async def test_bottom_contact_snaps_before_mqtt_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("stepped")
+    await rig.host.simulate_bus_write("intensity", 310)
+    publish = rig.mqtt.publish
+
+    async def check_position(topic: str, payload: str, retain: bool = False) -> None:
+        assert rig.host.variables["on"] == 1
+        assert rig.host.variables["intensity"] == 100
+        await publish(topic, payload, retain)
+
+    monkeypatch.setattr(rig.mqtt, "publish", check_position)
+    await rig.host.simulate_bus_write("on", 0)
+    await rig.sleep.release_all()
+    assert [e["event_type"] for e in rig.events()] == ["step_1"]
+    await ctrl.shutdown()
+
+
 async def test_ble_replay_ignored_and_double_scene_plus_raw_tap(tmp_path: Path) -> None:
     class ReplayingHost(FakeVirtualPeripheralHost):
         async def start(self) -> None:

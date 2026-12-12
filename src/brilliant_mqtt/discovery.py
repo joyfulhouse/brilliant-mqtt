@@ -30,7 +30,10 @@ _MESH_WRITE_STATUS_TEMPLATE = """
 _MESH_WRITE_ATTRIBUTES_TEMPLATE = """
 {%- set requested = value_json.get('mesh_requested') -%}
 {%- set deadline = value_json.get('mesh_write_deadline') -%}
+{%- set rpc = value_json.get('mesh_write_rpc') -%}
 {{- {'mesh_requested': requested if requested is mapping else {},
+     'mesh_write_rpc': rpc if value_json.get('mesh_write_status') in ['pending', 'unconfirmed']
+       and rpc in ['accepted', 'unknown'] else none,
      'mesh_write_deadline': deadline if deadline is number and deadline is not boolean
        and deadline - deadline == 0 else none} | tojson -}}
 """.strip()

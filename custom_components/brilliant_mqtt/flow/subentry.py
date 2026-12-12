@@ -20,9 +20,12 @@ from homeassistant.const import CONF_NAME
 from homeassistant.core import callback
 
 from .. import _fleet_lock
+from ..components import REGISTRY, optional
 from ..const import (
+    COMPONENT_BUS_WATCHDOG,
     COMPONENT_HUE_CA,
     COMPONENT_VOICE,
+    COMPONENT_WIFI_WATCHDOG,
     CONF_FEATURE_OVERRIDES,
     CONF_HOST,
     CONF_HOT_POLL_SECONDS,
@@ -35,9 +38,17 @@ from ..const import (
     DEFAULT_VOICE_WAKE_WORD,
     SUBENTRY_TYPE_PANEL,
 )
-from ..entry_data import EntryDataError, FleetConfig, PanelConfig, effective_hue_ca_cert
+from ..entry_data import (
+    EntryDataError,
+    FleetConfig,
+    FleetPanelStore,
+    PanelConfig,
+    effective_hue_ca_cert,
+)
+from ..manager import ComponentSelectionChanged, _HostKeyChanged
 from ..migration_coordinator import migration_blocks_entry_writes
 from ..panel_inspection import PanelCompatibilityError, PanelFacts
+from ..panel_ops import ReleaseCodeChangeRefused
 from ..panel_provisioner import PanelProvisioningError, ProvisionedPanel
 from ..shell import HostIdentity, PanelIdentityError
 from . import gateway
@@ -68,6 +79,24 @@ from .support import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Only local recipes with reviewed, explicit disclosure. Never automatically
+# make a new registry entry (or the legacy voice download) actionable here.
+_LOCAL_COMPONENTS = {
+    COMPONENT_WIFI_WATCHDOG: (
+        "Recovers lost Wi-Fi by reconnecting, restarting networking and, as a last "
+        "resort, rebooting the panel. Removal deletes the watchdog logs and state."
+    ),
+    COMPONENT_BUS_WATCHDOG: (
+        "Can reboot the panel after a prolonged message bus outage. "
+        "Removal deletes the watchdog logs and state."
+    ),
+    COMPONENT_HUE_CA: (
+        "A timer adds your configured public diyHue CA to the panel's Hue trust bundle "
+        "after firmware updates. Removal deletes the timer, helper and its copy of the "
+        "certificate. It does not revoke trust already added to the bundle."
+    ),
+}
+
 
 class PanelSubentryFlow(ConfigSubentryFlow, _PanelOnboardingMixin):
     """Add one panel while inheriting the exact parent fleet configuration."""
@@ -75,6 +104,9 @@ class PanelSubentryFlow(ConfigSubentryFlow, _PanelOnboardingMixin):
     def __init__(self) -> None:
         self._init_panel_onboarding()
         self._reconfigure_expected: PanelConfig | None = None
+        self._component_id: str | None = None
+        self._component_ca: str | None = None
+        self._component_task: asyncio.Task[str] | None = None
         self._reconfigure_host: str | None = None
         self._rebind_identity: HostIdentity | None = None
         self._rebind_facts: PanelFacts | None = None
@@ -522,11 +554,160 @@ class PanelSubentryFlow(ConfigSubentryFlow, _PanelOnboardingMixin):
         self,
         user_input: dict[str, Any] | None = None,
     ) -> SubentryFlowResult:
-        """Route component mutation to the existing observable config entities."""
-        del user_input
-        if self._reconfigure_target() is None:
+        """Browse the local registry without connecting to the panel."""
+        target = self._reconfigure_target()
+        if target is None:
             return self.async_abort(reason="invalid_parent")
-        return self.async_abort(reason="manage_components_with_panel_entities")
+        entry, _, panel = target
+        if not self._capture_or_compare_reconfigure(panel):
+            return self.async_abort(reason="parent_changed")
+        choices = {
+            item.id: f"{item.label} ({'selected' if panel.components.get(item.id) else 'off'})"
+            for item in optional()
+            if item.id in _LOCAL_COMPONENTS
+        }
+        if user_input is None:
+            return self.async_show_form(
+                step_id="components",
+                data_schema=vol.Schema({vol.Required("component"): vol.In(choices)}),
+                description_placeholders={
+                    "panel": panel.panel,
+                    "voice": "selected" if panel.components.get(COMPONENT_VOICE) else "off",
+                },
+            )
+        component_id = user_input.get("component")
+        if (
+            set(user_input) != {"component"}
+            or not isinstance(component_id, str)
+            or component_id not in choices
+        ):
+            return self.async_abort(reason="invalid_flow_state")
+        if component_id == COMPONENT_HUE_CA and not panel.components.get(component_id):
+            try:
+                self._component_ca = effective_hue_ca_cert(
+                    panel.feature_overrides, FleetConfig.from_entry(entry).hue_ca_cert
+                )
+            except EntryDataError:
+                return self.async_abort(reason="invalid_parent")
+            if not self._component_ca:
+                return self.async_abort(reason="component_ca_missing")
+        self._component_id = component_id
+        return await self.async_step_component_confirm()
+
+    async def async_step_component_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Bind one explicit install or removal to the reviewed panel snapshot."""
+        component_id = self._component_id
+        panel = self._reconfigure_expected
+        if panel is None or component_id is None or self._component_task is not None:
+            return self.async_abort(reason="invalid_flow_state")
+        install = not panel.components.get(component_id)
+        if (
+            user_input is not None
+            and set(user_input) == {"confirm"}
+            and user_input["confirm"] is True
+        ):
+            self._component_task = self.hass.async_create_task(
+                self._async_apply_component(panel, component_id, install),
+                "brilliant-mqtt-component-change",
+                eager_start=False,
+            )
+            return await self.async_step_component_progress()
+        return self.async_show_form(
+            step_id="component_confirm",
+            data_schema=vol.Schema({vol.Required("confirm", default=False): bool}),
+            description_placeholders={
+                "panel": panel.panel,
+                "component": REGISTRY[component_id].label,
+                "action": "Install" if install else "Remove",
+                "details": _LOCAL_COMPONENTS[component_id],
+            },
+            errors={"confirm": "confirmation_required"} if user_input is not None else {},
+        )
+
+    async def _async_apply_component(
+        self, panel: PanelConfig, component_id: str, install: bool
+    ) -> str:
+        from ..fleet_manager import FleetManager
+
+        target = self._reconfigure_target()
+        if target is None or target[2] != panel:
+            return "parent_changed"
+        entry, subentry, _ = target
+        candidate = getattr(entry, "runtime_data", None)
+        if not isinstance(candidate, FleetManager):
+            return "runtime_unavailable"
+        runtime = candidate
+        panel_id = subentry.subentry_id
+        manager = runtime.panels.get(panel_id)
+        if manager is None or panel_id not in runtime.runtime_owned_panel_ids:
+            return "runtime_unavailable"
+
+        def authorized() -> bool:
+            # Called under the same SSH lock used by switches and CA edits.
+            # HA cancels the progress task when the flow closes. Withdraw
+            # queued work, while letting the manager settle any started write.
+            if self._component_task is None or self._component_task.cancelling():
+                return False
+            current = self._reconfigure_target()
+            store = manager.store
+            return (
+                current is not None
+                and current[0] is entry
+                and current[1] is subentry
+                and current[2] == panel
+                and not migration_blocks_entry_writes(self.hass)
+                and getattr(entry, "runtime_data", None) is runtime
+                and runtime.panels.get(panel_id) is manager
+                and panel_id in runtime.runtime_owned_panel_ids
+                and isinstance(store, FleetPanelStore)
+                and store.entry is entry
+                and store.subentry is subentry
+                and (
+                    self._component_ca is None
+                    or self._component_ca
+                    == effective_hue_ca_cert(
+                        panel.feature_overrides, FleetConfig.from_entry(entry).hue_ca_cert
+                    )
+                )
+            )
+
+        try:
+            action = manager.async_install_component if install else manager.async_remove_component
+            await action(component_id, authorized=authorized)
+        except ComponentSelectionChanged:
+            return "parent_changed"
+        except _HostKeyChanged:
+            return "component_identity_changed"
+        except ReleaseCodeChangeRefused as error:
+            if str(error) == "baseline_retained_finalize_first":
+                return "component_baseline_retained"
+            return "component_update_required"
+        except Exception as error:
+            _LOGGER.warning("Component operation failed (%s)", type(error).__name__)
+            return "component_failed"
+        return "reconfigure_successful"
+
+    async def async_step_component_progress(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        task = self._component_task
+        if task is None:
+            return self.async_abort(reason="invalid_flow_state")
+        if not task.done():
+            return self.async_show_progress(
+                step_id="component_progress", progress_action="component_change", progress_task=task
+            )
+        return self.async_show_progress_done(next_step_id="component_result")
+
+    async def async_step_component_result(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        task = self._component_task
+        if task is None or not task.done() or task.cancelled():
+            return self.async_abort(reason="invalid_flow_state")
+        return self.async_abort(reason=task.result())
 
     async def async_step_rebind(
         self,

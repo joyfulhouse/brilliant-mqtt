@@ -276,6 +276,26 @@ async def test_watchdog_enablement_refuses_code_while_baseline_retained(
 
 
 @pytest.mark.parametrize("watchdog", (COMPONENT_WIFI_WATCHDOG, COMPONENT_BUS_WATCHDOG))
+@pytest.mark.parametrize("retained", _RETAINED)
+async def test_watchdog_removal_keeps_retained_code(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, retained: str, watchdog: str
+) -> None:
+    shell = FakeShell()
+    _entry, manager = _fleet_panel_manager(hass)
+    _retain(monkeypatch, shell, retained)
+    before = dict(manager.store.data)
+    with (
+        patch.object(manager, "_shell", return_value=shell),
+        pytest.raises(panel_ops.ReleaseCodeChangeRefused, match="baseline_retained_finalize_first"),
+    ):
+        await manager.async_remove_component(watchdog)
+    assert manager.store.data == before
+    assert not shell.commands
+    assert not shell.connected
+    await manager.async_shutdown()
+
+
+@pytest.mark.parametrize("watchdog", (COMPONENT_WIFI_WATCHDOG, COMPONENT_BUS_WATCHDOG))
 async def test_watchdog_enablement_never_upgrades_installed_code(
     hass: HomeAssistant, payload_dir: Path, watchdog: str
 ) -> None:

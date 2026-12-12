@@ -20,7 +20,7 @@ from typing import Protocol, cast
 import asyncssh
 from asyncssh import SFTPAttrs
 
-from .mutation_fence import MutationFence, command_status
+from .mutation_fence import MutationFence, PanelWriterError, command_status
 
 _CONNECT_TIMEOUT = 15
 _LOGIN_TIMEOUT = 15
@@ -665,11 +665,13 @@ class _ShellOperations:
 
     async def run(self, command: str) -> RunResult:
         conn = self._require_conn()
-        result = await conn.run(
-            await self._fence.wrap(conn, command),
-            check=False,
-            timeout=_OPERATION_TIMEOUT,
-        )
+        wrapped = await self._fence.wrap(conn, command)
+        try:
+            result = await conn.run(wrapped, check=False, timeout=_OPERATION_TIMEOUT)
+        except asyncssh.ChannelOpenError as error:
+            # Even reboot needs an accepted command channel before a disconnect
+            # can count as a successful dispatch.
+            raise PanelWriterError("panel_writer_unsettled") from error
         return RunResult(
             exit_status=command_status(result.exit_status, str(result.stderr or "")),
             stdout=str(result.stdout or ""),

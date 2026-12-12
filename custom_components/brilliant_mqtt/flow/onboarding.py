@@ -39,6 +39,7 @@ from ..panel_provisioner import (
 )
 from ..provisioning_journal import (
     PROVISIONING_ERROR_CODES,
+    ProvisioningPhase,
     ProvisioningRecord,
     RetainedRollback,
     _redact_text,
@@ -558,7 +559,7 @@ class _PanelOnboardingMixin:
     async def async_step_panel_discard_unactivated(
         self, user_input: dict[str, Any] | None = None
     ) -> _OnboardingResult:
-        """Drop an armed baseline that never received an execution journal."""
+        """Drop a proven unactivated baseline with no remaining execution journal."""
         flow = cast(_FlowSurface, self)
         retained = self._unactivated_discard
         identity, host, password = self._panel_identity, self._panel_host, self._panel_root_password
@@ -673,9 +674,17 @@ class _PanelOnboardingMixin:
                     )
                     if not self._submitted_operation_owned():
                         return flow.async_abort(reason="invalid_flow_state")
-                    retained = await gateway.async_ownerless_recovery_candidate(
-                        flow.hass, host, identity
+                    # Staged cleanup removes only the inactive candidate. Its
+                    # armed capture still needs separate proof and consent.
+                    staged = record.phase is ProvisioningPhase.STAGED
+                    select = (
+                        gateway.async_ownerless_unactivated_candidate
+                        if staged
+                        else gateway.async_ownerless_recovery_candidate
                     )
+                    retained = await select(flow.hass, host, identity)
+                    if retained is None or not retained.matches_onboarding(record):
+                        raise PanelProvisioningError("ownerless_recovery_unavailable")
                 except asyncio.CancelledError:
                     self._journal_recover = None
                     self._panel_root_password = None
@@ -693,8 +702,9 @@ class _PanelOnboardingMixin:
                 if not self._submitted_operation_owned():
                     return flow.async_abort(reason="invalid_flow_state")
                 self._journal_recover = None
-                if retained is None:
-                    return await self.async_step_panel_confirm()
+                if staged:
+                    self._unactivated_discard = retained
+                    return await self.async_step_panel_discard_unactivated()
                 self._retained_finalize = retained
                 return await self.async_step_panel_finalize_retained()
         self._arm_preprovision_idle_timeout()

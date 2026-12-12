@@ -10,7 +10,6 @@ import pytest
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.mesh_pending import (
     MESH_CONFIRM_SECONDS,
-    PENDING_RPC_RECEIPT,
     MeshPending,
     PendingMeshWrite,
 )
@@ -51,7 +50,11 @@ class _Harness:
     def arm(self, *, unresolved: bool) -> tuple[int, PendingMeshWrite]:
         generation = self.mesh.begin(PID)
         pending = self.mesh.arm(
-            PID, generation, {"on": "0"}, PENDING_RPC_RECEIPT, rpc_unresolved=unresolved
+            PID,
+            generation,
+            {"on": "0"},
+            None if unresolved else "receipt",
+            rpc_unresolved=unresolved,
         )
         assert pending is not None
         self.events.clear()
@@ -171,6 +174,7 @@ async def test_inconclusive_outcome_only_clears_the_flag(outcome: BaseException)
     await _turns()
 
     assert not pending.rpc_unresolved
+    assert harness.mesh.project(PID, {"mesh_write_status": "idle"})["mesh_write_rpc"] == "unknown"
     assert harness.mesh.confirm_tasks_view[PID] is resolver
     assert pending.deadline == 1000.0 + MESH_CONFIRM_SECONDS
     assert harness.events == []

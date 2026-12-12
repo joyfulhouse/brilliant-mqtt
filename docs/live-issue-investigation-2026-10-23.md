@@ -18,7 +18,7 @@ are excluded. All eight residual issues remain open.
 > One update first failed while connecting from Home Assistant to the panel;
 > bounded retry/resume is tracked in #219. Rollback rehearsal and responsiveness
 > measurements remain outstanding, and the issue dispositions below are
-> unchanged. The rest of this document is the original dated record.
+> unchanged. The #173 section includes a separate October 26 network follow-up.
 
 ## Repository and candidate state
 
@@ -115,12 +115,12 @@ No candidate was deployed. Upgrade, fresh deployment-correlated health, live
 rollback, response measurements, and the minimum one-day final-byte soak remain
 unperformed. #164 remains open, including the network dependency below.
 
-## #173: current neighbor-resolution failure
+## #173: neighbor-resolution failure on 2026-10-23
 
 The previous issue discussion already localized the immediate failure to
 unresolved broker-host neighbor entries; temporary normally-aging neighbor
-entries restored connections but did not repair ARP delivery. Current observations
-reproduce the failure without repeating that intervention.
+entries restored connections but did not repair ARP delivery. The October 23
+observations reproduced the failure without repeating that intervention.
 
 At approximately 01:57 UTC, three affected clients lacked resolved broker-host
 neighbor entries. The affected clients and a working comparison associate with
@@ -159,15 +159,15 @@ transmissions for the captured suspect, with zero kernel drops. That later
 capture corroborates continued broker-side handshake attempts; it is not the
 same observation window as the three simultaneous captures.
 
-**Supported finding:** broker neighbor discovery remains unresolved while
-ordinary connection retries continue. ARP requests are visible on broker egress
+**October 23 finding.** Broker neighbor discovery failed while ordinary
+connection retries continued. ARP requests were visible on broker egress
 and at another wireless receiver but absent at the affected panel's capture
 point. Broker-namespace SYN-ACK observation does not prove physical egress when
 neighbor resolution is incomplete.
 
-**Unresolved cause:** the exact loss point between broker egress, switching,
-AP forwarding, and the affected panel's receive path. Missing trusted access to
-the relevant AP/switch capture boundary prevents finer localization. Missing
+**October 23 limits.** The captures could not distinguish loss at the switch,
+AP or panel receiver. Missing trusted access to the relevant AP/switch
+capture boundary prevented finer localization. Missing
 host-key pins also prevented SSH collection on the same-AP comparison and a
 third affected panel; verification was not bypassed.
 
@@ -176,9 +176,36 @@ flag. This is a status snapshot, not proof of a fresh exchange: direct TCP and
 packet evidence takes precedence for this incident. No new retained-state
 freshness guarantee is inferred.
 
-No infrastructure change, station reconnect, neighbor seeding, or repair was
-performed. There is no post-repair recurrence observation or command-delivery
-qualification. #173 remains open.
+The October 23 investigation made no infrastructure change, reconnected no
+stations and seeded no neighbor entries.
+
+### 2026-10-26 follow-up on AP recovery
+
+The [October 26 update on #173](https://github.com/joyfulhouse/brilliant-mqtt/issues/173#issuecomment-6428429895)
+localized the loss to delivery from one AP's radio to its clients. Broadcast
+ARP requests reached the radio interface, yet all four panels on that AP,
+including the connected comparison, received no broadcast or multicast frames
+from other hosts in 25 seconds. Unicast still worked. A panel on another AP
+of the same model and firmware received over 300 such group frames in under
+25 seconds. Missing ARP replies left the broker host unable to resolve panel
+addresses and transmit handshake replies.
+
+Reapplying the existing configuration had no effect. One soft restart of the
+AP restored delivery with the same configuration. The affected panels had no
+Wi-Fi watchdog running. Each received 16-19 ARP requests from other hosts in
+20 seconds after the restart. All four answered the broker host's ARP requests,
+and TCP connections from the broker host to each panel succeeded in 300-500 ms.
+The trigger remains unknown.
+
+**#173 remains open.** Fresh panel-to-broker MQTT sessions and command delivery
+still need verification. The update announced a 48-hour watch of broadcast
+reception and broker-host connectivity every 30 minutes. No results were
+posted in the available issue comments. As described in the
+[recovery guidance](TROUBLESHOOTING.md), record results for each affected
+panel and a control, including coverage gaps and any recurrence. Later Home
+Assistant health snapshots, retained `online` state, elapsed time and the
+separate pilot software soak cannot establish that coverage or rule out
+recurrence.
 
 ## #214: new reporter evidence
 

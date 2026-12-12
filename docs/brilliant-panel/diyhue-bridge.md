@@ -176,6 +176,63 @@ A firmware OTA wipes **both** `/data` (the CA bundle) and `/etc/systemd/system/`
   No physical slider latency fix is claimed. Brightness is approximate
   (intensity 0–1000 ↔ HA 0–255, localtuya calibration slop); on/off is exact.
 
+### Offline reflection timing for #153
+
+Replay the [synthetic trace](../../tests/fixtures/diyhue_reflection.csv) from
+the repository root. The [analyzer](../../tools/diyhue_reflection.py) reads
+standard input and prints aggregate JSON. It makes no requests and leaves
+both diyHue polling paths unchanged.
+
+```sh
+uv run --offline --frozen python -m tools.diyhue_reflection \
+  --end-ms 2000 --timeout-ms 1000 --stages arrival cache api read display settled \
+  < tests/fixtures/diyhue_reflection.csv
+```
+
+The fixture has four HA changes on two lights. Two API matches take 250 ms
+each. One change is superseded and one is still pending at the end. The
+first display match takes 425 ms. A regression invalidates the first
+settlement, so the retained settlement takes 700 ms. All times are invented.
+
+For an independently collected trace, use one synchronized observation
+window per mode and panel. Supply only stages covered throughout the window.
+Keep raw observations private. Use at most 50,000 headerless rows in time
+order (file order breaks ties), each containing
+`elapsed_ms,light_number,stage,change_number`. Times are nonnegative integer
+milliseconds from a common origin. Use positive local light numbers and
+strictly increasing change numbers per light, each up to nine digits.
+
+| Stage | Observation |
+|---|---|
+| `ha` | Authoritative HA change, starts the clock for every stage |
+| `arrival` | HA event received at diyHue |
+| `cache` | Matching commit to the served Hue cache |
+| `api` | Observer's Hue v1 response |
+| `read` | Native panel v1 read, one row per tracked light in the response |
+| `display` | Independently observed native panel display |
+| `settled` | Explicit confirmation under a predeclared stability rule, after a matching display |
+
+Correlate observations before replay. Use the HA change number only for a
+verified match of mapped value and availability. Use zero for a mismatch
+or pre-window state. Keep mismatches to capture panel read intervals and
+display regressions. Exclude ambiguous traces from qualification, including
+repeated values that cannot be attributed reliably. The tool cannot verify
+clock alignment, matching, coverage or the stability rule.
+
+Each stage keeps its first match through the inclusive timeout. An observed
+display regression clears settlement while preserving first display time.
+Unmatched changes count as superseded if replaced on the same light before
+the deadline, timed out once the deadline passes, or unresolved if the
+window ends early. The sample count after coalescing is events minus
+superseded for that stage. Median, nearest-rank p95 and maximum use matches
+only. Read intervals pool consecutive reads per light, including mismatches.
+Empty distributions have null timings. Omitted stages remain unmeasured.
+
+Use identical rules and comparable workloads in both modes. Record clock
+uncertainty, coverage and sampling cadence separately. Observer GETs can
+accelerate the default refresh loop, so keep active and idle runs separate.
+See the [remaining qualification work](diyhue-event-reflection-proposal.md#remaining-work-in-order).
+
 ## Operational runbook
 
 **Pair diyHue with the panels (one-time — the link button does NOT work)**

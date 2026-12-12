@@ -114,18 +114,35 @@ async def test_disabled_unmatched_or_absent_skip(
     assert not harness.events
 
 
-async def test_pending_cancel_prevents_restart(tmp_path: Path) -> None:
+@pytest.mark.parametrize("delivered", [False, True])
+@pytest.mark.parametrize("boundary", ["entry", "restart"])
+async def test_pending_cancel_prevents_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivered: bool, boundary: str
+) -> None:
     shell = RehearsalShell(tmp_path)
+    shell.install()
+    before = await panel_ops.snapshot_panel(shell)
+    shell.commands.clear()
+    monkeypatch.setenv(pilot.PILOT_ENV, PIN)
+    harness = _Harness()
 
     async def attempt() -> None:
         owner = asyncio.current_task()
         assert owner is not None
         owner.cancel()
-        await pilot._restart(shell)
+        if delivered:
+            # A dependency caught the cancellation without clearing the request.
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.sleep(0)
+        if boundary == "entry":
+            await pilot.async_rehearse(shell, before, PIN, "office", harness.observer_factory, 90)
+        else:
+            await pilot._restart(shell)
 
     with pytest.raises(asyncio.CancelledError):
         await asyncio.create_task(attempt())
     assert not shell.commands
+    assert not harness.events
 
 
 async def test_hung_acknowledgements_are_bounded(

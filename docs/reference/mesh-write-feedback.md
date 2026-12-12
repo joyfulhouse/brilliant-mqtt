@@ -14,6 +14,11 @@ three additional keys for mesh LIGHT/SWITCH primaries:
 | `mesh_requested` | Normalized native target names and string values while pending; `{}` otherwise. |
 | `mesh_write_deadline` | Fixed UTC Unix seconds while pending; JSON `null` otherwise. |
 
+During `pending` and `unconfirmed`, an additional `mesh_write_rpc` field
+reports whether the bridge received native transport acceptance. Only
+`accepted` and `unknown` are published. Raw receipts and errors stay out of
+this field. Older agents omit it.
+
 For example, a synthetic dimmer awaiting an OFF observation may publish:
 
 ```json
@@ -21,6 +26,7 @@ For example, a synthetic dimmer awaiting an OFF observation may publish:
   "state": null,
   "brightness": 153,
   "mesh_write_status": "pending",
+  "mesh_write_rpc": "accepted",
   "mesh_requested": {"on": "0"},
   "mesh_write_deadline": 2000000080.0
 }
@@ -64,7 +70,7 @@ sweep remains a follow-up.
 
 A write still running at the bus adapter's 5 second caller deadline is
 unresolved, not failed. The native RPC keeps running detached, and the
-bridge arms normal pending feedback with a placeholder receipt. The admission
+bridge arms normal pending feedback without an acceptance receipt. The admission
 ticket that carried the write later reports the RPC's outcome (issue #225):
 
 - **Still running:** the mirror still carries the pre-write value, so a
@@ -103,10 +109,24 @@ and resume observed state, so a pre-reconnect match cannot confirm afterward.
 Each mesh primary has one additional MQTT sensor named `<load name> Write
 status`, with unique ID `<existing sanitized base>_mesh_write_status`. It is a
 diagnostic entity disabled by default. Enable it in the entity settings to
-inspect the status and the `mesh_requested` / `mesh_write_deadline` attributes.
+inspect the status, `mesh_requested`, `mesh_write_deadline` and `mesh_write_rpc`.
+The RPC attribute is null for older messages, invalid values and statuses
+outside `pending` and `unconfirmed`.
 It uses the same state topic and expires after 80 seconds without messages.
 Existing primary entities and consumers ignoring the new keys retain their
 prior behavior.
+
+| Write status | RPC | Operator action |
+| --- | --- | --- |
+| `pending` | `accepted` | Allow the full 80 s hold. The native mirror has reverted as late as 75.2 s. Check the deadline before treating an unknown primary as a fault. |
+| `pending` | `unknown` | Acceptance is uncertain. The RPC may still be running or may have timed out. Avoid blind retries. A late acceptance changes the attribute and starts a fresh 80 s hold. |
+| `unconfirmed` | `accepted` | Check observation freshness and session continuity. Confirmation needs a matching capture no older than 10 s at expiry. |
+| `unconfirmed` | `unknown` | Check for repeated native timeouts and peer forwarding errors on the leader. Verify the load independently. This result alone cannot diagnose a peer outage. |
+
+On retained replay, an expired pending message also renders `unconfirmed`.
+Check publisher health and message freshness before interpreting its RPC
+attribute. See [release qualification](release-qualification.md#response-measurements)
+for independent response times compared with primary display latency.
 
 On rollback or downgrade, an older agent does not remove this diagnostic's
 retained discovery configuration, so an orphaned entity can remain. Remove

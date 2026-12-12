@@ -52,12 +52,6 @@ MESH_CONFIRM_MAX_OBSERVATION_AGE_S = 10.0
 # receipts always log at WARNING — those are the known-failed deliveries).
 _MESH_RECEIPT_LOG_SAMPLE_EVERY = 10
 
-# Placeholder receipt for a mesh write whose RPC outran the bus adapter's
-# caller deadline (#72): the write is UNRESOLVED, not failed — it keeps running
-# detached in the adapter — so the pending record is armed as for an accepted
-# write. Logged wherever a receipt is; replaced by the late receipt (#225).
-PENDING_RPC_RECEIPT = "<rpc pending after caller deadline>"
-
 
 @dataclass
 class PendingMeshWrite:
@@ -72,7 +66,8 @@ class PendingMeshWrite:
     targets: dict[str, str]
     # Normalized transport-ack receipt from BusClient.set_variables — logged
     # on contradiction (known-failed delivery) and sampled on confirm.
-    receipt: str
+    # None for a timeout without a known acceptance, even after RPC settlement.
+    receipt: str | None
     generation: int
     status: str = "pending"
     deadline: float | None = None
@@ -85,6 +80,16 @@ class PendingMeshWrite:
     accepted_at: CaptureProvenance | None = None
     expires_at: float | None = None
     last_capture: CaptureProvenance | None = None
+
+    @property
+    def log_receipt(self) -> str:
+        if self.receipt is not None:
+            return self.receipt
+        return (
+            "<rpc pending after caller deadline>"
+            if self.rpc_unresolved
+            else "<no acceptance receipt>"
+        )
 
 
 def _is_inconclusive(outcome: SettleOutcome) -> bool:
@@ -241,6 +246,8 @@ class MeshPending:
         }
         if feedback.status in ("pending", "unconfirmed"):
             projected["state"] = None
+            # An inconclusive settlement clears rpc_unresolved without an ACK.
+            projected["mesh_write_rpc"] = "accepted" if feedback.receipt is not None else "unknown"
         return projected
 
     # -- write lifecycle ----------------------------------------------------
@@ -268,7 +275,7 @@ class MeshPending:
         peripheral_id: str,
         generation: int,
         targets: Mapping[str, str],
-        receipt: str,
+        receipt: str | None,
         *,
         rpc_unresolved: bool = False,
         accepted_at: CaptureProvenance | None = None,
@@ -372,7 +379,7 @@ class MeshPending:
                     name,
                     var.value,
                     want,
-                    pending.receipt,
+                    pending.log_receipt,
                 )
                 return
         # A match seen while the RPC is unresolved predates any acceptance:
@@ -517,7 +524,7 @@ class MeshPending:
                 "state stays unknown (receipt: %s)",
                 peripheral_id,
                 MESH_CONFIRM_SECONDS,
-                pending.receipt,
+                pending.log_receipt,
             )
             self.set_feedback(
                 peripheral_id,
@@ -535,7 +542,7 @@ class MeshPending:
                     "mesh write confirmed by observation for %s: %s (receipt: %s)",
                     peripheral_id,
                     pending.targets,
-                    pending.receipt,
+                    pending.log_receipt,
                 )
             try:
                 await self._echo(

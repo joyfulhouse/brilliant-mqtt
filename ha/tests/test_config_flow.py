@@ -4690,20 +4690,181 @@ async def test_panel_override_commit_waits_for_fleet_lock_and_rejects_snapshot_r
     assert stored.data == raced
 
 
-async def test_panel_components_routes_to_existing_config_entities(
+def _catalog_runtime(
     hass: HomeAssistant,
-) -> None:
+) -> tuple[MockConfigEntry, ConfigSubentry, PanelManager]:
     panel = _subentry()
     entry = _fleet_entry(hass, panel)
-    result = await _start_panel_reconfigure_step(
-        hass,
-        entry,
-        entry.subentries[panel.subentry_id],
-        "components",
-    )
+    stored = entry.subentries[panel.subentry_id]
+    entry.runtime_data = runtime = FleetManager(hass, entry)
+    manager = _fleet_hue_manager(hass, entry, stored)
+    runtime._panels[stored.subentry_id] = manager
+    runtime._runtime_owned_panel_ids.add(stored.subentry_id)
+    return entry, stored, manager
 
-    assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "manage_components_with_panel_entities"
+
+async def test_component_catalog_lifecycle(hass: HomeAssistant, payload_dir: Path) -> None:
+    _write_hue_units(payload_dir)
+    entry, stored, manager = _catalog_runtime(hass)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_HUE_CA_CERT: _FLEET_HUE_CA}
+    )
+    configure = hass.config_entries.subentries.async_configure
+    for enabled in (True, False):
+        shell = FakeShell()
+        with patch.object(manager, "_shell", return_value=shell) as connect:
+            form = await _start_panel_reconfigure_step(hass, entry, stored, "components")
+            assert form["type"] is FlowResultType.FORM
+            assert stored.data[CONF_ROOT_PASSWORD] not in str(form)
+            for invalid in (COMPONENT_BRIDGE, "ha_mirror", COMPONENT_VOICE, "unknown"):
+                with pytest.raises(vol.Invalid):
+                    form["data_schema"]({"component": invalid})
+            flow_id = form["flow_id"]
+            review = await configure(flow_id, {"component": COMPONENT_HUE_CA})
+            assert review["step_id"] == "component_confirm"
+            assert _FLEET_HUE_CA not in str(review)
+            assert review["description_placeholders"] is not None
+            assert review["description_placeholders"]["action"] == (
+                "Install" if enabled else "Remove"
+            )
+            refused = await configure(flow_id, {"confirm": False})
+            assert refused["errors"] == {"confirm": "confirmation_required"}
+            connect.assert_not_called()
+            progress = await configure(flow_id, {"confirm": True})
+            assert progress["type"] is FlowResultType.SHOW_PROGRESS
+            result = await _drain_progress(hass.config_entries.subentries, flow_id)
+            assert result["reason"] == "reconfigure_successful"
+            assert stored.data[CONF_COMPONENTS][COMPONENT_HUE_CA] is enabled
+            assert stored.data[CONF_COMPONENTS][COMPONENT_WIFI_WATCHDOG]
+            if enabled:
+                assert _uploaded_hue_ca(shell).decode() == _FLEET_HUE_CA.strip()
+            else:
+                assert f"rm -f {PANEL_HUE_CA_CERT_FILE}" in shell.commands
+
+
+async def test_component_catalog_requires_configured_ca(hass: HomeAssistant) -> None:
+    entry, stored, manager = _catalog_runtime(hass)
+    with patch.object(manager, "_shell") as connect:
+        form = await _start_panel_reconfigure_step(hass, entry, stored, "components")
+        result = await hass.config_entries.subentries.async_configure(
+            form["flow_id"], {"component": COMPONENT_HUE_CA}
+        )
+        assert result["reason"] == "component_ca_missing"
+        connect.assert_not_called()
+
+
+async def test_component_catalog_failed_install_and_retry(
+    hass: HomeAssistant, payload_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _write_hue_units(payload_dir)
+    entry, stored, manager = _catalog_runtime(hass)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_HUE_CA_CERT: _FLEET_HUE_CA}
+    )
+    configure = hass.config_entries.subentries.async_configure
+    registry = ir.async_get(hass)
+    issue = manager._component_issue_id(COMPONENT_HUE_CA)
+    failure = "private transfer detail"
+    for failed in (True, False):
+        shell = FakeShell(put_dir_error=OSError(failure) if failed else None)
+        with patch.object(manager, "_shell", return_value=shell):
+            form = await _start_panel_reconfigure_step(hass, entry, stored, "components")
+            flow_id = form["flow_id"]
+            await configure(flow_id, {"component": COMPONENT_HUE_CA})
+            await configure(flow_id, {"confirm": True})
+            result = await _drain_progress(hass.config_entries.subentries, flow_id)
+        assert result["reason"] == ("component_failed" if failed else "reconfigure_successful")
+        assert stored.data[CONF_COMPONENTS][COMPONENT_HUE_CA] is not failed
+        assert (registry.async_get_issue(DOMAIN, issue) is not None) is failed
+        assert failure not in str(result) + caplog.text
+
+
+@pytest.mark.parametrize("race", ["address", "ca", "manager"])
+async def test_component_catalog_guards_snapshot_after_lock(hass: HomeAssistant, race: str) -> None:
+    entry, stored, manager = _catalog_runtime(hass)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_HUE_CA_CERT: _FLEET_HUE_CA}
+    )
+    form = await _start_panel_reconfigure_step(hass, entry, stored, "components")
+    flow_id = form["flow_id"]
+    configure = hass.config_entries.subentries.async_configure
+    await configure(flow_id, {"component": COMPONENT_HUE_CA})
+    with patch.object(manager, "_shell") as connect:
+        async with _fleet_lock(hass):
+            await configure(flow_id, {"confirm": True})
+            await asyncio.sleep(0)
+            if race == "ca":
+                hass.config_entries.async_update_entry(
+                    entry, data={**entry.data, CONF_HUE_CA_CERT: _ROTATED_HUE_CA}
+                )
+            elif race == "manager":
+                entry.runtime_data._panels.clear()
+            else:
+                hass.config_entries.async_update_subentry(
+                    entry, stored, data={**stored.data, CONF_HOST: "changed.example"}
+                )
+        result = await _drain_progress(hass.config_entries.subentries, flow_id)
+        assert result["reason"] == "parent_changed"
+        connect.assert_not_called()
+
+
+@pytest.mark.parametrize("component", [COMPONENT_WIFI_WATCHDOG, COMPONENT_BUS_WATCHDOG])
+async def test_component_catalog_watchdog_roundtrip(
+    hass: HomeAssistant, payload_dir: Path, component: str
+) -> None:
+    entry, stored, manager = _catalog_runtime(hass)
+    configure = hass.config_entries.subentries.async_configure
+    for enabled in (False, True):
+        shell = FakeShell()
+        with patch.object(manager, "_shell", return_value=shell):
+            form = await _start_panel_reconfigure_step(hass, entry, stored, "components")
+            flow_id = form["flow_id"]
+            await configure(flow_id, {"component": component})
+            await configure(flow_id, {"confirm": True})
+            result = await _drain_progress(hass.config_entries.subentries, flow_id)
+        assert result["reason"] == "reconfigure_successful"
+        assert stored.data[CONF_COMPONENTS][component] is enabled
+        verb = "enable" if enabled else "disable"
+        unit = "brilliant-" + component.replace("_", "-")
+        assert any(cmd.startswith(f"systemctl {verb} --now {unit}") for cmd in shell.commands)
+
+
+async def test_component_catalog_aborted_while_queued(hass: HomeAssistant) -> None:
+    entry, stored, manager = _catalog_runtime(hass)
+    form = await _start_panel_reconfigure_step(hass, entry, stored, "components")
+    flow_id = form["flow_id"]
+    flows = hass.config_entries.subentries
+    await flows.async_configure(flow_id, {"component": COMPONENT_BUS_WATCHDOG})
+    with patch.object(manager, "_shell", return_value=FakeShell()) as connect:
+        async with _fleet_lock(hass):
+            await flows.async_configure(flow_id, {"confirm": True})
+            await asyncio.sleep(0)
+            flows.async_abort(flow_id)
+        await hass.async_block_till_done()
+        connect.assert_not_called()
+    assert stored.data[CONF_COMPONENTS][COMPONENT_BUS_WATCHDOG]
+
+
+@pytest.mark.parametrize("component", [COMPONENT_WIFI_WATCHDOG, COMPONENT_BUS_WATCHDOG])
+async def test_component_catalog_protects_retained_rollback(
+    hass: HomeAssistant, component: str
+) -> None:
+    entry, stored, manager = _catalog_runtime(hass)
+    form = await _start_panel_reconfigure_step(hass, entry, stored, "components")
+    flow_id = form["flow_id"]
+    configure = hass.config_entries.subentries.async_configure
+    await configure(flow_id, {"component": component})
+    shell = FakeShell()
+    with (
+        patch.object(manager, "_shell", return_value=shell),
+        patch.object(panel_ops, "baseline_retained", return_value=True) as baseline,
+    ):
+        await configure(flow_id, {"confirm": True})
+        result = await _drain_progress(hass.config_entries.subentries, flow_id)
+    assert result["reason"] == "component_baseline_retained"
+    baseline.assert_awaited_once()
+    assert not shell.commands
+    assert stored.data[CONF_COMPONENTS][component] is True
 
 
 async def test_rebind_field_error_preserves_only_valid_replacement_host(
@@ -6356,11 +6517,21 @@ async def test_unactivated_armed_baseline_requires_explicit_discard(
     provisioner.async_discard_unactivated_ownerless_baseline.assert_awaited_once()
 
 
-@pytest.mark.parametrize("probe_error", [None, "snapshot_probe_failed", "service_crash_looping"])
+@pytest.mark.parametrize(
+    ("staged_journal", "probe_error"),
+    [
+        (False, None),
+        (False, "snapshot_probe_failed"),
+        (False, "service_crash_looping"),
+        (True, None),
+        (True, "snapshot_probe_failed"),
+    ],
+)
 async def test_v0122_persisted_armed_baseline_can_be_discarded_then_panel_readded(
     hass: HomeAssistant,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    staged_journal: bool,
     probe_error: str | None,
 ) -> None:
     from custom_components.brilliant_mqtt.provisioning_journal import JOURNAL_STORAGE_KEY
@@ -6384,6 +6555,13 @@ async def test_v0122_persisted_armed_baseline_can_be_discarded_then_panel_readde
     assert retained.recovery_deployment_id is None
     assert retained.record.prior_snapshot.layout.value == "absent"
     assert await journal.async_load() is None
+    if staged_journal:
+        await journal.async_create(
+            replace(
+                retained.record,
+                panel_request=replace(retained.record.panel_request, root_password="old-password"),
+            )
+        )
     entry = _fleet_entry(
         hass,
         _subentry(
@@ -6407,6 +6585,7 @@ async def test_v0122_persisted_armed_baseline_can_be_discarded_then_panel_readde
     shell_factory = Mock(return_value=shell)
     live_snapshot = AsyncMock(return_value=_absent_snapshot())
     baseline_action = AsyncMock()
+    cleanup_staged = AsyncMock()
     candidate_probe = AsyncMock(return_value=RunResult(0, "0", ""))
     form = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_TYPE_PANEL), context={"source": "user"}
@@ -6418,13 +6597,34 @@ async def test_v0122_persisted_armed_baseline_can_be_discarded_then_panel_readde
         patch.object(fleet_manager, "AsyncsshShell", shell_factory),
         patch.object(panel_ops, "snapshot_panel", live_snapshot),
         patch.object(panel_ops, "_baseline_action", baseline_action),
+        patch.object(panel_ops, "cleanup_staged", cleanup_staged),
         patch.object(panel_ops, "_provisioning_run", candidate_probe),
     ):
         discard = await hass.config_entries.subentries.async_configure(
             form["flow_id"],
             {CONF_HOST: retained.record.panel_request.host, CONF_ROOT_PASSWORD: fresh_password},
         )
-        assert discard["step_id"] == "panel_discard_unactivated"
+        if staged_journal:
+            assert discard["step_id"] == "panel_recover_journal"
+            cleanup_staged.assert_not_awaited()
+            discard = await hass.config_entries.subentries.async_configure(
+                form["flow_id"], {"confirm_recover": True}
+            )
+            cleanup_staged.assert_awaited_once()
+            cleanup_call = cleanup_staged.await_args
+            assert cleanup_call is not None
+            assert cleanup_call.args[1].transaction_id == retained.record.transaction_id
+            assert cleanup_call.args[1].version == retained.record.staged_version
+            shell_factory.assert_called_once_with(
+                retained.record.panel_request.host, fresh_password, identity.public_key
+            )
+            assert not shell.connected
+            assert await journal.async_load() is None
+            assert await journal.async_retained_records() == (retained,)
+            live_snapshot.assert_not_awaited()
+            shell_factory.reset_mock()
+        assert discard["step_id"] == "panel_discard_unactivated", discard["errors"]
+        assert str(retained.record.transaction_id) in repr(discard["description_placeholders"])
         assert discard["errors"] == {}
         baseline_action.assert_not_awaited()
         if probe_error is not None:
@@ -6611,7 +6811,7 @@ async def _stuck_ownerless_journal(
     return record
 
 
-@pytest.mark.parametrize("outcome", ["restored", "failed"])
+@pytest.mark.parametrize("outcome", ["restored", "failed", "different_capture"])
 async def test_ownerless_stuck_install_journal_recovers_with_fresh_flow_authority(
     hass: HomeAssistant, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
@@ -6624,6 +6824,8 @@ async def test_ownerless_stuck_install_journal_recovers_with_fresh_flow_authorit
     assert record.panel_request.slug in placeholders
     assert _ROOT_PASSWORD not in repr(result)
     restored = await _restored_ownerless_record(hass)
+    if outcome == "different_capture":
+        restored = replace(restored, record=replace(restored.record, staged_version="0.11.9"))
 
     async def recover(expected: object, host: str, password: str, identity: object) -> None:
         assert expected == record
@@ -6651,17 +6853,25 @@ async def test_ownerless_stuck_install_journal_recovers_with_fresh_flow_authorit
     if outcome == "failed":
         assert confirmed["step_id"] == "panel_connect"
         assert confirmed["errors"] == {"base": "recovery_connection_failed"}
+    elif outcome == "different_capture":
+        assert confirmed["step_id"] == "panel_connect"
+        assert confirmed["errors"] == {"base": "ownerless_recovery_unavailable"}
     else:
         # Only the existing explicit, verified-restored finalization follows.
         assert confirmed["step_id"] == "panel_finalize_retained"
         assert str(record.transaction_id) in repr(confirmed["description_placeholders"])
 
 
-@pytest.mark.parametrize("conflict", ["identity", "owner", "flow_pending"])
+@pytest.mark.parametrize("conflict", ["identity", "owner", "flow_pending", "different_capture"])
 async def test_ownerless_stuck_journal_refusals_do_not_offer_password(
     hass: HomeAssistant, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conflict: str
 ) -> None:
     record = await _stuck_ownerless_journal(hass, tmp_path, monkeypatch)
+    if conflict == "different_capture":
+        retained = await ProvisioningJournal(hass).async_retained(record.transaction_id)
+        assert retained is not None
+        changed = replace(retained, record=replace(retained.record, staged_version="0.11.9"))
+        monkeypatch.setattr(ProvisioningJournal, "async_retained", AsyncMock(return_value=changed))
     if conflict == "owner":
         entry = _fleet_entry(hass, _subentry())
     else:

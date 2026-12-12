@@ -77,6 +77,7 @@ from .fleet_manager import (
 from .fleet_manager import (
     get_panel_provisioner as get_panel_provisioner,
 )
+from .kiosk_status import async_register_kiosk_status
 from .manager import PanelManager, async_delete_panel_issues
 from .migration_coordinator import (
     ISSUE_MIGRATION_AVAILABLE,
@@ -432,6 +433,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             _scene_panel(call), str(call.data["mode_id"])
         )
 
+    async_register_kiosk_status(hass)
     hass.services.async_register(DOMAIN, "repair", _repair, schema=_SERVICE_SCHEMA)
     hass.services.async_register(DOMAIN, "redeploy", _redeploy, schema=_SERVICE_SCHEMA)
     hass.services.async_register(DOMAIN, "canary_rollback", _canary, schema=_SERVICE_SCHEMA)

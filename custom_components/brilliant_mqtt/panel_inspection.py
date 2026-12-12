@@ -24,6 +24,15 @@ _MIN_AVAILABLE_MEMORY_BYTES = 32 * 1024 * 1024
 _MAX_KIB_VALUE = (2**63 - 1) // 1024
 
 _PANEL_PYTHON = "/data/switch-embedded/env/bin/python3"
+# Installation only. Keep credential repair and rollback available even with a
+# broken bus. As in panel_diagnostics.sh, import on the panel without connecting.
+I350_BUS_CHECK = (
+    "{ test -S /var/run/brilliant/server_socket && "
+    "systemctl is-active --quiet message_bus.service && "
+    f"{_PANEL_PYTHON} -I -B -c 'import signal; signal.alarm(20); "
+    "from lib.message_bus_api.observer_interface import RPCObserver'; "
+    "} </dev/null >/dev/null 2>&1 && printf 'ok\\n'"
+)
 _MODEL_PATH = "/sys/firmware/devicetree/base/model"
 _RELEASE_INFO_PATH = "/etc/release_info.json"
 _QUALIFIED_ARCHITECTURES = frozenset({"armv7l"})

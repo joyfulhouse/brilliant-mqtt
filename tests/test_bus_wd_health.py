@@ -596,8 +596,13 @@ def test_first_unleased_observation_does_not_prove_a_lease_release(
 @_requires_linux_proc
 @pytest.mark.parametrize("revocation", ["truncate", "overwrite", "refused"])
 @pytest.mark.parametrize("recovered", [False, True])
+@pytest.mark.parametrize("sample_release", [True, False], ids=["sampled", "unsampled"])
 def test_readonly_writer_release_sample_distinguishes_recovery_from_crashloop(
-    tmp_path: Path, recovered: bool, revocation: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recovered: bool,
+    revocation: str,
+    sample_release: bool,
 ) -> None:
     phase = tmp_path / "bus-phase"
     observer = health_mod.BusFailureObserver()
@@ -646,27 +651,54 @@ input()
                 assert heartbeat.read_phase_record(str(phase)) is None
             else:
                 assert phase.read_bytes() == original
-            age = bus_failure_age(str(phase), now=1901.0, observer=observer)
-            assert age == (None if recovered else 1801.0)
-            process.stdin.write("exit\n")
-            process.stdin.flush()
-            assert process.wait(timeout=10) == 0
-            age = bus_failure_age(str(phase), now=1902.0, observer=observer)
-            assert age == (None if recovered else 1802.0)
+            if sample_release:
+                age = bus_failure_age(str(phase), now=1901.0, observer=observer)
+                assert age == (None if recovered else 1801.0)
+                process.stdin.write("exit\n")
+                process.stdin.flush()
+                assert process.wait(timeout=10) == 0
+            else:
+                # No poll between the failed update and death in either history.
+                process.kill()
+                assert process.wait(timeout=10) == -signal.SIGKILL
+            if not revoked:
+                assert phase.read_bytes() == original
+
+            # A watchdog starting while storage is still read-only rejects
+            # both histories and remembers that observation across a remount.
+            saw_read_only = health_mod.BusFailureObserver()
+            with monkeypatch.context() as storage_patch:
+                _report_marker_storage_read_only(storage_patch)
+                assert bus_failure_age(str(phase), now=1902.0, observer=saw_read_only) is None
+            assert bus_failure_age(str(phase), now=1903.0, observer=saw_read_only) is None
+
+            # On writable storage, without either form of revocation the
+            # recovered writer leaves exactly the evidence required by #133.
+            rejected = revoked or (sample_release and recovered)
+            age = bus_failure_age(
+                str(phase), now=1903.0, service_started_at=90.0, observer=observer
+            )
+            assert age == (None if rejected else 1803.0)
             assert (
                 should_reboot(
-                    age=1802.0,
+                    age=1803.0,
                     stale_after=1800.0,
                     bridge_active=True,
                     gateway_up=True,
                     bus_failure_age=age,
                 )
-                is not recovered
+                is not rejected
             )
-            # A restarted observer can only see revocation on the inode.
+            # A restart after the remount loses both in-memory observations.
             assert bus_failure_age(
-                str(phase), now=1902.0, observer=health_mod.BusFailureObserver()
-            ) == (None if revoked else 1802.0)
+                str(phase), now=1903.0, observer=health_mod.BusFailureObserver()
+            ) == (None if revoked else 1803.0)
+            assert (
+                bus_failure_age(
+                    str(phase), now=1900.0 + DEAD_WRITER_RETENTION_S + 1.0, observer=observer
+                )
+                is None
+            )
         finally:
             if process.poll() is None:
                 process.kill()

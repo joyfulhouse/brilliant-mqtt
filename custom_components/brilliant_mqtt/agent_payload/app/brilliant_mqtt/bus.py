@@ -321,6 +321,11 @@ class _PendingPeripheral:
         self.delivering = False
 
 
+def _settable(flag: object) -> bool:
+    """Accept a native boolean or its integer encoding, never truthy strings."""
+    return isinstance(flag, int) and flag == 1
+
+
 def _snapshot_peripheral(raw: Any) -> _PeripheralSnapshot:
     """Copy a raw bus Peripheral into an immutable primitive snapshot.
 
@@ -336,7 +341,7 @@ def _snapshot_peripheral(raw: Any) -> _PeripheralSnapshot:
     variables = {
         var_name: _VarSnapshot(
             _coerce_scalar(raw_var.value),
-            bool(raw_var.externally_settable),
+            _settable(raw_var.externally_settable),
             _coerce_timestamp(getattr(raw_var, "timestamp", None)),
         )
         for var_name, raw_var in dict(raw.variables).items()
@@ -368,7 +373,7 @@ def normalize_peripheral(
     - ``name`` from the ``display_name`` variable's value when present and
       non-empty, else the raw peripheral ``name``, else ``peripheral_id``.
     - ``variables`` is a dict of
-      ``Variable(name, str(value), bool(settable), timestamp_ms)``,
+      ``Variable(name, str(value), settable, timestamp_ms)``,
       skipping any entry whose value is ``None`` (complex/absent blob values —
       poc-findings §4 notes those are base64 thrift blobs to ignore); ``bytes``
       values are utf-8-decoded (errors="replace"), never ``str()``-repr'd.
@@ -398,15 +403,21 @@ def normalize_peripheral(
         variables[var_name] = Variable(
             name=var_name,
             value=str(value),
-            externally_settable=bool(raw_var.externally_settable),
+            externally_settable=_settable(raw_var.externally_settable),
             timestamp_ms=timestamp_ms,
         )
 
-    # ALWAYS_ON is a valid native mesh switch type. Require positive control
-    # evidence on the load itself, never infer it from motion or a slider binding.
-    if device_id == "ble_mesh" and kind is DeviceKind.ALWAYS_ON:
+    # Require evidence on the load itself for every mesh primary. Reuse the
+    # monitoring-only mapping so motion and telemetry survive loss of control.
+    if device_id == "ble_mesh" and kind in (
+        DeviceKind.LIGHT,
+        DeviceKind.SWITCH,
+        DeviceKind.ALWAYS_ON,
+    ):
         on = variables.get("on")
-        if on is not None and on.externally_settable and on.value in ("0", "1"):
+        if on is None or not on.externally_settable or on.value not in ("0", "1"):
+            kind = DeviceKind.ALWAYS_ON
+        elif kind is DeviceKind.ALWAYS_ON:
             kind = DeviceKind.SWITCH
 
     name = _resolve_name(variables, raw, peripheral_id)

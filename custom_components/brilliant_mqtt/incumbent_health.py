@@ -91,6 +91,14 @@ async def _bounded[T](operation: Awaitable[T], seconds: float) -> T:
             task.cancel()
 
 
+async def _check_cancellation() -> None:
+    """Deliver queued cancellation and respect an earlier uncleared request."""
+    await asyncio.sleep(0)
+    owner = asyncio.current_task()
+    if owner is not None and owner.cancelling():
+        raise asyncio.CancelledError
+
+
 async def _restart(shell: PanelShell) -> None:
     """Delay caller cancellation through restart and any necessary start."""
 
@@ -108,7 +116,7 @@ async def _restart(shell: PanelShell) -> None:
             _LOGGER.warning("Incumbent bridge recovery unconfirmed, check service before retry")
         return False
 
-    await asyncio.sleep(0)
+    await _check_cancellation()
     task = asyncio.create_task(settle())
     cancellation = None
     while not task.done():
@@ -137,7 +145,7 @@ async def async_rehearse(
         or snapshot.layout is PanelLayout.ABSENT
     ):
         return snapshot
-    await asyncio.sleep(0)
+    await _check_cancellation()
     admission = panel_ops._RELEASE_ADMISSION.get()
     if (
         admission is None

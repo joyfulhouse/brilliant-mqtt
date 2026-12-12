@@ -76,9 +76,16 @@ def test_mesh_feedback_discovery_and_legacy_payload(kind: DeviceKind) -> None:
     assert config["json_attributes_topic"] == config["state_topic"]
     assert "command_topic" not in config
     fields = payload_fields(device)
-    assert fields == _mesh_feedback_payload("ON")
-    # Ignoring the additive keys yields exactly the wired/legacy payload.
+    expected = _mesh_feedback_payload("ON")
+    if kind is DeviceKind.SWITCH:
+        # A relay can report a stored intensity without supporting dimming.
+        del expected["brightness"]
+    assert fields == expected
     wired = replace(device, device_id="synthetic-panel")
+    if kind is DeviceKind.SWITCH:
+        wired = replace(
+            wired, variables={k: v for k, v in wired.variables.items() if k != "intensity"}
+        )
     assert {k: v for k, v in fields.items() if not k.startswith("mesh_")} == payload_fields(wired)
     assert not any(d.value_key == "mesh_write_status" for d in entities_for(wired, "panel"))
     assert not any(
@@ -137,7 +144,27 @@ def test_feedback_attributes_template(
     config = _feedback_config()
     env = Environment(undefined=StrictUndefined)
     template = env.from_string(str(config["json_attributes_template"]))
-    assert json.loads(template.render(value_json=fields)) == expected
+    assert json.loads(template.render(value_json=fields)) == {**expected, "mesh_write_rpc": None}
+
+
+@pytest.mark.parametrize(
+    ("status", "rpc", "expected"),
+    [
+        ("pending", "accepted", "accepted"),
+        ("pending", "unknown", "unknown"),
+        ("unconfirmed", "unknown", "unknown"),
+        ("pending", "raw receipt", None),
+        ("pending", {"error": "private"}, None),
+        ("idle", "accepted", None),
+        ("failed", "accepted", None),
+    ],
+)
+def test_feedback_rpc_attribute(status: str, rpc: object, expected: str | None) -> None:
+    template = Environment(undefined=StrictUndefined).from_string(
+        str(_feedback_config()["json_attributes_template"])
+    )
+    fields = {"mesh_write_status": status, "mesh_write_rpc": rpc, "mesh_write_deadline": 1080}
+    assert json.loads(template.render(value_json=fields))["mesh_write_rpc"] == expected
 
 
 async def test_arm_normalizes_request_and_never_renews_deadline() -> None:
@@ -153,6 +180,7 @@ async def test_arm_normalizes_request_and_never_renews_deadline() -> None:
     first = json.loads(_mesh_states(mqtt)[-1][1])
     assert first["mesh_requested"] == {"intensity": "502"}
     assert first["mesh_write_status"] == "pending"
+    assert first["mesh_write_rpc"] == "accepted"
     assert first["mesh_write_deadline"] == 1080.0
     assert first["state"] is None
     wall.advance(-100.0)
@@ -192,6 +220,7 @@ async def test_expiry_preserves_null_and_aux_until_next_observation() -> None:
     await sleeper.release_all()
     terminal = json.loads(_mesh_states(mqtt)[-1][1])
     assert terminal["mesh_write_status"] == "unconfirmed"
+    assert terminal["mesh_write_rpc"] == "accepted"
     assert terminal["mesh_requested"] == {}
     assert terminal["mesh_write_deadline"] is None
     assert terminal["state"] is None
@@ -400,7 +429,7 @@ async def test_detached_rpc_late_outcome_settles_only_its_own_pending(
         await bridge.reconcile()
         await mqtt.inject(MESH_SET_TOPIC, '{"state":"OFF"}')
         assert json.loads(_mesh_states(mqtt)[-1][1]) == _mesh_feedback_payload(
-            None, "pending", {"on": "0"}, 1080.0
+            None, "pending", {"on": "0"}, 1080.0, rpc="unknown"
         )
         record = bridge._mesh.pending_view[MESH_PID]
         assert record.rpc_unresolved

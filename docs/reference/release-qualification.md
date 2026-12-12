@@ -11,6 +11,49 @@ observed light response are different measurements. Record each separately. A
 bus acknowledgement or a retained MQTT `online` message does not establish
 physical actuation or native panel-slider responsiveness.
 
+## Production qualification on 2026-12-12 UTC
+
+**Controlled rollout completed with rollback retained.** The 0.14.0
+prerelease at `923338d3239c60062f0b8869625f11354c0f8a3b` (#308) passed
+all nine checks. All 162 HACS files matched the tested tree. The integration
+and bridge were 0.14.0, agent ordinal 9. The public stable channel remained
+at 0.12.3 during this window.
+
+| Legacy fixed-layout pilot | Evidence |
+| --- | --- |
+| Install | 155.1 s with fresh health. Bridge digest matched the release. The selected bus watchdog was byte-identical and kept its proven 0.12.0 ordinal 7 identity because unchanged code is skipped. |
+| Rollback | 95.1 s within the 300 s limit. The journal cleared, the baseline was restored with a fresh recovery deployment ID and both component identities including layouts matched the original collection exactly. |
+| Return to candidate | Finalizing the restored baseline took 4.9 s. Reinstall took 144.6 s, reproduced the first candidate identities and captured a new baseline. Mesh leadership returned after restart. |
+| Resources and soak | Bridge cgroup memory was 21,352,448 bytes before install, 21,532,672 after and 20,905,984 at the final check. The pilot retained the same process through fleet deployment with verified code and zero automatic restarts. |
+
+Subsequent individual updates took 134.7–230.4 s. At 08:44 UTC the running
+integration and all 15 agents reported 0.14.0. All agents were healthy with
+zero active journals, zero pending updates and 15 rollback baselines in
+`soak`. This rehearsal covered the fixed layout only. Conversion to a release
+link and rollback from that conversion still need live qualification.
+
+### Response measurements
+
+Both designated loads started and ended off. The second window required each
+step within 3 s, the final burst value within 5 s and no reversion within 10 s.
+
+| Observation path | Result |
+| --- | --- |
+| Wired Home Assistant primary | Steps took 0.36, 0.20 and 0.53 s. The burst settled in 0.38 s. |
+| Mesh Home Assistant primary via Brilliant | **Failed the 3 s display threshold.** The first trace showed OFF after the full hold. In the second window Brilliant confirmed OFF at 80.84 s. |
+| Independent HomeKit entity for the same mesh load, commands via Brilliant | Steps took 0.32, 0.93 and 1.11 s. The ten-write burst settled in 0.80 s and held. OFF appeared in 0.50 s. |
+
+The [mesh confirmation policy](mesh-write-feedback.md) holds the primary
+unknown for **80 seconds** after acceptance because the native mirror can
+revert as late as 75.2 s. Even an immediate match must still have fresh
+support at expiry. The independent readings met their thresholds. Physical
+illumination and touch latency remain unmeasured.
+
+Keep #164 open for the missed primary threshold, outstanding response
+coverage (including partial commands), soak sign-off and baseline finalization.
+Keep #225 and #173 open for intermittent native forwarding and network
+recurrence. A healthy fleet snapshot cannot rule out either fault.
+
 ## Historical qualification: 0.11.3 agent, 0.11.4 integration
 
 [`v0.11.3`](https://github.com/joyfulhouse/brilliant-mqtt/releases/tag/v0.11.3)
@@ -40,11 +83,8 @@ The remaining work therefore qualifies an installed release. If it fails, the
 response is a targeted rollback of the affected panels and a fix in a new
 release, not a decision about whether to deploy.
 
-Later releases do not inherit this live qualification automatically. The
-repository now includes 0.12.x integration releases and agent 0.11.4 (ordinal
-6). Confirm the actual installed integration and panel identities for every
-new qualification window. The responsiveness re-run and baseline finalization
-in #164 still require live evidence.
+Later releases do not inherit this live qualification automatically. Confirm
+the actual installed integration and panel identities for every new window.
 
 ## Verify installed identity
 
@@ -223,6 +263,14 @@ result as **code matches, ordinal unproven**, not as a pass, and keep the
 version and digest columns as the evidence. Do not edit identity records by
 hand to make the ordinals match.
 
+An unchanged component can also retain a **proven predecessor identity**,
+as the bus watchdog did in the 0.14.0 pilot. Preserve the failed candidate
+diff. Verify that the installed digest matches the candidate, the full row
+including layout matches the pre-update collection and the installer skipped
+identical code. Record that row separately as unchanged with its proven
+version and ordinal. Do not claim exact candidate identity for it. Stop on
+an unexplained difference or missing proof.
+
 Repeat collection and comparison at the end of each qualification window. If
 the comparison fails, stop qualification and investigate the guarded
 deployment instead of editing the identity record. These component digests
@@ -302,6 +350,17 @@ final-state accuracy, queue wait, native RPC time, timeout/cancellation counters
 and session-rebuild deltas from the same running process. Counter resets or
 stale retained snapshots invalidate simple subtraction.
 
+For mesh loads, record the [Write status diagnostic](mesh-write-feedback.md#home-assistant-diagnostic),
+its deadline, the first independent observation and the primary display time
+separately. Follow the trace through the full 80 s window, including a fresh
+window after late acceptance. Score the original display threshold even when
+the hold explains a miss. A separate observer cannot satisfy that threshold.
+If native forwarding errors recur, privately correlate the affected owners
+with peer service health, uptime, discovery and the network path to the
+leader. Mark the affected trace confounded and repeat the paired wired and
+mesh measurements once peer health is established. MQTT leader election
+alone cannot restore native forwarding.
+
 #157 exposes bounded timing and rebuild diagnostics. #161 improves evidence when
 folding fails or pending folds are discarded. Neither proves physical actuation.
 Zero systemd restarts does not mean zero MQTT sessions or native-bus failures.
@@ -354,7 +413,8 @@ Return to current release: finalize and update times, new baseline state:
 Starting load state / restored load state:
 Predefined response and reliability thresholds:
 Sequential / burst / partial-command observations:
-API acceptance / HA state / independent physical observation times:
+API acceptance / wired HA / mesh HA / independent entity / physical observation times:
+Mesh write status / RPC acceptance if available / deadline and any re-arm:
 Queue-wait / RPC / timeout / session-rebuild deltas and process identity:
 Physical slider latency: measured evidence reference / unmeasured
 Failures, disposition and renewed qualification window:

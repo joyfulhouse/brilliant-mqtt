@@ -114,12 +114,22 @@ defaults to LIGHT with writable `on`, `dimmable=0` and an `intensity` value.
 The bridge honors the explicit dimming flag even when intensity is present.
 
 For #307, the five motion entities are consistent with an ALWAYS_ON mesh load.
-The report has no native capture establishing its type or writability. The
-bridge exposes a switch for a type-46 `ble_mesh` load only when its own `on`
-is externally settable and reads `0` or `1`. Wired ALWAYS_ON gangs remain
-monitoring-only. To investigate a motion-only device, compare its native
-type, `on` presence, value and writability, and `dimmable` flag with a working
-load. If it lacks `on`, check the paired SWITCH_CONFIGURATION slider target.
+The report has no native capture establishing its type or writability.
+Mesh LIGHT (27), OUTLET (40), GENERIC_ON_OFF (45) and ALWAYS_ON (46) require
+their own externally settable `on` reading of `0` or `1` for primary control.
+Only LIGHT with writable `intensity` can expose brightness. Wired ALWAYS_ON
+gangs remain monitoring-only.
+
+For a motion-only device, inspect its retained `brilliant/mesh/<id>/state`.
+Share only the `mesh_load` object. It gives the native `type`, why `on` cannot
+be used (`missing`, `read_only` or `invalid`), and the binary `dimmable` flag
+or null. The `slider_target` comes from the paired type-72 `switch_config:<id>`.
+It can be `missing`, `invalid`, `self`, `external` (another bus device), or a
+different mesh peripheral. For that last case, `mapped_mesh` means the target
+has its own light or switch mapping, `unmapped_mesh` means it lacks one, and
+`unseen_mesh` means it is absent from the current inventory. This classification
+never creates an alias or forwards commands. No names, target IDs or slider
+blobs are included in the diagnostic.
 
 Mesh motion required special handling. The firmware's `movement_detected` latch did not behave as a useful live sensor in testing. The bridge derives motion from `motion_score`, gates it on `enable_motion_score`, and reconciles the desired reporting state.
 

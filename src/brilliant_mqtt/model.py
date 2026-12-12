@@ -147,8 +147,13 @@ class BrilliantDevice:
         """Mesh relays can retain intensity even when dimming is disabled."""
         if self.device_id == "ble_mesh":
             dimmable = self.variables.get("dimmable")
-            if self.peripheral_type == 46 or (dimmable is not None and dimmable.value == "0"):
-                return False
+            intensity = self.variables.get("intensity")
+            return (
+                self.kind is DeviceKind.LIGHT
+                and intensity is not None
+                and intensity.externally_settable
+                and (dimmable is None or dimmable.value == "1")
+            )
         return "intensity" in self.variables
 
     @property

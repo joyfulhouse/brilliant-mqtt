@@ -19,6 +19,15 @@ healthy Wi-Fi and bus watchdogs, and working Hue CA recovery. This is useful
 pilot evidence, but OTA survival of `/var` and HA Control remain unverified;
 voice was not installed. Full qualification is still pending.
 
+After opt-in, Add panel checks the architecture again at installation. Before
+preparing a release, it requires an active `message_bus.service`, a Unix socket
+at `/var/run/brilliant/server_socket` and a successful isolated `RPCObserver`
+import using the firmware Python. This read-only check never connects to the
+bus. If it fails or times out, setup stops with `i350_bus_check_failed`. Let the
+panel finish booting and retry. If the error persists, check `message_bus_active`,
+`bus_socket_present` and `bus_library_import` in the diagnostic below. The check
+does not run during address or credential repair or rollback.
+
 ## What is and isn't architecture-bound
 
 | Part | Architecture dependency | i350 status |

@@ -946,7 +946,10 @@ async def test_wire_nullable_value_is_an_update_even_when_frozen_value_is_null(
         )
     )
     assert "new" in rig.bridge._devices
-    assert rig.bridge._devices["new"].kind is DeviceKind.LIGHT
+    # Admitting a native LIGHT with a null reading does not grant control.
+    assert rig.bridge._devices["new"].peripheral_type == 27
+    assert rig.bridge._devices["new"].kind is DeviceKind.ALWAYS_ON
+    assert "brilliant/mesh/new/set" not in rig.bridge._by_cmd_topic
     assert "on" not in rig.bridge._devices["new"].variables
     assert rig.harness.write_starts == []
 

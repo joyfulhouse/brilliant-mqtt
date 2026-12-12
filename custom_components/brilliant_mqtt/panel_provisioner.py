@@ -48,6 +48,7 @@ from .errors import OperationError, OperationStage
 from .incumbent_health import async_rehearse
 from .panel_health import PanelHealthError, PanelHealthEvidence
 from .panel_inspection import (
+    I350_BUS_CHECK,
     PANEL_TOOLCHAIN_CAPABILITIES,
     PanelCompatibilityError,
     PanelFacts,
@@ -1449,6 +1450,14 @@ class PanelProvisioner:
             raise PanelProvisioningError("inspection_failed")
         if await self._duplicate_fingerprint(identity.fingerprint):
             raise PanelProvisioningError("duplicate_panel")
+        if request.allow_aarch64 != (facts.architecture == "aarch64"):
+            raise PanelProvisioningError("inspection_failed")
+        if request.allow_aarch64:
+            state.failure_code = "i350_bus_check_failed"
+            async with asyncio.timeout(25):
+                result = await state.shell.run(I350_BUS_CHECK)
+            if result != RunResult(0, "ok\n", ""):
+                raise PanelProvisioningError("i350_bus_check_failed")
         # A retry must discover the first capture before publishing another one.
         state.failure_code = "journal_failed"
         state.failure_stage = "journal"
@@ -3209,8 +3218,8 @@ class PanelProvisioner:
     ) -> None:
         """Remove one armed pre-activation baseline after the panel proves it is unchanged.
 
-        Onboarding armed this baseline and then failed before the execution journal
-        existed, so no candidate was staged. Cleanup is allowed only when a fresh
+        The journal was never saved or staged cleanup cleared it before
+        activation. Cleanup is allowed only when a fresh
         read still matches that capture and the transaction's release directory is
         absent. A retry after the discard marker is durable skips the proof: the
         archive removal is idempotent.
@@ -3231,20 +3240,20 @@ class PanelProvisioner:
                     raise PanelProvisioningError("panel_identity_mismatch")
                 await shell.connect()
                 await self._async_assert_unactivated_ownerless(expected)
-                current = await self._journal.async_retained(expected.record.transaction_id)
-                if current is None:
-                    raise PanelProvisioningError("ownerless_recovery_unavailable")
+                current = expected
                 if current.state == "armed":
                     await self._async_prove_unactivated_panel(shell, current, password=password)
+                    await self._async_assert_unactivated_ownerless(expected)
                     current = await self._journal.async_begin_ownerless_unactivated_discard(
                         expected
                     )
-                elif current.finalization_origin != "ownerless_unactivated":
-                    raise PanelProvisioningError("ownerless_recovery_unavailable")
+                    await self._async_assert_unactivated_ownerless(current)
                 await self._operations.finalize_baseline(
                     shell, self._snapshot_from_stored(current.record.prior_snapshot)
                 )
-                await self._journal.async_remove_retained(current.record.transaction_id)
+                await self._journal.async_remove_retained(
+                    current.record.transaction_id, expected=current, expected_active=None
+                )
                 await self._repair_reporter.async_clear_rollback_failure(
                     current.record.transaction_id
                 )
@@ -3296,7 +3305,9 @@ class PanelProvisioner:
         await self._operations.finalize_baseline(
             shell, self._snapshot_from_stored(marked.record.prior_snapshot)
         )
-        await self._journal.async_remove_retained(marked.record.transaction_id)
+        await self._journal.async_remove_retained(
+            marked.record.transaction_id, expected=marked, expected_active=None
+        )
         await self._repair_reporter.async_clear_rollback_failure(marked.record.transaction_id)
 
     async def _async_finalize(

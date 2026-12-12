@@ -175,10 +175,20 @@ Linux `/proc` identity and `flock`. The writer test covers a successful
 truncate, a refused truncate with a successful one-byte overwrite, and
 refusal of both operations. In the first two cases both the existing observer
 and a newly started one reject the recovered writer's marker after exit.
-When both fail, the recovered variant keeps identical old marker bytes. The existing
-observer keeps it revoked after process exit, while a new observer
-demonstrates the remaining restart ambiguity. The failed-attempt variant keeps
-its evidence in all three cases. Other watchdog tests cover the descriptor-based read-only
+When both fail, the recovered variant keeps identical old marker bytes. An
+observer that samples the live release keeps it revoked after process exit.
+The failed-attempt variant retains its lease until exit in all three cases.
+
+The unsampled cases kill the child with `SIGKILL` after its failed update
+and before the next poll. With both descriptor operations refused, a watchdog
+that sees only writable storage makes the same reboot decision for recovery
+and continued failure, given the same stale heartbeat, gateway and service
+inputs. A fresh observer that first sees the dead record on simulated
+read-only storage rejects both histories, even after a writable remount.
+Restarting after the remount loses that evidence. Neither history qualifies
+after the 300-second retention window measured from the last recorded attempt.
+
+Other watchdog tests cover the descriptor-based read-only
 and unknown storage gate, pathname and symlink swaps before PID checks,
 read-only/unknown-to-writable remounts with intervening gaps and record copies,
 live leased writers on read-only or unknown storage, replacement-inode and
