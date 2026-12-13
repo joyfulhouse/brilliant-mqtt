@@ -344,7 +344,7 @@ class _SliderClassifier:
         self,
         spec: VirtualSliderSpec,
         state: VirtualSliderState,
-        on_classified: Callable[[str | None], Awaitable[None]],
+        on_classified: Callable[[VirtualSliderState], Awaitable[None]],
         set_variable: Callable[[str, int], Awaitable[None]],
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -357,6 +357,8 @@ class _SliderClassifier:
         self._sleep = sleep
 
         self._tap_count = 0
+        self._mode_epoch = 0
+        self._position_epoch = 0
         self._tasks: set[asyncio.Task[None]] = set()
         self._tap_timer: asyncio.Task[None] | None = None
         self._intensity_timer: asyncio.Task[None] | None = None
@@ -372,6 +374,7 @@ class _SliderClassifier:
 
     async def shutdown(self) -> None:
         """Stop pending timers and any notifications still being published."""
+        self._mode_epoch += 1
         tasks = tuple(self._tasks)
         for task in tasks:
             task.cancel()
@@ -380,6 +383,7 @@ class _SliderClassifier:
 
     def cancel(self, *, preserve_contact: bool = False) -> None:
         """Cancel any pending tap-window or intensity settle timer."""
+        self._mode_epoch += 1
         if self._tap_timer is not None and not self._tap_timer.done():
             self._tap_timer.cancel()
         self._tap_timer = None
@@ -390,6 +394,7 @@ class _SliderClassifier:
 
     def cancel_intensity(self, new_raw: int | None = None) -> None:
         """Cancel any pending intensity settle timer and optionally update baseline."""
+        self._position_epoch += 1
         if self._intensity_timer is not None and not self._intensity_timer.done():
             self._intensity_timer.cancel()
         self._intensity_timer = None
@@ -415,14 +420,21 @@ class _SliderClassifier:
                 return
             if on_val not in (0, 1):
                 return
+            bottom_contact = now - self._last_intensity_ts <= _BOTTOM_OUT_WINDOW_S
             if not on_val:
+                snap_to_min = bottom_contact and self._state.mode is not SliderMode.GESTURE_50
+                if snap_to_min:
+                    self.cancel_intensity()
                 # Keep the hosted target receptive to downward slides, even
                 # when the logical MQTT light is off.
+                mode_epoch = self._mode_epoch
+                position_epoch = self._position_epoch
                 await self._set_variable("on", 1)
-            if now - self._last_intensity_ts <= _BOTTOM_OUT_WINDOW_S:
-                if not on_val and self._state.mode is not SliderMode.GESTURE_50:
-                    self.cancel_intensity()
+                if mode_epoch != self._mode_epoch:
+                    return
+                if snap_to_min and position_epoch == self._position_epoch:
                     await self._emit_locked_intensity(self._spec.min_raw, bottom_contact=True)
+            if bottom_contact:
                 return
             # A return from the bottom zone can report ON without a tap.
             if on_val and self._state.is_on and self._tap_count == 0:
@@ -464,7 +476,7 @@ class _SliderClassifier:
         ev = _TAP_COUNT_NAMES.get(min(5, count), "single_tap")
         self._state.last_event = ev
         self._state.event_seq += 1
-        await self._on_classified(ev)
+        await self._on_classified(replace(self._state))
 
     async def _process_intensity(self, raw_val: int, now: float) -> None:
         mode = self._state.mode
@@ -519,13 +531,14 @@ class _SliderClassifier:
             elif abs(delta) >= self._spec.step_delta_threshold:
                 event = f"step_{st.step}"
                 self._baseline_raw = raw_val
+        settled = replace(st, last_event=event) if event is not None else None
         if write_back:
             await self._set_variable("intensity", target)
-        if event is None:
+        if settled is None:
             return
         st.last_event = event
         st.event_seq += 1
-        await self._on_classified(event)
+        await self._on_classified(settled)
 
 
 # ---------------------------------------------------------------------------
@@ -830,6 +843,18 @@ class VirtualSliderController:
             )
         self._save_state_if_changed()
 
+    async def _sync_intensity(self, slider_id: str) -> None:
+        """Reconcile a late hosted write with the latest committed position."""
+        host = self._hosts.get(slider_id)
+        if host is None:
+            return
+        state = self._states[slider_id]
+        while state.mode is not SliderMode.PASSTHROUGH and self._hosts.get(slider_id) is host:
+            target = state.raw_intensity
+            await host.set_variable("intensity", target)
+            if target == state.raw_intensity:
+                return
+
     async def start(self) -> None:
         """Host virtual peripherals, seed scene watermark, bind sliders, and publish discovery."""
         try:
@@ -844,9 +869,12 @@ class VirtualSliderController:
                 st.set_position(spec, st.raw_intensity)
 
                 async def _set_variable(name: str, value: int, _sid: str = sid) -> None:
-                    await self._hosts[_sid].set_variable(name, value)
+                    if name == "intensity":
+                        await self._sync_intensity(_sid)
+                    else:
+                        await self._hosts[_sid].set_variable(name, value)
 
-                async def _on_classified(event: str | None, _sid: str = sid) -> None:
+                async def _on_classified(event: VirtualSliderState, _sid: str = sid) -> None:
                     self._save_state_if_changed()
                     await self._publish_state(_sid, event=event)
 
@@ -885,7 +913,7 @@ class VirtualSliderController:
                 self._hosts[sid] = host
                 if st.mode is not SliderMode.PASSTHROUGH:
                     await host.set_variable("on", 1)
-                    await host.set_variable("intensity", st.raw_intensity)
+                    await self._sync_intensity(sid)
 
                 st.binding_ready = bool(await self._apply_slider_binding(spec, st.mode))
                 self._save_state_if_changed()
@@ -1183,7 +1211,7 @@ class VirtualSliderController:
         host = self._hosts.get(slider_id)
         if host is not None and new_mode is not SliderMode.PASSTHROUGH:
             await host.set_variable("on", 1)
-            await host.set_variable("intensity", st.raw_intensity)
+            await self._sync_intensity(slider_id)
         self._save_state_if_changed()
         await self._publish_state(slider_id, event=None)
 
@@ -1226,7 +1254,7 @@ class VirtualSliderController:
         host = self._hosts.get(slider_id)
         if host is not None:
             await host.set_variable("on", 1)
-            await host.set_variable("intensity", st.raw_intensity)
+            await self._sync_intensity(slider_id)
         self._save_state_if_changed()
         await self._publish_state(slider_id, event=None)
 
@@ -1381,7 +1409,9 @@ class VirtualSliderController:
             json.dumps(event_cfg, sort_keys=True),
         )
 
-    async def _publish_state(self, slider_id: str, *, event: str | None = None) -> None:
+    async def _publish_state(
+        self, slider_id: str, *, event: VirtualSliderState | None = None
+    ) -> None:
         # A mode command can arrive while publishing the retained half of this pair.
         st = replace(self._states[slider_id])
         state_payload = {
@@ -1399,15 +1429,18 @@ class VirtualSliderController:
             json.dumps(state_payload, sort_keys=True),
         )
         if event is not None:
-            event_payload = {
-                "event_type": event,
-                "brightness": st.brightness,
-                "raw_intensity": st.raw_intensity,
-                "step": st.step,
+            event_payload: dict[str, str | int | None] = {
+                "event_type": event.last_event,
+                "brightness": event.brightness,
+                "raw_intensity": event.raw_intensity,
+                "step": event.step,
                 "seq": st.event_seq,
             }
-            if st.mode is SliderMode.GESTURE_50 and event in ("swipe_up", "swipe_down"):
-                event_payload["step_delta"] = 1 if event == "swipe_up" else 2
+            if event.mode is SliderMode.GESTURE_50 and event.last_event in (
+                "swipe_up",
+                "swipe_down",
+            ):
+                event_payload["step_delta"] = 1 if event.last_event == "swipe_up" else 2
             await self._mqtt.publish(
                 self._event_topic(slider_id),
                 json.dumps(event_payload, sort_keys=True),
