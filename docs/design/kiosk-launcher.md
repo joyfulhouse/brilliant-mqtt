@@ -19,6 +19,7 @@ for image in kiosk kiosk-rescue; do
 done
 uv run --offline --frozen pytest tests/test_kiosk_launcher.py tests/test_kiosk_helper.py tests/test_payload_parity.py
 uv run --offline --frozen pytest tests/test_kiosk_office_display.py
+uv run --offline --frozen pytest tests/test_kiosk_rescue_proof.py
 ```
 
 The builder takes only a new output directory. Fixed source inventories and
@@ -133,12 +134,65 @@ An unresolved writer, corrupted evidence or failed handback leaves a local
 failure indication and repair marker; no automatic retry, reboot or journal
 deletion. Preserve all evidence for the named on-site recovery owner.
 
+### Independent stock readback and recovery receipt
+
+The worker's journal checksum detects damage, not substitution. Before the
+first handoff, rescue compares the proposed stock image with a fresh snapshot
+and a separate `Guard.observe_stock()` readback. The provider must measure the
+current panel, boot, firmware, stock image, service properties, UI readiness
+and local wired control without consulting the worker's result or requiring
+HA or MQTT. The offline Office comparator uses the exact recorded properties
+in `office-abi.example.json`; it does not infer safe watchdog behavior from
+them. A nonzero restart count is a mismatch, not permission to reset a counter.
+Two seconds is the rehearsal's sample window, not a measured hardware bound.
+
+Before acknowledging intent, rescue writes, syncs and rereads a private
+`rescue-only/accepted-v1` receipt. It commits to the panel/firmware/boot,
+transaction, generation and baseline, with separate digests for same-boot
+state and persistent policy. It does not duplicate file contents. A new
+release while stock is suppressed must match the saved state and boot.
+After a worker failure, rescue checks the journal against this receipt under
+the writer lock. A different generation is expected for an interrupted
+handback, not for a still-active lease. A successful service command is not
+enough: recovery also requires fresh stock readback, stable core identities
+and offline wired readiness. A failed check during takeover leaves repair
+evidence and does not authorize retry. On idle stock, a changing journal or
+temporarily missing readback withholds admission instead of stopping a worker.
+This does not create a repair notification. A nonzero `NRestarts` or an
+unreviewed firmware transition can withhold admission indefinitely. Investigate
+the cause rather than clearing the counter or bypassing the readback.
+
+Keep the receipt through disable and interrupted removal. After a reboot on
+the same firmware only persistent policy carries over. New runtime and route
+state must match the new boot's independently observed image. A firmware change
+requires a separately approved stock-only transition **on the rescue side
+too**; its table ships empty. Never replay the previous vendor image. Retire
+the receipt only when removal has cleared the baseline and fresh readback
+confirms stock. A receipt is not authority to remove data or start a kiosk.
+
+**Provisioning and migration gate:** the private `rescue-only` directory must
+already exist under the recovery root, mode 0700, owned by the rescue identity
+and inaccessible to the worker. Both inert unit templates require it before
+startup. A checksum is not authentication: actual isolation of storage, IPC,
+mounts and identities still needs independent validation. Do not upgrade over
+an existing active or disabled kiosk that lacks a receipt. First obtain a
+verified handback and completed removal using its previously trusted recovery
+owner. Missing or corrupt proof is never reconstructed from an active worker
+journal. If the former owner cannot verify stock, preserve the journal and
+require on-site repair rather than accepting the current files as a baseline.
+Do not attempt a stock action from a legacy disabled journal using this new
+worker. Stock recovery deliberately does not depend on a renewable lease:
+an interruption without a receipt can leave routes fenced and require
+on-site repair. The helper must not be started on such an installation.
+
 ## Separate follow-up before deployment
 
 The two `.service.in` files are inert review templates, not installation
 instructions. They lack an install target and grant no physical device access.
-The tests simulate time, liveness, denial, termination, readiness and on-site
-indication; no system service or real display is manipulated. In particular,
+One test holds a real exclusive lock in a disposable Python child and checks
+transfer after its exit. The tests otherwise simulate time, liveness, denial,
+termination, readiness and on-site indication. No system service or real
+display is manipulated. In particular,
 Python timers cannot qualify a stalled kernel call or a hung rescue process.
 The examples do not establish systemd feature support on any firmware.
 
