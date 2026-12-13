@@ -102,8 +102,10 @@ the link before the browser opener runs. Only after host readiness and the
 relay's explicit start does the relay send a fresh challenge. The host echoes
 it before forwarding the unchanged BFR1/BIN1 stream. Consent must remain
 valid during setup and transfer. Revoke locally with `close()` and await
-`wait_closed()`; also drain the host and serving task. A closed connection
-is not proof of successful display or stock restoration.
+`wait_closed()`; also drain the host and serving task. Revocation discards
+buffered bytes rather than flushing them. The renderer may see EOF instead
+of the final local-return input record. The local exit must not wait for the
+browser. A closed connection is not proof of display or stock restoration.
 
 This implements only the host leg. No live socket provider, certificate store,
 room grant, panel transport or qualified firmware is installed or enabled.
