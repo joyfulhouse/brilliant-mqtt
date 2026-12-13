@@ -497,7 +497,7 @@ Assistant control** option is on (production default: off):
 
 | Entity | What it is |
 |---|---|
-| `update.brilliant_<panel>_bridge` | Agent **update** entity. Installed version comes from the panel's retained bridge-meta (`agent_version`); latest from the bundled payload's `VERSION`. Installing pushes the bundled payload, converges every **selected** companion component on the same release (the Wi-Fi/bus watchdog code is redeployed and restarted when its `VERSION` marker is missing or differs; units are re-laid), then restarts the agent. |
+| `update.brilliant_<panel>_bridge` | Agent **update** entity. Installed version comes from the panel's retained bridge-meta (`agent_version`); latest from the bundled payload's `VERSION`. Installing updates the panel and checks the selected watchdogs. A watchdog whose code already matches the bundle can keep its earlier version and release ordinal. |
 | `binary_sensor.brilliant_<panel>_bridge_health` | Bridge **health** (device class `problem`). `on` = needs attention (offline past grace with auto-repair off, a repair step failed, or a repair ran but the bridge stayed offline). Attributes: `reason`, `availability`. |
 | `button.brilliant_<panel>_repair_bridge` | **Manual repair** — restores the unit/env and starts the agent (installs agent code first if missing), bypassing the auto-repair cooldown. It never replaces installed code; see [Repair never changes installed code](#repair-never-changes-installed-code). |
 | `button.brilliant_<panel>_reboot_panel` | **Reboot panel** (device class `restart`) — captures a secret-safe diagnostics summary over SSH, then reboots the panel. Typed service-journal categories and probe metrics are saved before volatile logs disappear; raw log text is never persisted. |
@@ -515,12 +515,13 @@ canonical semantics, MQTT contract, and safety model live in
 
 Entity ids follow the panel's HA device name (`Brilliant <panel>`).
 
-> **Two version numbers, on purpose.** The **HACS package version** (this
-> integration, e.g. `0.2.0`) and the **on-panel agent version** are independent.
-> The Bridge **update** entity tracks only the *agent* (the version the panel
-> reports vs. the version this integration bundles), so it can read e.g. `0.1.0`
-> with "no update available" while HACS shows the integration at `0.2.0` — that
-> is expected, not a fault.
+**The integration and bundled bridge agent share a release number** starting
+with 0.14.0. Updating the integration in HACS makes the new payload available
+after Home Assistant restarts. Each panel keeps running its installed agent
+until you update that panel. Check its **Bridge** update entity to compare the
+installed agent with the bundled version. During a staged rollout or after a
+rollback, those two values can differ. Older releases also shipped some
+integration updates with an earlier agent version.
 
 ### Detached input sliders
 
