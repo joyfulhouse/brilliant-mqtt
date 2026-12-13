@@ -7,11 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-13
+
+Integration and panel agent 0.18.0 use ordinal 15. Voice remains 0.1.1.
+The bridge and bus watchdog both change, so an update replaces and
+restarts both.
+
 ### Fixed
 
+- Named retirement and update admission now prove that the rollback slot
+  holds only the expected capture. An unowned or unexpected capture stops
+  the update with `baseline_admission_occupied` or
+  `baseline_inventory_ambiguous` and is preserved (#219).
+- A lost reply while retiring a rollback at a changed address now leaves a
+  manual-only record that needs a fresh explicit action, even after the
+  address reverts. Duplicate host aliases block retirement (#219).
 - A recovered bridge that cannot clear its bus marker can veto that exact
   attempt on a separate Linux tmpfs. The watchdog and replacement bridge
   honor the veto even if they missed the lease release (#143).
+- A relayed watchdog restarts only when its code was replaced.
+- Virtual sliders keep settled events and newer positions when a hosted
+  write is delayed, and a stale bottom-out no longer emits a phantom tap
+  (#246).
+
+### Added
+
+- `brilliant_mqtt.reconcile_capture` is an administrator action to preview,
+  preserve without overwriting and verify one narrowly qualified historical
+  rollback capture. It never deletes and never retries automatically. See
+  [capture reconciliation](docs/capture-reconciliation.md) (#219).
+- An offline peer-window correlator for responsiveness traces separates
+  owner-specific forwarding errors from coincident churn (#225, #164).
+- The room renderer link authenticates with pinned mutual TLS 1.3 over an
+  injected private stream. No listener or production grant is added (#283).
+- Kiosk rescue checks the accepted image against independently observed
+  stock state and an acknowledged handoff. Launch remains disabled (#239).
+- Release packaging requires matching integration and agent versions.
 
 ## [0.17.2] - 2026-12-12
 
