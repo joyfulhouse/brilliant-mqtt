@@ -48,10 +48,14 @@ publishes the observed primary value and returns feedback to `idle`.
 A contradicting observation publishes `contradicted` with the observed primary
 state. The exception is a write whose native RPC is still running past the
 caller deadline (see below): its differing observations are ignored. A bounded
-write rejection publishes `failed` with the last observation. With no fresh
+write rejection from the current session publishes `failed` with the last
+observation. A reconnect retires the previous session's result even if the
+caller has not yet received it. In that case a fresh observation can show
+`idle`, not `failed`; neither status proves actuation. With no fresh
 matching observation at expiry, a terminal `unconfirmed` document keeps
 primary `state` null and retains ordinary auxiliary readings. The next bus
-observation resumes normal observed state and idle feedback.
+observation resumes normal observed state and idle feedback unless the native
+RPC itself is still running.
 
 A newer command synchronously revokes the old record. Existing observation
 publishes during the replacement bus call can show `superseded` with an empty
@@ -77,7 +81,13 @@ ticket that carried the write later reports the RPC's outcome (issue #225):
   differing observation proves nothing and is ignored. A matching
   observation does not count toward confirmation either, because it comes
   before any acceptance. Feedback stays `pending`, and unless a late
-  acceptance re-arms the window, it closes `unconfirmed` at expiry.
+  acceptance re-arms the window, it closes `unconfirmed` at expiry. Expiry
+  retires the timer, not a still-running RPC. Its primary remains unknown until
+  settlement or revocation. The same current RPC can still report failure or
+  start a full new hold on acceptance. An inconclusive result after expiry
+  allows the next observation to resume normal state without another timer.
+  Normally the adapter flags a stuck write for session rebuild after 15 s;
+  this rule covers a delayed rebuild, not a longer transport timeout.
 - **Late failure:** publishes `failed` with the observed state immediately,
   as an immediate rejection does.
 - **Late acceptance:** re-arms a full 80 second window with a new
@@ -94,7 +104,7 @@ ticket that carried the write later reports the RPC's outcome (issue #225):
   contradicting observation publishes `contradicted` on the next poll.
 
 A late outcome for a write that was superseded by a newer command, or that
-belongs to a withdrawn session, is ignored.
+belongs to a withdrawn or reconnected native session, is ignored.
 
 The same acceptance fence applies when native success races the caller
 deadline: a settled success retains its actual receipt. Matching observations

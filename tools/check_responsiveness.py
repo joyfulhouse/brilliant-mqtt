@@ -80,6 +80,12 @@ def _display(
     if any(row.ms == target.ms for row in samples):
         raise ValueError("ambiguous observation at the last request timestamp")
     before = [row for row in samples if row.ms < target.ms]
+    if any(row.state is None for row in before):
+        raise ValueError("unknown state before final request")
+    if target.brightness is not None and any(
+        row.state == target.state and row.brightness is None for row in before
+    ):
+        raise ValueError("unknown starting brightness cannot establish a change")
     if any(row.matches(target) for row in before):
         raise ValueError("target already displayed before last request")
     after = samples[len(before) :]

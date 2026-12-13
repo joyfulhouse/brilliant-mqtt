@@ -77,6 +77,7 @@ class PendingMeshWrite:
     # (#225): the mirror then still carries the PRE-write value, so a differing
     # observation is ignored rather than treated as a contradiction.
     rpc_unresolved: bool = False
+    rpc_source_generation: int | None = None
     accepted_at: CaptureProvenance | None = None
     expires_at: float | None = None
     last_capture: CaptureProvenance | None = None
@@ -124,6 +125,7 @@ class MeshPending:
         self._before_feedback_change = before_feedback_change
         # peripheral_id → in-flight write awaiting observation-based confirmation.
         self._pending: dict[str, PendingMeshWrite] = {}
+        self._expired_rpcs: dict[str, PendingMeshWrite] = {}
         # Confirm tasks, keyed OUTSIDE the pending record: a
         # resolver deletes its pending entry before publishing the
         # confirmation, and must stay cancellable (supersession, withdraw)
@@ -219,6 +221,7 @@ class MeshPending:
         """
         self._feedback_enabled = False
         self._feedback.clear()
+        self._expired_rpcs.clear()
         for task in self._publication_tasks.values():
             task.cancel()
         self._publication_tasks.clear()
@@ -292,6 +295,7 @@ class MeshPending:
             generation=generation,
             deadline=self._fresh_deadline(expires_at),
             rpc_unresolved=rpc_unresolved,
+            rpc_source_generation=self._source_generation() if rpc_unresolved else None,
             expires_at=expires_at,
             accepted_at=accepted_at,
         )
@@ -326,11 +330,20 @@ class MeshPending:
         peripheral_id = device.peripheral_id
         pending = self._pending.get(peripheral_id)
         if pending is None:
+            expired = self._expired_rpcs.get(peripheral_id)
+            if expired is not None:
+                if expired.rpc_source_generation == self._source_generation():
+                    return
+                del self._expired_rpcs[peripheral_id]
             feedback = self._feedback.get(peripheral_id)
             if feedback is not None and feedback.status != "superseded":
                 self.set_feedback(peripheral_id, None)
             return
         if not self.owns(peripheral_id, pending.generation, pending):
+            return
+        if pending.rpc_unresolved and pending.rpc_source_generation != self._source_generation():
+            self.drop(peripheral_id)
+            self.set_feedback(peripheral_id, None)
             return
         capture = device.capture_provenance
         if pending.accepted_at is not None:
@@ -411,7 +424,15 @@ class MeshPending:
         Acceptance installs its fenced record and fixed timer synchronously.
         Only MQTT publication is deferred, independently of that timer.
         """
-        if not pending.rpc_unresolved or not self._owns_pending(peripheral_id, pending):
+        if not pending.rpc_unresolved:
+            return
+        if self._expired_rpcs.get(peripheral_id) is pending:
+            del self._expired_rpcs[peripheral_id]
+            if _is_inconclusive(outcome):
+                return
+        elif not self._owns_pending(peripheral_id, pending):
+            return
+        if pending.rpc_source_generation != self._source_generation():
             return
         if _is_inconclusive(outcome):
             pending.rpc_unresolved = False
@@ -510,6 +531,8 @@ class MeshPending:
         # The adapter advances synchronously, before resubscribe or reconcile.
         generation = self._source_generation()
         capture = pending.last_capture
+        if pending.rpc_unresolved and pending.rpc_source_generation == generation:
+            self._expired_rpcs[peripheral_id] = pending
         if (
             pending.last_observed_at is None
             or (
@@ -579,6 +602,7 @@ class MeshPending:
         confirmation is still reached — even mid-publish.
         """
         self._pending.pop(peripheral_id, None)
+        self._expired_rpcs.pop(peripheral_id, None)
         publication = self._publication_tasks.pop(peripheral_id, None)
         if publication is not None:
             publication.cancel()
@@ -592,6 +616,7 @@ class MeshPending:
         The registry union also reaches a resolver already past its pending
         entry, mid-publish.
         """
+        self._expired_rpcs.clear()
         peripherals = set(self._pending) | set(self._confirm_tasks) | set(self._publication_tasks)
         for peripheral_id in peripherals:
             self.drop(peripheral_id)

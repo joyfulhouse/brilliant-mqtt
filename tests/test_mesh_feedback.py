@@ -424,6 +424,7 @@ async def test_detached_rpc_late_outcome_settles_only_its_own_pending(
     )
     bus, mqtt, bridge, _clock, sleeper = _mesh_bridge([_mesh_dimmer_at("1")])
     adapter._clock = _clock
+    adapter._capture_generation = bus.capture_generation
     monkeypatch.setattr(bus, "set_variables", adapter.set_variables)
     try:
         await bridge.reconcile()

@@ -2538,6 +2538,7 @@ class Bridge:
         generation = self._mesh.begin(peripheral_id)
         carrier = _TicketCarrier()
         rpc_unresolved = False
+        failure = False
         try:
             result = await self._write_command(device, peripheral_id, sets, decode, carrier=carrier)
             if isinstance(result, Superseded):
@@ -2562,11 +2563,9 @@ class Bridge:
                 "the detached RPC" if rpc_unresolved else "an observation",
             )
             settled_outcome = None if ticket is None else ticket.settled_outcome
-            if isinstance(settled_outcome, BaseException) and not isinstance(
+            failure = isinstance(settled_outcome, BaseException) and not isinstance(
                 settled_outcome, (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError)
-            ):
-                await self._mesh.publish_failure(peripheral_id, generation)
-                return
+            )
             receipt = settled_outcome if isinstance(settled_outcome, str) else None
         except Exception:
             if not self._mesh.is_current(peripheral_id, generation):
@@ -2581,6 +2580,22 @@ class Bridge:
                 peripheral_id,
                 exc_info=True,
             )
+            failure = True
+            receipt = None
+
+        issued = None if carrier.ticket is None else carrier.ticket.issued_at
+        if issued is not None and issued.source_generation != self._bus.capture_generation:
+            if self._mesh.is_current(peripheral_id, generation):
+                self._mesh.set_feedback(peripheral_id, None)
+                latest = self._devices.get(peripheral_id)
+                capture = latest.capture_provenance if latest is not None else None
+                if (
+                    capture is not None
+                    and capture.source_generation == self._bus.capture_generation
+                ):
+                    await self._republish_snapshot(peripheral_id, force=False)
+            return
+        if failure:
             await self._mesh.publish_failure(peripheral_id, generation)
             return
 

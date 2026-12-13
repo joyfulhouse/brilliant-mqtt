@@ -289,6 +289,150 @@ def _latest_state(rig: _Rig) -> dict[str, object]:
     return state
 
 
+async def _expire_detached(rig: _Rig) -> None:
+    rig.clock.advance(80)
+    await rig.sleeper.release_all()
+    await _turns(20)
+    assert _latest_state(rig)["mesh_write_status"] == "unconfirmed"
+    assert _latest_state(rig)["mesh_write_rpc"] == "unknown"
+    assert MESH_PID not in rig.bridge._mesh.confirm_tasks_view
+
+
+@pytest.mark.parametrize("delay", [0, 1])
+async def test_acceptance_after_unresolved_expiry_restarts_full_hold(rig: _Rig, delay: int) -> None:
+    await _expire_detached(rig)
+    rig.clock.advance(delay)
+    await _push_on(rig, "1")
+    assert _latest_state(rig)["state"] is None
+    await _accept_native(rig)
+    assert _latest_state(rig)["mesh_write_rpc"] == "accepted"
+    assert _latest_state(rig)["mesh_write_deadline"] == 1160 + delay
+    rig.clock.advance(1)
+    await _push_on(rig, "0")
+    assert _latest_state(rig)["state"] is None
+    rig.clock.advance(79)
+    await rig.sleeper.release_all()
+    await _turns(20)
+    assert _latest_state(rig)["mesh_write_status"] == "unconfirmed"
+    assert _latest_state(rig)["mesh_write_rpc"] == "accepted"
+
+
+@pytest.mark.parametrize("delay", [0, 1])
+async def test_rejection_after_unresolved_expiry_reports_failure(rig: _Rig, delay: int) -> None:
+    await _expire_detached(rig)
+    rig.clock.advance(delay)
+    rig.observer._fail_with = RuntimeError("synthetic peer unavailable")
+    rig.observer.release.set()
+    await _turns(20)
+    assert _latest_state(rig)["mesh_write_status"] == "failed"
+    assert _latest_state(rig)["state"] == "ON"
+
+
+@pytest.mark.parametrize("revoke", ["withdraw", "supersede", "reconnect", "retire"])
+async def test_revoked_rpc_cannot_rearm_after_unresolved_expiry(rig: _Rig, revoke: str) -> None:
+    await _expire_detached(rig)
+    if revoke == "withdraw":
+        await rig.bridge.withdraw()
+    elif revoke == "supersede":
+        rig.bridge._mesh.begin(MESH_PID)
+    elif revoke == "retire":
+        rig.bridge._mesh.retire(MESH_PID)
+        rig.bridge._mesh.reserve(MESH_PID)
+    else:
+        rig.adapter.on_reconnect(rig.bridge.reconcile)
+        rig.adapter._on_proc_reconnect()
+        await _turns(30)
+    rig.mqtt.published.clear()
+    rig.observer.release.set()
+    await _turns(20)
+    assert MESH_PID not in rig.bridge._mesh.pending_view
+    assert not _mesh_states(rig.mqtt)
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_inconclusive_rpc_after_unresolved_expiry_releases_hold(
+    rig: _Rig, cancel: bool
+) -> None:
+    await _expire_detached(rig)
+    if cancel:
+        (native,) = rig.adapter._write_tasks
+        native.cancel()
+    else:
+        rig.observer._fail_with = TimeoutError()
+        rig.observer.release.set()
+    await _turns(20)
+    assert not rig.bridge._mesh.confirm_tasks_view
+    assert _latest_state(rig)["mesh_write_status"] == "unconfirmed"
+    await _push_on(rig, "1")
+    assert _latest_state(rig)["state"] == "ON"
+    assert _latest_state(rig)["mesh_write_status"] == "idle"
+
+
+async def test_acceptance_revokes_blocked_unresolved_expiry_publish(rig: _Rig) -> None:
+    rig.mqtt.block_next_state_publish = True
+    rig.clock.advance(80)
+    await rig.sleeper.release_all()
+    await asyncio.wait_for(rig.mqtt.publish_started.wait(), timeout=1)
+    (blocked,) = rig.bridge._mesh_feedback_tasks
+    await _accept_native(rig)
+    assert blocked.cancelled()
+    assert _latest_state(rig)["mesh_write_rpc"] == "accepted"
+    assert _latest_state(rig)["mesh_write_deadline"] == 1160
+
+
+async def test_reconnect_before_unresolved_expiry_ignores_old_acceptance(rig: _Rig) -> None:
+    rig.adapter.on_reconnect(rig.bridge.reconcile)
+    rig.adapter._on_proc_reconnect()
+    await _turns(30)
+    rig.observer.release.set()
+    await _turns(20)
+    assert MESH_PID not in rig.bridge._mesh.pending_view
+    assert _latest_state(rig)["mesh_write_status"] == "idle"
+
+
+@pytest.mark.parametrize("outcome", ["detached", "rejected", "rejected_at_deadline"])
+async def test_reconnect_between_issue_and_return_cannot_adopt_old_rpc(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    await _accept_native(rig)
+    if outcome == "rejected":
+        monkeypatch.setattr(bus_mod, "_WRITE_DEADLINE_S", 1)
+    else:
+        rig.observer.release.clear()
+    if outcome != "detached":
+        rig.observer._fail_with = RuntimeError("synthetic peer unavailable")
+    rig.adapter.on_reconnect(rig.bridge.reconcile)
+    write = rig.adapter.set_variables
+
+    async def reconnect(
+        device_id: str,
+        peripheral_id: str,
+        sets: list[VarSet],
+        *,
+        write_class: WriteClass,
+        ticket: AdmissionTicket,
+    ) -> WriteResult:
+        try:
+            return await write(
+                device_id, peripheral_id, sets, write_class=write_class, ticket=ticket
+            )
+        except (asyncio.TimeoutError, RuntimeError) as error:
+            assert isinstance(error, RuntimeError) == (outcome == "rejected")
+            rig.adapter._on_proc_reconnect()
+            if outcome == "rejected_at_deadline":
+                rig.observer.release.set()
+            await _turns(30)
+            assert ticket.settled == (outcome != "detached")
+            raise
+
+    monkeypatch.setattr(rig.adapter, "set_variables", reconnect)
+    await rig.mqtt.inject(MESH_SET_TOPIC, '{"state":"OFF"}')
+    rig.observer.release.set()
+    await _turns(20)
+    assert MESH_PID not in rig.bridge._mesh.pending_view
+    assert _latest_state(rig)["mesh_write_status"] == "idle"
+
+
 async def test_reconnect_new_generation_cannot_echo_old_matching_off(rig: _Rig) -> None:
     await _accept_native(rig)
     accepted = rig.bridge._mesh.pending_view[MESH_PID].accepted_at
