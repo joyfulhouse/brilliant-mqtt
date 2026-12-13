@@ -41,6 +41,7 @@ from homeassistant.helpers import target as target_helpers
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 
+from .capture_reconciliation import async_register_capture_reconciliation
 from .const import (
     COMPONENT_BRIDGE,
     COMPONENT_HA_MIRROR,
@@ -504,6 +505,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         )
 
     async_register_kiosk_status(hass)
+    async_register_capture_reconciliation(hass)
     hass.services.async_register(DOMAIN, "repair", _repair, schema=_SERVICE_SCHEMA)
     hass.services.async_register(DOMAIN, "redeploy", _redeploy, schema=_SERVICE_SCHEMA)
     async_register_admin_service(

@@ -771,6 +771,60 @@
         }
       }
     },
+    "reconcile_capture": {
+      "name": "Verify or isolate an unused rollback capture",
+      "description": "Direct admin action for one reviewed 0.11.4 fixed capture on a healthy 0.17.1 panel. Only isolate moves files. Never deletes, restores or updates. Follow docs/capture-reconciliation.md first.",
+      "fields": {
+        "mode": {
+          "name": "Operation",
+          "description": "Preflight checks the source. Verify only checks the destination after a move or lost reply."
+        },
+        "update_entity": {
+          "name": "Agent update entity",
+          "description": "One loaded fleet panel. No device, area or fleet targets."
+        },
+        "fingerprint": {
+          "name": "Verified SSH fingerprint",
+          "description": "Independently verified SHA256 fingerprint of the pinned physical panel."
+        },
+        "deployment_id": {
+          "name": "Current deployment ID",
+          "description": "Exact 32 lowercase hexadecimal characters from the reviewed live deployment."
+        },
+        "historical_deployment_id": {
+          "name": "Historical deployment ID",
+          "description": "Exact 32 lowercase hexadecimal characters from the reviewed archived deployment."
+        },
+        "capture_id": {
+          "name": "Historical capture ID",
+          "description": "Exact 32 lowercase hexadecimal directory name, not a transaction or a path."
+        },
+        "manifest_sha256": {
+          "name": "Manifest SHA256",
+          "description": "Digest of the exact complete.json file in the private backup."
+        },
+        "archive_sha256": {
+          "name": "Archive SHA256",
+          "description": "Digest of the exact baseline.tar file in the private backup."
+        },
+        "historical_bridge_sha256": {
+          "name": "Historical code digest",
+          "description": "Independent bridge code digest for agent 0.11.4, ordinal 6."
+        },
+        "current_bridge_sha256": {
+          "name": "Current code digest",
+          "description": "Independent bridge code digest for agent 0.17.1, ordinal 13."
+        },
+        "intent_sha256": {
+          "name": "Expired update intent SHA256",
+          "description": "Required only if the owner has a reviewed expired pre-publication request."
+        },
+        "confirm_unused_backup": {
+          "name": "Confirm obsolete capture and verified backup",
+          "description": "Only for isolate. I independently verified the failed unused capture, no outstanding write or recovery, and an encrypted backup. I authorize moving it out of rollback storage without deletion."
+        }
+      }
+    },
     "uninstall": {
       "name": "Uninstall agent",
       "description": "Stop, disable, and remove the agent from the panel (explicit only)."
