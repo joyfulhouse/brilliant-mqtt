@@ -4039,8 +4039,8 @@ async def inspect_wifi_watchdog(shell: PanelShell) -> WifiWatchdogState:
     )
 
 
-async def deploy_wifi_watchdog(shell: PanelShell, local_dir: str, version: str) -> None:
-    """Upload local_dir (contains brilliant_wifi_watchdog/) and swap into place.
+async def deploy_wifi_watchdog(shell: PanelShell, local_dir: str, version: str) -> bool:
+    """Return whether the Wi-Fi watchdog code was replaced.
 
     *local_dir* is the integration payload's agent_payload/wifi_watchdog/, which
     contains the brilliant_wifi_watchdog/ package. Shipped as ONE gzipped
@@ -4053,7 +4053,7 @@ async def deploy_wifi_watchdog(shell: PanelShell, local_dir: str, version: str) 
 
     Result on panel: {PANEL_WIFI_WATCHDOG_DIR}/brilliant_wifi_watchdog/run.py + VERSION.
     """
-    await _deploy_watchdog_tarball(
+    return await _deploy_watchdog_tarball(
         shell,
         local_dir,
         _WATCHDOG_STAGING_DIR,
@@ -4177,8 +4177,8 @@ async def inspect_bus_watchdog(shell: PanelShell) -> BusWatchdogState:
     )
 
 
-async def deploy_bus_watchdog(shell: PanelShell, local_dir: str, version: str) -> None:
-    """Upload local_dir (contains brilliant_bus_watchdog/) and swap into place.
+async def deploy_bus_watchdog(shell: PanelShell, local_dir: str, version: str) -> bool:
+    """Return whether the bus watchdog code was replaced.
 
     *local_dir* is the integration payload's agent_payload/bus_watchdog/, which
     contains the brilliant_bus_watchdog/ package. Shipped as ONE gzipped
@@ -4191,7 +4191,7 @@ async def deploy_bus_watchdog(shell: PanelShell, local_dir: str, version: str) -
 
     Result on panel: {PANEL_BUS_WATCHDOG_DIR}/brilliant_bus_watchdog/run.py + VERSION.
     """
-    await _deploy_watchdog_tarball(
+    return await _deploy_watchdog_tarball(
         shell,
         local_dir,
         _BUS_WATCHDOG_STAGING_DIR,
@@ -4210,7 +4210,7 @@ async def _deploy_watchdog_tarball(
     swap_command: str,
     version_file: str,
     version: str,
-) -> None:
+) -> bool:
     """Ship a watchdog payload as ONE gzipped tarball, extract, then swap.
 
     The 2026-09-10 guest-bath failure showed asyncssh's recursive put_dir stalls
@@ -4231,7 +4231,7 @@ async def _deploy_watchdog_tarball(
     payload_dir = str(Path(local_dir).parent)
     admission = await _guard_release(shell, component, payload_dir)
     if not admission.changes[component]:
-        return
+        return False
     _require_code_change_allowed(admission, component)
     if version != admission.candidate[component].version:
         raise PanelOpError("release_candidate_changed")
@@ -4256,6 +4256,7 @@ async def _deploy_watchdog_tarball(
     incumbent = admission.incumbent[component]
     if incumbent is None or incumbent.layout == "legacy_fixed":
         await _complete_identity(shell, admission, component)
+    return True
 
 
 def _build_watchdog_archive(local_dir: str) -> bytes:

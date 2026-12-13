@@ -153,7 +153,7 @@ async def _install_watchdog(
     *,
     service_filename: str,
     payload_subdir: str,
-    deploy: Callable[[PanelShell, str, str], Awaitable[None]],
+    deploy: Callable[[PanelShell, str, str], Awaitable[bool]],
     ensure_unit: Callable[[PanelShell, str], Awaitable[None]],
     enable: Callable[[PanelShell], Awaitable[None]],
     panel: str | None,
