@@ -111,10 +111,19 @@ def test_project_source_and_payload_versions_match_release() -> None:
 
 
 @pytest.mark.parametrize(
-    ("tag_template", "accepted"),
-    [("v{version}", True), ("{version}", False), ("v0.0.0", False), ("vv{version}", False)],
+    ("tag_template", "agent_template", "accepted"),
+    [
+        ("v{version}", "{version}", True),
+        ("{version}", "{version}", False),
+        ("v0.0.0", "{version}", False),
+        ("vv{version}", "{version}", False),
+        ("v{version}", "0.0.0", False),
+        ("v{version}", "", False),
+    ],
 )
-def test_release_tag_guard_preserves_voice_asset_url(tag_template: str, accepted: bool) -> None:
+def test_release_guard_requires_matching_tag_integration_and_agent(
+    tmp_path: Path, tag_template: str, agent_template: str, accepted: bool
+) -> None:
     workflow = REPOSITORY_ROOT / ".github/workflows/release.yml"
     source = workflow.read_text(encoding="utf-8")
     marker = "      - name: Guard — manifest version must match the release tag\n        run: |\n"
@@ -124,10 +133,14 @@ def test_release_tag_guard_preserves_voice_asset_url(tag_template: str, accepted
         (REPOSITORY_ROOT / "custom_components/brilliant_mqtt/manifest.json").read_text()
     )
     assert manifest["version"] == EXPECTED_PAYLOAD_VERSION
+    payload = tmp_path / PAYLOAD_RELATIVE_PATH
+    payload.mkdir(parents=True)
+    (payload.parent / "manifest.json").write_text(json.dumps(manifest))
+    (payload / "VERSION").write_text(agent_template.format(version=manifest["version"]))
     tag = tag_template.format(version=manifest["version"])
     result = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", commands],
-        cwd=REPOSITORY_ROOT,
+        cwd=tmp_path,
         env={**os.environ, "GITHUB_REF_NAME": tag},
         check=False,
         capture_output=True,
