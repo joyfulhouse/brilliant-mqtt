@@ -426,10 +426,12 @@ async def test_real_finalize_dispatch_checks_after_source_preparation(
                 cast(FleetPanelStore, manager.store).entry, "office"
             )
         else:
-            await journal.async_retained_state(transaction, "finalizing")
+            await journal._async_retained_save({str(transaction): retained})
         return ""
 
     monkeypatch.setattr(panel_ops, "_identity_source", source)
+    monkeypatch.setattr(panel_provisioner, "check_rollback_slot", AsyncMock())
+    monkeypatch.setattr(panel_ops, "verify_baseline", AsyncMock())
     monkeypatch.setattr(provisioner, "_operations", panel_ops)
     start = AsyncMock(return_value=_Process())
     monkeypatch.setattr(harness.shell, "start", start)
@@ -543,10 +545,15 @@ async def test_missing_remote_baseline_never_publishes_manual_restore_intent(
     commands: list[str] = []
 
     async def start(command: str) -> _Process:
+        if "BRILLIANT_BASELINE_INVENTORY" in command:
+            return _Process(RunResult(0, "ready\n", ""))
         if "'finalize')" in command:
             commands.append("finalize")
             return finalized
         assert "'verify')" in command
+        if not commands:
+            commands.append("verify_present")
+            return _Process()
         commands.append("verify_missing")
         return _Process(RunResult(1, "", ""))
 
@@ -556,7 +563,7 @@ async def test_missing_remote_baseline_never_publishes_manual_restore_intent(
     action = asyncio.create_task(
         manager.async_canary_operation("finalize", str(retained.record.transaction_id))
     )
-    await finalized.entered.wait()
+    await asyncio.wait_for(finalized.entered.wait(), 3)
     action.cancel()
     finalized.release.set()
     with pytest.raises(asyncio.CancelledError):
@@ -564,9 +571,11 @@ async def test_missing_remote_baseline_never_publishes_manual_restore_intent(
     assert await journal.async_load() is None
     with pytest.raises(HomeAssistantError):
         await manager.async_canary_operation("rollback", str(retained.record.transaction_id))
-    assert commands == ["finalize", "verify_missing"]
+    assert commands == ["verify_present", "finalize"]
     assert await journal.async_load() is None
-    assert await journal.async_retained(retained.record.transaction_id) == retained
+    assert await journal.async_retained(retained.record.transaction_id) == replace(
+        retained, state="finalizing", finalization_origin="manual_address"
+    )
 
 
 @pytest.mark.parametrize("operation", ["finalize", "rollback"])
@@ -1194,7 +1203,7 @@ async def test_startup_refuses_intervening_manual_only_restore(
 async def test_named_action_rechecks_owner_before_writing_intent(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
-    manager, provisioner, journal, _harness, contacts = await _setup(hass, monkeypatch)
+    manager, provisioner, journal, harness, contacts = await _setup(hass, monkeypatch)
     row = (await journal.async_retained_records())[0]
     store = cast(FleetPanelStore, manager.store)
     store.update_data({**store.data, CONF_HOST: row.record.panel_request.host})
@@ -1214,7 +1223,8 @@ async def test_named_action_rechecks_owner_before_writing_intent(
     with pytest.raises(HomeAssistantError):
         await manager.async_canary_operation(operation, str(row.record.transaction_id))
     assert reached
-    assert contacts == []
+    assert len(contacts) == int(operation == "finalize")
+    assert ("finalize_baseline",) not in harness.events
     assert await journal.async_load() is None
     assert await journal.async_retained(row.record.transaction_id) == row
 

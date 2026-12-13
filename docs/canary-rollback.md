@@ -180,7 +180,10 @@ while obtaining redacted diagnostics and the HA repair/log code.
 | Code/state | Operator action |
 | --- | --- |
 | `baseline_capture_failed`, `baseline_verify_failed` | Candidate mutation is refused. Preserve the incumbent; investigate missing/drifting code, permissions, free space, or capture bounds before retrying. |
-| `baseline_capture_interrupted` | An unused capture could not be retired, or the panel still reports a completed capture without a matching HA owner. Preserve artifacts and follow Interrupted baseline capture. |
+| `baseline_retirement_blocked` | Could not prove an exclusive, matching rollback before retirement. The new retirement was not authorized. See Rollback inventory below. |
+| `baseline_admission_occupied` | An existing capture-shaped directory blocked this update **before capture**. Its owner, completeness and age are not established. |
+| `baseline_inventory_ambiguous`, `baseline_read_failed` | Unexpected rollback artifacts, conflicting pins or inconclusive inventory. Stop and preserve the evidence. |
+| `baseline_capture_interrupted` | Cleanup of this attempt's unused capture was not confirmed. Preserve artifacts and follow Interrupted baseline capture. |
 | `transaction_in_progress` | Another operation holds the shared panel lock. Allow it to finish and retry. |
 | `provisioning_recovery_required` | An interrupted provisioning journal on this or another panel must be recovered first. Diagnostics name it (`provisioning.name`, `panel`, `phase`, `last_error`). Resolve that journal's own code below; for an onboarding that never created an HA panel, see [Interrupted onboarding without an HA panel owner](#interrupted-onboarding-without-an-ha-panel-owner). Operations stay serialized; nothing is skipped. |
 | `recovery_connection_failed` | Recovery could not reach the panel at the journal's recorded address. Bring the panel online. If its address or root password changed and it has no HA panel entry, settle it with Add Brilliant panel (below); otherwise repair the owning panel's address/credentials. |
@@ -213,8 +216,10 @@ data:
   name: "12345678-1234-4abc-8def-1234567890ab"
 ```
 
-For an unchanged address, `finalizing` is saved before deleting artifacts. If HA
-restarts, the existing recovery runner finishes deletion at that address.
+For a new retirement, HA checks the inventory before saving `finalizing`
+and deleting artifacts, all on the same pinned connection. If HA
+restarts, the existing recovery runner finishes ordinary unchanged-address
+deletion at that address.
 Changed-address actions require fresh manual admission as described below.
 Download diagnostics and confirm the name no longer appears. Successful
 finalization synchronously purges the named HA retained record and the on-panel
@@ -245,8 +250,13 @@ startup or reload.
 
 If Finalize failed at the old address and the baseline is already `finalizing`,
 correct the panel address and explicitly choose **Finalize** again. Rollback is
-disabled once this intent is recorded. Changed-address finalization leaves the
-retained record in place until cleanup succeeds.
+disabled once this intent is recorded. Changed-address finalization saves a
+`manual_address` origin on the exact retained record before dispatch. This is
+not permission for automatic cleanup. If the reply is lost before or after
+deletion, check the panel identity and explicitly **Finalize** that same
+transaction again. This requires a fresh login and identity check even if the
+address reverts. An already deleted capture is accepted only on resumption of
+recorded finalization, never as proof for a new retirement.
 
 An interrupted changed-address rollback keeps `canary_manual_action_required` in
 the shared journal. Healthy panels can run, but fleet updates must wait. After
@@ -367,12 +377,46 @@ Brilliant panel again, authenticate freshly and confirm again. Unmarked older
 `finalizing` records are not accepted through this path because their original
 state cannot be proven; preserve those records for investigation.
 
+## Rollback inventory
+
+Before a fresh named retirement at either address, HA requires a single
+private capture matching the retained **capture identifier** and manifest
+digest, component identities, archive digest and applicable release pin. The
+capture identifier is not the HA transaction name. HA refuses extra entries,
+including hidden partial captures, ambiguous ownership, a missing capture or a
+failed probe. A preflight refusal leaves the original `soak` or `restored`
+record intact. It does not request a rollback or record deletion intent.
+The named rollback action remains available with its own verification gates.
+If `finalizing` was **already** recorded, resume that same retirement rather
+than starting a new one: removal may already have succeeded. A moved address
+still requires a fresh manual grant. Never use an update to settle recovery.
+
+1. Stop work on this panel. Check the pinned host, active journal, retained
+   rows and HA update stage. Preserve a private backup before investigation.
+2. Inspect `/var/brilliant-mqtt/.rollback` without following links, including
+   dot entries, and check for release `.rollback-retained` pins. Compare each
+   identifier and the SHA-256 of `complete.json` with independently retained
+   metadata. Never post directory listings, manifests, archives or HA storage.
+3. A missing archive is **not** evidence of successful retirement. For a
+   missing or mismatched capture, verify the panel address, storage mount and
+   original HA backup with the maintainer. If they cannot establish ownership,
+   keep the record and hold the panel. Do not fabricate a replacement record.
+4. For `.tmp`, `.finalizing`, extra pins or older captures, recover only a
+   matching durable operation via its supported flow. No automated deletion
+   is authorized. Without a matching recovery path, preserve all files and
+   request maintainer review. Do not rename, purge, reinstall, or retry to
+   force cleanup. A transient read failure can be rechecked after connectivity
+   is restored and the same record and panel identity have been confirmed.
+
 ## Interrupted baseline capture
 
 `baseline_capture_interrupted` can mean the post-capture snapshot failed or
 changed and the bounded attempt to remove that unused baseline also failed.
-It also blocks a managed update before admission if a completed capture is
-still on the panel but HA has no matching retained record. For example,
+In 0.17.2 the same code was also used at admission, with the durable update
+checkpoint still at `connect`. New requests now record `admission` before the
+inventory probe and use separate codes for a pre-existing hold. This probe
+precedes release enrollment, incumbent rehearsal and capture. A `baseline`
+checkpoint alone does not prove that capture completed. For example,
 `baseline_capture_failed` can follow a lost reply **after** publication.
 Do not assume that error means there is nothing on the panel.
 No candidate mutation was authorized. The baseline may exist without an HA
