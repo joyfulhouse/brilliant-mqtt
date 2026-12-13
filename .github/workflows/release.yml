@@ -18,6 +18,8 @@ jobs:
           TAG="$GITHUB_REF_NAME"
           MANIFEST="$(python -c 'import json; print(json.load(open("custom_components/brilliant_mqtt/manifest.json"))["version"])')"
           test "$TAG" = "v$MANIFEST" || { echo "tag $TAG != v$MANIFEST"; exit 1; }
+          AGENT="$(cat custom_components/brilliant_mqtt/agent_payload/VERSION)"
+          test "$AGENT" = "$MANIFEST" || { echo "agent $AGENT != integration $MANIFEST"; exit 1; }
       - name: Guard — the integration's VOICE_PAYLOAD_VERSION must match brilliant_voice
         run: |
           # The integration builds the voice asset's download URL from this const, so it
