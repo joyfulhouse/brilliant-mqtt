@@ -4,8 +4,9 @@ Issue #143 is the recovered-but-unrecorded writer-death residual. A bridge
 recovers its local bus, cannot record that success in the phase marker, and
 then dies. Its stale failed-attempt record then looks like native-crash
 evidence (#133). The writer now revokes that record through its lease
-descriptor, and the watchdog rejects dead-writer evidence on read-only marker
-storage. Together these close #143 except in the cases listed under
+descriptor or, when both descriptor writes fail, on an independent tmpfs.
+The watchdog rejects dead-writer evidence on read-only marker storage.
+These protections cover #143 except in the cases listed under
 "Completion limits". No production fault injection, bus commands, reboot, or
 deployment was used to validate this change.
 
@@ -14,9 +15,9 @@ deployment was used to validate this change.
 The marker defaults to `/run/brilliant-mqtt/bus-phase` on tmpfs, and no shipped
 unit makes `/run` read-only. The read-only gate below therefore matters only
 when `BUS_PHASE_FILE` points at persistent storage or `/run` itself is
-read-only. A fallback marker on volatile storage would add nothing: the marker
-already lives on tmpfs, and the residual there is failed writes, not a
-read-only mount.
+read-only. A second filename on the same filesystem is not independent.
+The optional veto uses `/dev/shm` only after checking it is a **different**
+tmpfs from the one holding the open marker.
 
 ## Independent evidence
 
@@ -126,8 +127,8 @@ this process leaves bus attribution. With fully broken storage, a later
 `pre_bus` in the same process truncates its own earlier failed-attempt record.
 That is the safe direction: the process is alive and has moved on, so the
 record no longer describes a crash.
-If both operations fail, including a zero-byte overwrite, the writer logs one
-warning and releases the lease with potentially stale bytes in place.
+If both operations fail, including a zero-byte overwrite, the writer tries
+the independent veto below, logs the result and releases the lease.
 
 The lease stream is opened unbuffered and binary (`io.FileIO`). With no
 userspace buffer, no stale bytes can be flushed into the inode after a truncate
@@ -146,15 +147,49 @@ append-only inode refuses the truncate; that example applies only to
 persistent storage, since tmpfs supports the immutable flag only from Linux
 6.0.
 
+## Independent veto after descriptor failure
+
+Before releasing the lease, the writer rereads the **leased descriptor**,
+not the pathname. Only a canonical v2 bus attempt for this boot, PID and
+process start tick qualifies. A successful read or `pre_bus` can publish a
+veto, never a continued failed attempt. The veto is a SHA-256 digest of the
+configured phase path, a NUL separator and the canonical attempt including
+both monotonic times. Replacing the inode with a copy does not evade it.
+A later attempt, different writer generation, different path or different
+boot does not match. A veto can only subtract evidence: a live lease still
+counts and the watchdog consults the veto only after all other dead-writer
+checks. A successor bridge also filters vetoed history before inheritance.
+
+Both services must see the same `/dev/shm`. The root writer verifies the
+open directory's device number against `/proc/self/mountinfo` (bounded to
+256 KiB), requires tmpfs distinct from the leased device, and checks the
+mount is writable. A bind alias on the same device is insufficient. The
+reader can honor an already committed veto on read-only tmpfs. Each directory
+is opened without following links and checked through its descriptor:
+root-owned `/dev` not writable by group or others, root-owned sticky `1777`
+`shm`, and root-owned `0700` `brilliant-mqtt-bus-veto` on that device.
+Untrusted existing paths are not repaired. No SysV IPC, extra service,
+mount changes, polling loop or dependency is required.
+
+The writer takes a nonblocking directory lock and atomically replaces the
+root-only regular `revoked-v1` file with at most 16 distinct 32-byte digests.
+It leaves at most one fixed scratch name after interruption, removed on the
+next write. Only the committed name is read. The watchdog also remembers
+up to 16 observed matches if the store later disappears. No flash writes or
+cleanup timer are involved. The phase record stays v2: old readers ignore
+this extra evidence, old writers do not publish it. Update both components
+to benefit, following the usual paired update and rollback procedure.
+
 ## Completion limits
 
 The remaining cases are:
 
-- The kernel refuses both `ftruncate` and the one-byte overwrite on an open
-  writable descriptor. Examples include an immutable inode or a read-only
-  mount that becomes writable again before the watchdog samples it.
-- The writer dies in the few syscalls between a successful read and the
-  truncate.
+- Both descriptor operations fail and no matching veto is available. This
+  includes a missing, shared or unverified mount, denied I/O, full tmpfs,
+  a busy lock, inability to revalidate the writer or marker, incompatible
+  versions, different mount namespaces, eviction, or loss of the store.
+  Missing evidence preserves the existing decision; it cannot prove recovery.
+- The writer dies after a successful read but before invalidation or commit.
 - Sampling gaps. If no revocation was needed or possible, the watchdog's
   sampled-release evidence is limited to one observed writer generation and
   one watchdog lifetime. A different writer generation can inherit old failure
@@ -179,11 +214,20 @@ Linux `/proc` identity and `flock`. The writer test covers a successful
 truncate, a refused truncate with a successful one-byte overwrite, and
 refusal of both operations. In the first two cases both the existing observer
 and a newly started one reject the recovered writer's marker after exit.
-When both fail, the recovered variant keeps identical old marker bytes. An
+When both fail with the fallback disabled, the recovered variant keeps
+identical old marker bytes. An
 observer that samples the live release keeps it revoked after process exit.
 The failed-attempt variant retains its lease until exit in all three cases.
 
-The unsampled cases kill the child with `SIGKILL` after its failed update
+`tests/test_phase_veto.py` uses isolated directories, substituting the test
+UID and mount qualification for the child-process tests. A real writer is
+killed after all phase writes fail, without a live watchdog sample. Two
+separate reader processes and a successor bridge reject the old attempt for
+a successful read, rate-limited recovery and `pre_bus`, but retain genuine
+crash history. Separate tests cover device and filesystem checks, untrusted
+paths, interrupted publication, contention, replay and bounded storage.
+
+The fallback-disabled unsampled cases kill the child with `SIGKILL` after its failed update
 and before the next poll. With both descriptor operations refused, a watchdog
 that sees only writable storage makes the same reboot decision for recovery
 and continued failure, given the same stale heartbeat, gateway and service

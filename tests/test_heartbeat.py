@@ -626,6 +626,7 @@ def test_refused_revocation_stays_best_effort(
     caplog: pytest.LogCaptureFixture,
     zero_write: bool,
 ) -> None:
+    monkeypatch.setattr("brilliant_mqtt.phase_veto._DEV", str(tmp_path / "absent"))
     phase = tmp_path / "bus-phase"
     assert write_phase(str(phase), "bus", monotonic_clock=lambda: 100.0)
     original = phase.read_bytes()
