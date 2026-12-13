@@ -612,6 +612,7 @@ from brilliant_mqtt import heartbeat
 path = sys.argv[1]
 recovered = sys.argv[2] == "True"
 revocation = sys.argv[3]
+heartbeat.phase_veto._DEV = "/nonexistent"
 for now in range(100, 1901, 300):
     assert heartbeat.write_phase(path, "bus", monotonic_clock=lambda: float(now))
 print("leased", flush=True)
@@ -1017,6 +1018,7 @@ import sys
 from brilliant_mqtt import heartbeat
 
 path = sys.argv[1]
+heartbeat.phase_veto._DEV = "/nonexistent"
 for now in (100., 400., 700., 1000., 1300., 1600., 1898.):
     assert heartbeat.write_phase(path, "bus", monotonic_clock=lambda: now)
     if now == 1600.:
