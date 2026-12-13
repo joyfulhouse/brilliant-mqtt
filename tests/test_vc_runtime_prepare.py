@@ -92,6 +92,7 @@ def _paths(tmp_path: Path) -> LauncherPaths:
     for directory in (persistent, runtime, *children.values()):
         os.chown(directory, os.getuid(), os.getgid())
     for directory in (credentials, certificate_dir):
+        directory.chmod(0o750)
         os.chown(directory, os.getuid(), os.getgid())
     key, certificate = _certificate_pair()
     for path, value in (
@@ -108,6 +109,7 @@ def _paths(tmp_path: Path) -> LauncherPaths:
     tracking = metadata / "tracking_branch"
     art_preload = metadata / "art_library"
     art_preload.mkdir(mode=0o755)
+    art_preload.chmod(0o755)
     _private_file(release, b"{}\n", 0o644)
     _private_file(tracking, b"stable\n", 0o644)
     return LauncherPaths(
