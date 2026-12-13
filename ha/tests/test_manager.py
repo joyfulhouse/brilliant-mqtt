@@ -61,9 +61,11 @@ from custom_components.brilliant_mqtt.const import (
     OPT_OFFLINE_GRACE_MINUTES,
     OPT_REPAIR_COOLDOWN_MINUTES,
     OPT_TRUST_HOST_KEY_CHANGES,
+    PANEL_BUS_WATCHDOG_UNIT_FILE,
     PANEL_HA_MIRROR_ENV_FILE,
     PANEL_HA_MIRROR_UNIT_FILE,
     PANEL_HUE_CA_CERT_FILE,
+    PANEL_WIFI_WATCHDOG_UNIT_FILE,
 )
 from custom_components.brilliant_mqtt.entry_data import (
     FleetConfig,
@@ -4799,10 +4801,10 @@ async def test_equal_watchdog_code_with_older_version_needs_no_restart(
 
     if component == COMPONENT_BUS_WATCHDOG:
         inspect = panel_ops.BUS_WATCHDOG_INSPECT_COMMAND
-        paths = (panel_ops.PANEL_BUS_WATCHDOG_UNIT_FILE, panel_ops._BUS_WATCHDOG_STAGED_UNIT)
+        paths = (PANEL_BUS_WATCHDOG_UNIT_FILE, panel_ops._BUS_WATCHDOG_STAGED_UNIT)
     else:
         inspect = panel_ops.WIFI_WATCHDOG_INSPECT_COMMAND
-        paths = (panel_ops.PANEL_WIFI_WATCHDOG_UNIT_FILE, panel_ops._WATCHDOG_STAGED_UNIT)
+        paths = (PANEL_WIFI_WATCHDOG_UNIT_FILE, panel_ops._WATCHDOG_STAGED_UNIT)
     shell = FakeShell(
         responses={
             panel_ops.INSPECT_COMMAND: _AGENT_OK_INSPECT,
