@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A recovered bridge that cannot clear its bus marker can veto that exact
+  attempt on a separate Linux tmpfs. The watchdog and replacement bridge
+  honor the veto even if they missed the lease release (#143).
+
 ## [0.17.2] - 2026-12-12
 
 Integration and panel agent 0.17.2 use ordinal 14. Voice remains 0.1.1.
