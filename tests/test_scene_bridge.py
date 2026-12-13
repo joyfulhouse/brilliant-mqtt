@@ -8,6 +8,8 @@ import json
 import stat
 import struct
 import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import cast
 from uuid import UUID
@@ -616,51 +618,13 @@ async def test_failed_older_poll_does_not_clobber_newer_execution(
     await bridge.async_shutdown()
 
 
-async def test_poll_commits_fingerprint_captured_before_processing(
-    tmp_path: Path,
+@asynccontextmanager
+async def _pause_before_fingerprint_commit(
+    bridge: SceneBridge,
+    execution: BrilliantDevice,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bridge, _, mqtt, _, _ = await _started(tmp_path)
-    execution = _execution("all_off", 200)
-    process = bridge._async_process_execution
-    processed = asyncio.Event()
-    release = asyncio.Event()
-
-    async def process_then_wait(
-        device: BrilliantDevice,
-        *,
-        emit_events: bool,
-        epoch: int,
-    ) -> None:
-        await process(device, emit_events=emit_events, epoch=epoch)
-        processed.set()
-        await release.wait()
-
-    monkeypatch.setattr(bridge, "_async_process_execution", process_then_wait)
-    mqtt.published.clear()
-
-    first_poll = asyncio.create_task(bridge.poll_executions([execution]))
-    await asyncio.wait_for(processed.wait(), timeout=0.1)
-    execution.variables.clear()
-    execution.variables.update(_execution("all_off", 300).variables)
-    release.set()
-    await first_poll
-
-    await bridge.poll_executions([execution])
-    await _wait_for_publish(mqtt, scene_event_topic(_PANEL), count=2)
-
-    assert [
-        _payload(item)["executed_at_ms"] for item in _published(mqtt, scene_event_topic(_PANEL))
-    ] == [200, 300]
-    await bridge.async_shutdown()
-
-
-async def test_reconcile_absence_fences_inflight_poll_fingerprint_commit(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bridge, bus, mqtt, _, _ = await _started(tmp_path)
-    execution = _execution("all_off", 200)
+) -> AsyncIterator[None]:
+    """Pause after durable processing but before the poll commits its fingerprint."""
     process = bridge._async_process_execution
     processed = asyncio.Event()
     release = asyncio.Event()
@@ -677,11 +641,45 @@ async def test_reconcile_absence_fences_inflight_poll_fingerprint_commit(
 
     monkeypatch.setattr(bridge, "_async_process_execution", process_then_wait)
     poll = asyncio.create_task(bridge.poll_executions([execution]))
-    await asyncio.wait_for(processed.wait(), timeout=0.1)
-    bus.set_devices([])
-    await bridge.async_reconcile()
-    release.set()
-    await poll
+    try:
+        # Processing waits on a worker thread and real filesystem persistence.
+        await asyncio.wait_for(processed.wait(), timeout=5)
+        yield
+    finally:
+        release.set()
+        await asyncio.wait_for(poll, timeout=5)
+
+
+async def test_poll_commits_fingerprint_captured_before_processing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge, _, mqtt, _, _ = await _started(tmp_path)
+    execution = _execution("all_off", 200)
+    mqtt.published.clear()
+
+    async with _pause_before_fingerprint_commit(bridge, execution, monkeypatch):
+        execution.variables.clear()
+        execution.variables.update(_execution("all_off", 300).variables)
+
+    await bridge.poll_executions([execution])
+    await _wait_for_publish(mqtt, scene_event_topic(_PANEL), count=2)
+
+    assert [
+        _payload(item)["executed_at_ms"] for item in _published(mqtt, scene_event_topic(_PANEL))
+    ] == [200, 300]
+    await bridge.async_shutdown()
+
+
+async def test_reconcile_absence_fences_inflight_poll_fingerprint_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge, bus, mqtt, _, _ = await _started(tmp_path)
+    execution = _execution("all_off", 200)
+    async with _pause_before_fingerprint_commit(bridge, execution, monkeypatch):
+        bus.set_devices([])
+        await bridge.async_reconcile()
 
     reappeared = _device(
         "execution_peripheral",
