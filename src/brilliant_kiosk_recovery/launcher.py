@@ -7,8 +7,9 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .helper import UNIT, Identity, KioskError, require
+from .helper import Identity, KioskError, require
 from .launcher_supervision import Guard, Rescue, SupervisedHelper
+from .rescue_proof import OFFICE_STOCK
 
 if TYPE_CHECKING:
     from .office_display import Office
@@ -34,18 +35,7 @@ _ABI = {
     "yoffset": 0,
     "touch_x_max": 719,
     "touch_y_max": 1279,
-    "stock_unit": UNIT,
-    "UnitFileState": "enabled",
-    "ActiveState": "active",
-    "SubState": "running",
-    "Type": "notify",
-    "Restart": "always",
-    "RestartUSec": 3000000,
-    "TimeoutStartUSec": 60000000,
-    "TimeoutStopUSec": 60000000,
-    "WatchdogUSec": 60000000,
-    "KillMode": "control-group",
-    "NRestarts": 0,
+    **OFFICE_STOCK,
 }
 
 

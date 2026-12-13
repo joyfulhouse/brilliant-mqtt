@@ -241,6 +241,7 @@ def _paths(tmp_path: Path) -> LauncherPaths:
     tracking_branch = read_only_metadata / "tracking_branch"
     art_preload = read_only_metadata / "art_library"
     art_preload.mkdir(mode=0o755)
+    art_preload.chmod(0o755)
     _private_file(release_info, b"{}\n")
     _private_file(tracking_branch, b"stable\n")
     release_info.chmod(0o644)
@@ -713,6 +714,8 @@ def test_exact_runtime_handoff_completes_identity_but_still_cannot_start(
     _private_file(paths.materialized_certificate_dir / "device.cert", b"certificate-pem")
     paths.runtime_credential_dir.mkdir(mode=0o750)
     paths.certificate_dir.mkdir(mode=0o750)
+    paths.runtime_credential_dir.chmod(0o750)
+    paths.certificate_dir.chmod(0o750)
     os.chown(paths.runtime_credential_dir, os.getuid(), os.getgid())
     os.chown(paths.certificate_dir, os.getuid(), os.getgid())
     for path, value in (
@@ -755,6 +758,8 @@ def test_runtime_handoff_must_match_private_sources_and_remain_group_read_only(
     _private_file(paths.materialized_certificate_dir / "device.cert", b"certificate-pem")
     paths.runtime_credential_dir.mkdir(mode=0o750)
     paths.certificate_dir.mkdir(mode=0o750)
+    paths.runtime_credential_dir.chmod(0o750)
+    paths.certificate_dir.chmod(0o750)
     os.chown(paths.runtime_credential_dir, os.getuid(), os.getgid())
     os.chown(paths.certificate_dir, os.getuid(), os.getgid())
     for path, value in (

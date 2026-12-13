@@ -1083,6 +1083,9 @@ async def test_matching_execution_publishes_event_before_accepted_result_and_cac
     assert stored_result["event_key"] is None
     assert stored_result["delivered"] is True
     await mqtt.inject(scene_command_topic(_PANEL), command)
+    # The MQTT callback can return before the replay snapshot reaches disk.
+    await _wait_for_publish(mqtt, scene_result_topic(command_id), count=2)
+    await _wait_for_idle(bridge)
 
     assert len(bus.commands) == 1
     assert len(_published(mqtt, scene_result_topic(command_id))) == 2

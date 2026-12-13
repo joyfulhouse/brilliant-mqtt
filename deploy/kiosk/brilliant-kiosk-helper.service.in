@@ -1,5 +1,6 @@
 [Unit]
 Description=Brilliant kiosk worker (unqualified template)
+AssertPathIsDirectory=/var/lib/brilliant-plugin-recovery/rescue-only
 Requires=brilliant-kiosk-rescue.service
 After=brilliant-kiosk-rescue.service
 StartLimitIntervalSec=60
@@ -14,9 +15,12 @@ TimeoutStopSec=5
 KillMode=control-group
 UMask=0077
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+SystemCallFilter=~@mount
 PrivateNetwork=yes
 PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/brilliant-plugin-recovery /run/brilliant-kiosk-recovery
+InaccessiblePaths=/var/lib/brilliant-plugin-recovery/rescue-only
 ReadOnlyPaths=/var/lib/brilliant-plugin-recovery/system /var/lib/brilliant-plugin-recovery/helper-runtime /var/lib/brilliant-plugin-recovery/rescue-runtime

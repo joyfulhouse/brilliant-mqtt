@@ -98,18 +98,16 @@ over WebSockets are unsupported by the panel transport.
   (see `docs/ha-integration.md`) automates exactly this: it watches the panel's
   availability LWT + `brilliant/<panel>/bridge` meta topic, and restores the
   unit/env from the copies it stages under `/var/brilliant-mqtt/system/`.
-- **Watchdog release markers.** The integration stamps the release it deployed
-  to `/var/brilliant-mqtt/wifi_watchdog/VERSION` and
-  `/var/brilliant-mqtt/bus_watchdog/VERSION` (same value as
-  `/var/brilliant-mqtt/VERSION`), written only after the code swap succeeds.
-  Every Update-entity install compares that marker to the bundled payload and
-  redeploys + restarts the watchdog when it is missing (pre-0.10.1 install) or
-  differs — so the bridge and the bus-watchdog cannot drift apart across
-  releases. Repair and post-OTA refresh only install missing code; they never
-  replace a watchdog whose installed code differs from the bundle (run the
-  Update entity), and install nothing while a rollback baseline is retained.
-  Hand-installed layouts can write the marker themselves to opt out of the
-  one-time redeploy.
+- **Watchdog release markers.** After replacing watchdog code, the
+  integration records its release in `/var/brilliant-mqtt/wifi_watchdog/VERSION`
+  or `/var/brilliant-mqtt/bus_watchdog/VERSION`. A missing or older marker
+  prompts a check. If the installed code digest matches the bundle, the
+  integration keeps the existing identity, restores the unit if needed and
+  enables the service. A running watchdog can therefore keep an older version
+  without restarting when the bridge updates. Use the panel's Update entity
+  to replace differing code. Repair and post-OTA refresh can install missing
+  code only when no rollback baseline is retained. Editing a version marker
+  by hand cannot establish a code match.
 - **Bus-watchdog phase-file coupling.** The bridge stamps the bus-phase marker
   (`BUS_PHASE_FILE`, default `/run/brilliant-mqtt/bus-phase`) that the
   bus-watchdog reads to gate reboots (see

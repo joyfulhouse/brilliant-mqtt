@@ -18,6 +18,7 @@ from brilliant_kiosk_recovery.helper import Firmware, KioskError
 from brilliant_kiosk_recovery.launcher import qualify
 from brilliant_kiosk_recovery.launcher_build import assemble, verify
 from brilliant_kiosk_recovery.launcher_supervision import Rescue, SupervisedHelper, _lock
+from brilliant_kiosk_recovery.rescue_proof import OFFICE_STOCK, StockObservation
 from tests.test_kiosk_helper import BASELINE, FIRST, IDENTITY, RELEASES, Clock, Panel, Rig
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy/kiosk"
@@ -99,6 +100,10 @@ def test_templates_are_inert_and_have_distinct_bounded_services() -> None:
         assert "PrivateDevices=yes" in template and "PrivateNetwork=yes" in template
         assert "message_bus" not in template and "switch_ui_app" not in template
         assert "KillMode=control-group" in template
+        assert "AssertPathIsDirectory=/var/lib/brilliant-plugin-recovery/rescue-only" in template
+        if role == "helper":
+            assert "InaccessiblePaths=/var/lib/brilliant-plugin-recovery/rescue-only" in template
+            assert "CapabilityBoundingSet=\n" in template and "SystemCallFilter=~@mount" in template
         executable = "kiosk serve" if role == "helper" else "kiosk-rescue watch"
         assert f"ExecStart=/var/lib/brilliant-plugin-recovery/system/{executable}" in template
 
@@ -109,7 +114,19 @@ class SimulatedGuard:
 
     def __init__(self, panel: Panel) -> None:
         self.firmware: Firmware = panel
+        self.panel = panel
         self.events: list[str] = []
+
+    def observe_stock(self) -> StockObservation:
+        fixture = json.loads(EXAMPLE)
+        return StockObservation(
+            self.panel.live,
+            self.panel.stock,
+            {key: fixture[key] for key in OFFICE_STOCK},
+            self.panel.wired,
+            self.panel.stock_ready(),
+            self.panel.clock.monotonic(),
+        )
 
     def worker_alive(self) -> bool:
         return self.alive
@@ -136,6 +153,7 @@ class Supervision(Clock):
         root.chmod(0o700)
         self.runtime = root / "runtime"
         self.runtime.mkdir(mode=0o700)
+        (root / "rescue-only").mkdir(mode=0o700)
         self.rig = Rig(root, self)
         self.guard = SimulatedGuard(self.rig.panel)
         self.rescue = Rescue(root, self.runtime, self.guard)

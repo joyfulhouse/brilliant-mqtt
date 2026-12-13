@@ -92,9 +92,16 @@ class StockImage:
     bridge_pid: int
 
     def check(self) -> None:
-        require(self.unit == UNIT and bool(self.persistent and self.runtime and self.routes))
+        require(self.unit == UNIT)
+        require(
+            all(
+                type(item) is str and item.strip()
+                for item in (self.persistent, self.runtime, self.routes)
+            )
+        )
         require(self.active is True and self.enabled is True)
-        require(self.bus_pid > 0 and self.bridge_pid > 0)
+        require(type(self.bus_pid) is int and type(self.bridge_pid) is int)
+        require(self.bus_pid > 0 and self.bridge_pid > 0 and self.bus_pid != self.bridge_pid)
 
     def state(self) -> StockImage:
         """Restorable stock state. Core PIDs are live identity, never restorable values."""
@@ -102,8 +109,9 @@ class StockImage:
 
     def with_core(self, live: StockImage) -> StockImage:
         """Bind this stock state to the core processes running at transaction start."""
-        require(live.bus_pid > 0 and live.bridge_pid > 0)
-        return replace(self, bus_pid=live.bus_pid, bridge_pid=live.bridge_pid)
+        bound = replace(self, bus_pid=live.bus_pid, bridge_pid=live.bridge_pid)
+        bound.check()
+        return bound
 
 
 @dataclass(frozen=True)
@@ -556,7 +564,13 @@ class KioskHelper:
                 return
             except Exception:
                 pass
-        self._restore(replace(record, generation=record.generation + 1), "recover")
+        self.recover_interrupted(record)
+
+    def recover_interrupted(self, record: Record) -> Record:
+        """Restore only the record checked under exclusive ownership, never a new selection."""
+        require(record.baseline is not None and record.phase != "recovery_required")
+        require(self.read() == record)
+        return self._restore(replace(record, generation=record.generation + 1), "recover")
 
     def apply(self, request: dict[str, object], tree: Path | None) -> dict[str, object]:
         record = self.read()

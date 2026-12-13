@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 import shutil
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -22,6 +25,7 @@ from custom_components.brilliant_mqtt.panel_health import PanelHealthError, Pane
 from custom_components.brilliant_mqtt.panel_provisioner import (
     PanelProvisioner,
     PanelProvisioningError,
+    panel_release_provider,
     stored_snapshot_from_panel,
 )
 from custom_components.brilliant_mqtt.provisioning_journal import (
@@ -32,7 +36,7 @@ from custom_components.brilliant_mqtt.provisioning_journal import (
     Store,
 )
 from custom_components.brilliant_mqtt.shell import HostIdentity, PanelIdentityError, PanelShell
-from tests.canary_rehearsal import RehearsalShell
+from tests.canary_rehearsal import RehearsalProcess, RehearsalShell
 from tests.test_panel_health import (
     AVAILABILITY,
     DISCOVERY,
@@ -451,6 +455,241 @@ async def test_named_rollback_recovery_rejects_foreign_owner(
         with pytest.raises(PanelProvisioningError, match="rollback_credentials_unavailable"):
             await provisioner.async_recover()
     assert await journal.async_load() == before
+
+
+class _ConversionShell(RehearsalShell):
+    """Reject unmapped panel paths and direct service management before dispatch."""
+
+    async def start(self, command: str) -> RehearsalProcess:
+        remaining = self.translate(command).replace(f"{self.root}/", "")
+        remaining = remaining.replace(sys.executable, "")
+        assert not re.search(
+            r"/(?:etc|var|data|run)/|/systemctl\b|\b(?:reboot|shutdown|halt|poweroff)\b", remaining
+        )
+        path = f"{self.bin}:{os.environ['PATH']}"
+        assert shutil.which("systemctl", path=path) == str(self.bin / "systemctl")
+        return await super().start(command)
+
+    def _check_destination(self, remote_path: str) -> None:
+        assert Path(self.translate(remote_path)).resolve().is_relative_to(self.root.resolve())
+
+    async def put_dir(self, local_dir: str, remote_dir: str) -> None:
+        await asyncio.to_thread(self._check_destination, remote_dir)
+        await super().put_dir(local_dir, remote_dir)
+
+    async def put_bytes(self, data: bytes, remote_path: str, mode: int) -> None:
+        await asyncio.to_thread(self._check_destination, remote_path)
+        await super().put_bytes(data, remote_path, mode)
+
+
+def _legacy_onboarding_provisioner(
+    hass: HomeAssistant, shell: RehearsalShell, harness: _Harness
+) -> PanelProvisioner:
+    shell._pinned = harness.shell.pinned_host_key()
+    provisioner = harness.provisioner()
+    provisioner._shell_factory = lambda _host, _password, _key: shell
+    provisioner._operations = panel_ops
+    provisioner._release_provider = panel_release_provider(hass)
+    provisioner._journal = ProvisioningJournal(hass)
+    return provisioner
+
+
+@pytest.mark.parametrize("health_failure", [False, True], ids=["named", "compensate"])
+async def test_legacy_onboarding_conversion_and_rollback(
+    hass: HomeAssistant, tmp_path: Path, health_failure: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uuid import UUID
+
+    from custom_components.brilliant_mqtt.broker import BrokerProfile
+    from custom_components.brilliant_mqtt.broker_validation import BrokerValidationResult
+    from custom_components.brilliant_mqtt.panel_health import PanelHealthEvidence
+    from custom_components.brilliant_mqtt.panel_provisioner import PanelPreflightLauncher
+    from custom_components.brilliant_mqtt.release_identity import ReleaseIdentity
+
+    shell = _ConversionShell(tmp_path / "panel")
+    root = shell.install()
+    payload = panel_ops._identity_payload_dir()
+    for component in ("wifi_watchdog", "bus_watchdog"):
+        watchdog = root / component / f"brilliant_{component}"
+        watchdog.mkdir(parents=True)
+        (watchdog / "run.py").write_text("legacy = True\n")
+    for name in (
+        "brilliant-mqtt.service",
+        "brilliant-bus-watchdog.service",
+        "brilliant-wifi-watchdog.service",
+    ):
+        (shell.units / name).write_text(shell.translate((payload / name).read_text()))
+    shell._update_state(
+        lambda services: services.update(
+            {"brilliant-bus-watchdog": [True, True], "brilliant-wifi-watchdog": [True, True]}
+        )
+    )
+    request = _request()
+    fleet = _fleet()
+
+    candidates = await panel_ops.candidate_identities(str(payload))
+    before = await panel_ops.snapshot_panel(shell)
+    assert before.layout is panel_ops.PanelLayout.LEGACY_FIXED
+    original = await panel_ops._read_release_identities(shell, probe=True)
+    bridge = original["bridge"]
+    assert bridge is not None and bridge.deployment_id is not None
+    incumbents = {key: value for key, value in original.items() if value is not None}
+    assert set(incumbents) == {"bridge", "bus_watchdog", "wifi_watchdog"}
+    for key, incumbent in incumbents.items():
+        assert incumbent.layout == "legacy_fixed" and incumbent.digest != candidates[key].digest
+    current = root / "current"
+    records: list[ProvisioningRecord] = []
+    snapshots: list[panel_ops.PanelSnapshot] = []
+
+    class Onboarding(_Harness):
+        async def async_validate_panel(
+            self,
+            profile: BrokerProfile,
+            launcher: PanelPreflightLauncher,
+            setup_id: UUID | None = None,
+        ) -> BrokerValidationResult:
+            record = await ProvisioningJournal(hass).async_load()
+            assert record is not None
+            target = root / "releases" / f"{record.staged_version}--{record.transaction_id.hex}"
+            assert target.is_dir() and not target.is_symlink()
+            assert not current.is_symlink() and not current.exists()
+            assert await panel_ops.candidate_identities(str(target)) == candidates
+            snapshots.append(await panel_ops.snapshot_panel(shell))
+            records.append(record)
+            return await super().async_validate_panel(profile, launcher, setup_id)
+
+    installed: dict[str, ReleaseIdentity | None] = {}
+    targets: list[Path] = []
+    harness = Onboarding()
+    harness.observer.fail_wait = health_failure
+    wait_for_health = harness.observer.async_wait
+
+    async def candidate_health(version: str, seconds: float) -> PanelHealthEvidence:
+        record = await ProvisioningJournal(hass).async_load()
+        assert record is not None
+        records.append(record)
+        snapshots.append(await panel_ops.snapshot_panel(shell))
+        installed.update(await panel_ops._read_release_identities(shell, probe=True))
+        targets.append(current.readlink())
+        (root / "vendor/original.py").unlink()
+        (root / "app/brilliant_mqtt/config.py").write_text("changed = True\n")
+        (root / "bus_watchdog/brilliant_bus_watchdog/run.py").write_text("changed = True\n")
+        (root / "wifi_watchdog/brilliant_wifi_watchdog/run.py").unlink()
+        (root / "tls/mqtt-ca.pem").unlink()
+        (root / "system/brilliant-mqtt.env").unlink()
+        return await wait_for_health(version, seconds)
+
+    monkeypatch.setattr(harness.observer, "async_wait", candidate_health)
+    provisioner = _legacy_onboarding_provisioner(hass, shell, harness)
+    if health_failure:
+        with pytest.raises(PanelProvisioningError, match="^health_failed$"):
+            await provisioner.async_install(request, fleet, harness.progress)
+    else:
+        result = await provisioner.async_install(request, fleet, harness.progress)
+        await provisioner.async_mark_pending_config_commit(result.transaction_id)
+        await provisioner.async_complete_config_commit(
+            result.transaction_id, subentry_id="fixture-owner"
+        )
+        provisioner = _legacy_onboarding_provisioner(hass, shell, _Harness())
+        provisioner._credential_resolver = AsyncMock(return_value=request.root_password)
+        assert await provisioner._journal.async_load() is None
+        retained = await provisioner._journal.async_retained(result.transaction_id)
+        assert retained is not None and retained.state == "soak"
+        await provisioner.async_rollback(result.transaction_id, expected=retained)
+
+    staged, activated = records
+    assert staged.operation is ProvisioningOperation.UPGRADE
+    assert staged.phase is ProvisioningPhase.STAGED
+    assert staged.prior_snapshot.baseline is not None
+    assert staged.prior_snapshot.baseline.identities == incumbents
+    assert activated == replace(staged, phase=ProvisioningPhase.ACTIVATED)
+    target = root / "releases" / f"{staged.staged_version}--{staged.transaction_id.hex}"
+    assert targets == [target]
+    inactive, active = snapshots
+    assert inactive == before
+    assert active.layout is panel_ops.PanelLayout.RELEASE_LINK
+    assert active.selected_components == ("bridge", "bus_watchdog")
+    assert active.bridge_service.active and active.bus_watchdog_service.active
+    assert active.bridge_service.enabled and active.bus_watchdog_service.enabled
+    assert any(event[:2] == ("health_wait", staged.staged_version) for event in harness.events)
+    bundle = await panel_release_provider(hass)(
+        request, fleet, staged.transaction_id, staged.setup_id
+    )
+    assert active.version_file == panel_ops.FileSnapshot(bundle.version.encode(), 0o644)
+    assert active.environment_file == panel_ops.FileSnapshot(bundle.environment.encode(), 0o600)
+    for component, service, name in (
+        ("bridge", active.bridge_service, "brilliant-mqtt"),
+        ("bus_watchdog", active.bus_watchdog_service, "brilliant-bus-watchdog"),
+    ):
+        template = (payload / f"{name}-release.service").read_text()
+        assert service.unit_file == panel_ops.FileSnapshot(
+            shell.translate(template).encode(), 0o644
+        )
+        assert installed[component] == replace(
+            candidates[component], layout="release_link", deployment_id=staged.transaction_id.hex
+        )
+    journal = ProvisioningJournal(hass)
+    assert await journal.async_load() is None
+    (restored,) = await journal.async_retained_records()
+    assert restored.state == "restored"
+    assert restored.record.transaction_id == staged.transaction_id
+    assert restored.record.prior_snapshot.baseline == staged.prior_snapshot.baseline
+    recovery = restored.recovery_deployment_id
+    assert recovery and recovery not in (bridge.deployment_id, restored.record.transaction_id.hex)
+    assert not current.is_symlink() and not current.exists()
+    assert not list((root / "releases").iterdir())
+    assert await panel_ops.baseline_retained(shell)
+    assert before.environment_file.content is not None
+    expected_env = before.environment_file.content.replace(
+        bridge.deployment_id.encode(), recovery.encode()
+    )
+    assert (root / "tls/mqtt-ca.pem").read_bytes() == b"fixture CA\n"
+    assert (root / "system/brilliant-mqtt.env").read_bytes() == before.environment_file.content
+    recovered = await panel_ops.snapshot_panel(shell)
+    assert recovered == replace(
+        before, environment_file=replace(before.environment_file, content=expected_env)
+    )
+    assert await panel_ops._read_release_identities(shell, probe=True) == {
+        key: replace(value, deployment_id=recovery) if value else None
+        for key, value in original.items()
+    }
+    if health_failure:
+        retry = _Harness()
+        retry.ids = iter((uuid4(), uuid4()))
+        provisioner = _legacy_onboarding_provisioner(hass, shell, retry)
+        provisioner._retained_owner_exists = AsyncMock(return_value=False)
+        with pytest.raises(PanelProvisioningError, match="^baseline_retained_finalize_first$"):
+            await provisioner.async_install(request, fleet, retry.progress)
+        await provisioner.async_finalize_ownerless_restored(
+            restored, request.host, request.root_password, await retry.fetch_identity(request.host)
+        )
+        assert not await panel_ops.baseline_retained(shell)
+        assert not await journal.async_retained_records()
+        result = await provisioner.async_install(request, fleet, retry.progress)
+        assert result.transaction_id != restored.record.transaction_id
+        target = root / "releases" / f"{result.version}--{result.transaction_id.hex}"
+        assert current.readlink() == target and target.is_dir()
+        await provisioner.async_mark_pending_config_commit(result.transaction_id)
+        await provisioner.async_complete_config_commit(
+            result.transaction_id, subentry_id="fixture-readded"
+        )
+        assert await journal.async_load() is None
+        (replacement,) = await journal.async_retained_records()
+        assert replacement.record.transaction_id == result.transaction_id
+        assert replacement.state == "soak"
+        prior = replacement.record.prior_snapshot
+        assert prior.baseline is not None and prior.baseline != staged.prior_snapshot.baseline
+        assert replace(prior, baseline=None) == stored_snapshot_from_panel(recovered)
+        assert await panel_ops.snapshot_panel(shell) == replace(
+            active,
+            active_release_target=f"/var/brilliant-mqtt/releases/{target.name}",
+            environment_file=replace(
+                active.environment_file,
+                content=bundle.environment.replace(
+                    staged.transaction_id.hex, result.transaction_id.hex
+                ).encode(),
+            ),
+        )
 
 
 @pytest.mark.parametrize("policy", ["blocked", "unchanged", "override", "auto", "pilot"])
