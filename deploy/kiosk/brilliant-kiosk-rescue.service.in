@@ -1,5 +1,6 @@
 [Unit]
 Description=Independent Brilliant kiosk rescue (unqualified template)
+AssertPathIsDirectory=/var/lib/brilliant-plugin-recovery/rescue-only
 StartLimitIntervalSec=60
 StartLimitBurst=2
 

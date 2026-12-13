@@ -13,7 +13,7 @@ from pathlib import Path
 from .helper import require
 
 _BASE = "/var/lib/brilliant-plugin-recovery"
-_COMMON = ("__init__.py", "helper.py", "launcher.py", "launcher_supervision.py")
+_COMMON = ("__init__.py", "helper.py", "launcher.py", "launcher_supervision.py", "rescue_proof.py")
 
 
 def build(role: str) -> bytes:

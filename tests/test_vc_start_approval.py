@@ -29,6 +29,7 @@ def _approval(path: Path) -> None:
 
 def _control_directory(path: Path) -> None:
     path.mkdir(mode=0o750)
+    path.chmod(0o750)
     os.chown(path, os.getuid(), os.getgid())
 
 

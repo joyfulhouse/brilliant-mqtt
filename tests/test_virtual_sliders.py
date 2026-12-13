@@ -1651,11 +1651,26 @@ async def test_new_input_during_spring_back_write_keeps_classified_swipe(
     await ctrl.shutdown()
 
 
-async def test_mode_change_during_spring_back_write_keeps_settled_classification(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("initial", "raw", "command", "value", "position"),
+    [
+        ("gesture_50", 110, "set_mode", "stepped", 460),
+        ("stepped", 260, "set_mode", "gesture_50", 500),
+        ("stepped", 260, "set_brightness", "255", 1000),
+    ],
+)
+async def test_feedback_during_snap_preserves_event_and_latest_position(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    initial: str,
+    raw: int,
+    command: str,
+    value: str,
+    position: int,
 ) -> None:
     rig = _InputRig(tmp_path / "state.json")
-    ctrl = await rig.start("gesture_50")
+    ctrl = await rig.start(initial)
+    rig.bus.commands.clear()
     entered = asyncio.Event()
     release = asyncio.Event()
     set_variable = rig.host.set_variable
@@ -1667,15 +1682,93 @@ async def test_mode_change_during_spring_back_write_keeps_settled_classification
         await set_variable(name, value)
 
     monkeypatch.setattr(rig.host, "set_variable", block_spring_back)
-    await rig.host.simulate_bus_write("intensity", 110)
+    await rig.host.simulate_bus_write("intensity", raw)
     settled = asyncio.ensure_future(rig.sleep.release_all())
     await asyncio.wait_for(entered.wait(), timeout=2)
-    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_mode", "stepped")
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + command, value)
     release.set()
     await settled
     await rig.sleep.release_all()
-    assert [event["event_type"] for event in rig.events()] == ["swipe_down"]
-    assert ctrl.state_for("fan").mode is SliderMode.STEPPED
+    (event,) = rig.events()
+    if initial == "gesture_50":
+        assert event["event_type"] == "swipe_down"
+        assert event["step_delta"] == 2
+        assert event["raw_intensity"] == 500
+    else:
+        assert event["event_type"] == "step_2"
+        assert event["step"] == 2
+        assert event["raw_intensity"] == 280
+    assert event["brightness"] == raw_to_brightness(event["raw_intensity"])
+    state = ctrl.state_for("fan")
+    assert state.mode.value == (value if command == "set_mode" else initial)
+    retained = json.loads(rig.mqtt.published[-2][1])
+    assert retained["raw_intensity"] == state.raw_intensity == position
+    assert retained["event_seq"] == event["seq"] == 1
+    assert rig.host.variables["intensity"] == position
+    assert not rig.bus.commands
+    await ctrl.shutdown()
+
+
+@pytest.mark.parametrize("during_rearm", ["passthrough", "upstroke", "feedback"])
+async def test_native_bottom_rearm_cannot_override_newer_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_rearm: str
+) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    variables: dict[str, Any] = {}
+
+    class Peripheral:
+        async def _set_value_internal(self, name: str, value: int, *, notify: bool) -> None:
+            assert notify
+            if name == "on" and not release.is_set() and not entered.is_set():
+                entered.set()
+                await release.wait()
+
+    module = types.ModuleType("peripherals.lib.peripheral_service.peripheral")
+    module.__dict__["Peripheral"] = Peripheral
+    module.__dict__["VariableSpec"] = lambda *args, **kwargs: types.SimpleNamespace(**kwargs)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    class NativeHost(HostedVirtualPeripheralAdapter):
+        async def start(self) -> None:
+            instance = self._build_peripheral_class()()
+            specs = instance._my_variables()
+            assert await specs["on"].push_func(0)
+            assert await specs["intensity"].push_func(920)
+            variables.update(specs)
+
+    monkeypatch.setattr(rig, "make_host", NativeHost)
+    release.set()
+    ctrl = await rig.start("stepped")
+    release.clear()
+    await rig.sleep.release_all()
+    assert not rig.events()
+    rig.bus.commands.clear()
+    assert await variables["intensity"].push_func(260)
+    bottom = asyncio.create_task(variables["on"].push_func(0))
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    await rig.sleep.release_all()
+    assert not rig.events()
+    if during_rearm == "passthrough":
+        await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_mode", "passthrough")
+    elif during_rearm == "upstroke":
+        assert await variables["on"].push_func(1)
+        assert await variables["intensity"].push_func(820)
+    else:
+        await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_brightness", "204")
+    release.set()
+    assert await bottom
+    await rig.sleep.release_all()
+    expected = ["step_5"] if during_rearm == "upstroke" else []
+    assert [event["event_type"] for event in rig.events()] == expected
+    assert ctrl.state_for("fan").is_on
+    if during_rearm == "passthrough":
+        original = VarSet("slider_config:0", REAL_PANEL_SLIDER_CONFIG_0_B64)
+        assert rig.bus.commands == [(PANEL_DEV_ID, "faceplate_peripheral", [original])]
+    else:
+        assert ctrl.state_for("fan").raw_intensity == 820
+        assert not rig.bus.commands
     await ctrl.shutdown()
 
 

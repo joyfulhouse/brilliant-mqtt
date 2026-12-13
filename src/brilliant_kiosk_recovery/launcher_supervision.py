@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import json
 import os
 import signal
@@ -11,7 +10,6 @@ import stat
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict
 from pathlib import Path
 from types import FrameType
 from typing import Protocol
@@ -27,6 +25,7 @@ from .helper import (
     durable_write,
     require,
 )
+from .rescue_proof import Receipt, StockObservation, binding
 
 LEASE_SECONDS = 5.0
 POLL_SECONDS = 0.25
@@ -46,6 +45,9 @@ class Guard(Protocol):
     def stop_worker(self) -> None: ...
     def worker_quiescent(self) -> bool: ...
     def indicate_repair(self) -> None: ...
+    def observe_stock(self) -> StockObservation:
+        """Sample the stock service and offline controls independently of the worker."""
+        ...
 
 
 def _private(directory: Path) -> None:
@@ -64,19 +66,6 @@ def _lock(path: Path) -> Iterator[None]:
         yield
     finally:
         os.close(descriptor)
-
-
-def _binding(record: Record) -> str:
-    if record.baseline is None:
-        raise KioskError("missing_rescue_baseline")
-    require(bool(record.transaction_id) and record.generation > 0)
-    payload = [
-        asdict(record.identity),
-        record.transaction_id,
-        record.generation,
-        asdict(record.baseline),
-    ]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def _publish(path: Path, token: str, deadline: float) -> None:
@@ -114,7 +103,7 @@ class SupervisedHelper(KioskHelper):
 
     def _renew(self, record: Record) -> str:
         self.check_admission()
-        token = self.epoch + _binding(record)
+        token = self.epoch + binding(record)
         path = self.runtime / f"lease-{record.generation % 2}"
         _publish(path, token, time.monotonic() + LEASE_SECONDS)
         return token
@@ -151,18 +140,71 @@ class SupervisedHelper(KioskHelper):
 class Rescue:
     """Run in a separate failure domain with a separate, pinned interpreter."""
 
-    def __init__(self, root: Path, runtime: Path, guard: Guard) -> None:
+    def __init__(
+        self,
+        root: Path,
+        runtime: Path,
+        guard: Guard,
+        *,
+        stock_transitions: frozenset[tuple[str, str, str]] = frozenset(),
+    ) -> None:
         _private(root)
         _private(runtime)
         self.root = root
         self.runtime = runtime
         self.guard = guard
-        self.helper = KioskHelper(root, guard.firmware, {})
+        self.helper = KioskHelper(root, guard.firmware, {}, stock_transitions=stock_transitions)
         self.epoch = uuid4().hex
         self.token = ""
         self.deadline = 0.0
         self.watching = False
         self.repair = root / "rescue-required"
+        directory = root / "rescue-only"
+        _private(directory)
+        self.receipt = directory / "accepted-v1"
+
+    def _verify_stock(self, record: Record, receipt: Receipt, *, handoff: bool = False) -> None:
+        firmware = self.guard.firmware
+        started = time.monotonic()
+        live = firmware.identity()
+        require(live == record.identity or (not handoff and record.identity == receipt.origin))
+        require(type(record.generation) is int and record.generation >= receipt.generation)
+        if record.generation == receipt.generation:
+            require(Receipt.from_record(record) == receipt)
+        require(firmware.drained())
+        require(firmware.exclusive_manager())
+        snapshot = firmware.snapshot()
+        transition = live.firmware_profile != receipt.origin.firmware_profile
+        if transition:
+            require(not handoff and live.panel_id == receipt.origin.panel_id)
+            key = (live.panel_id, receipt.origin.firmware_profile, live.firmware_profile)
+            require(key in self.helper.stock_transitions)
+            require(firmware.prove_stock_transition(receipt.origin, live, snapshot))
+            if record.baseline is not None:
+                require(record.retired_origin == receipt.origin and record.cleanup_pending is True)
+                receipt.check_stock(receipt.origin, record.baseline)
+        else:
+            receipt.check_stock(live, snapshot)
+            if record.baseline is not None:
+                receipt.check_stock(record.identity, record.baseline)
+                if live == record.identity:
+                    require(record.baseline.state() == snapshot.state())
+        observation = self.guard.observe_stock()
+        require(firmware.stock_ready())
+        require(firmware.core_ok(snapshot, offline=True))
+        require(firmware.identity() == live and firmware.snapshot() == snapshot)
+        require(self.helper.read() == record)
+        observation.verify(live, snapshot, started, time.monotonic())
+        if handoff:
+            return
+        require(Receipt.read(self.receipt) == receipt)
+        if record.baseline is None:
+            require(not record.current and not record.previous and not record.cleanup_pending)
+            receipt.retire(self.receipt)
+        elif not transition and record.identity == live:
+            updated = Receipt.from_record(record)
+            if receipt != updated:
+                updated.write(self.receipt)
 
     def _observe(self, record: Record) -> None:
         require(self.guard.worker_alive())
@@ -173,7 +215,7 @@ class Rescue:
             require(live.panel_id == record.identity.panel_id)
         else:
             require(live == record.identity)
-        token = self.epoch + _binding(record)
+        token = self.epoch + binding(record)
         lease = self.runtime / f"lease-{record.generation % 2}"
         require(_fresh(lease, LEASE_SECONDS) == token)
         now = time.monotonic()
@@ -184,7 +226,18 @@ class Rescue:
             self.token = token
             if record.phase == "handoff":
                 assert record.baseline is not None
+                accepted = Receipt.read(self.receipt)
+                candidate = Receipt.from_record(record)
+                if accepted is not None:
+                    require(record.generation > accepted.generation)
+                    accepted.check_stock(live, record.baseline)
+                if self.guard.firmware.drained():
+                    self._verify_stock(record, candidate, handoff=True)
+                else:
+                    require(accepted is not None and accepted.origin == live)
+                    require(self.guard.firmware.exclusive_manager())
                 require(self.guard.firmware.prove_restore(record.baseline))
+                candidate.write(self.receipt)
                 require(self.helper.read() == record)
                 require(_fresh(lease, LEASE_SECONDS) == token)
                 _publish(self.runtime / "ack", token, now + LEASE_SECONDS)
@@ -199,11 +252,13 @@ class Rescue:
         with _lock(self.root / "owner.lock"):
             require(self.guard.worker_quiescent())
             before = self.helper.read()
-            require(before.baseline is not None and before.phase != "recovery_required")
-            self.helper.monitor(interrupted=True)
-            after = self.helper.read()
+            accepted = Receipt.read(self.receipt)
+            if accepted is None:
+                raise KioskError("missing_rescue_receipt")
+            accepted.check_interrupted(before)
+            after = self.helper.recover_interrupted(before)
             require(after.phase == "stock" and not after.active)
-            require(self.guard.firmware.stock_ready())
+            self._verify_stock(after, accepted)
 
     def tick(self) -> bool:
         """False ends this watch generation. A failure requires explicit operator repair."""
@@ -217,12 +272,22 @@ class Rescue:
                         record.cleanup_pending and record.removal_pending in {"remove", "purge"}
                     )
                 require(self.guard.firmware.drained())
-                self.token = ""
                 if not self.guard.firmware.stock_ready():
                     # Nothing is owned: a booting or self-restarting stock UI only
                     # withholds admission. It is not a rescue or a repair.
                     (self.runtime / "ready").unlink(missing_ok=True)
                     return True
+                accepted = Receipt.read(self.receipt)
+                if accepted is None and record.baseline is not None:
+                    (self.runtime / "ready").unlink(missing_ok=True)
+                    return True
+                if accepted is not None and record.phase == "stock":
+                    try:
+                        self._verify_stock(record, accepted)
+                    except Exception:
+                        (self.runtime / "ready").unlink(missing_ok=True)
+                        return True
+                self.token = ""
             else:
                 self._observe(record)
             _publish(self.runtime / "ready", self.epoch, time.monotonic() + LEASE_SECONDS)
@@ -236,8 +301,10 @@ class Rescue:
                 durable_write(self.repair, b"rescue_in_progress\n")
                 self._takeover()
             except Exception:
-                self.guard.indicate_repair()
-                durable_write(self.repair, b"operator_repair_required\n")
+                try:
+                    durable_write(self.repair, b"operator_repair_required\n")
+                finally:
+                    self.guard.indicate_repair()
                 raise KioskError("rescue_failed") from None
             self.repair.unlink()
             return False
