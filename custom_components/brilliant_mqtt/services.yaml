@@ -49,6 +49,94 @@ rehearse_update:
       required: true
       selector:
         boolean:
+reconcile_capture:
+  name: Verify or isolate an unused rollback capture
+  description: >-
+    Direct admin action for one reviewed 0.11.4 fixed capture on a healthy
+    0.17.1 panel. Only isolate moves files. Never deletes, restores or updates.
+    Follow docs/capture-reconciliation.md first.
+  fields:
+    mode:
+      name: Operation
+      description: Preflight checks the source. Verify only checks the destination after a move or lost reply.
+      required: true
+      default: preflight
+      selector:
+        select:
+          options:
+            - preflight
+            - isolate
+            - verify_only
+    update_entity:
+      name: Agent update entity
+      description: One loaded fleet panel. No device, area or fleet targets.
+      required: true
+      selector:
+        entity:
+          filter:
+            domain: update
+            integration: brilliant_mqtt
+    fingerprint:
+      name: Verified SSH fingerprint
+      description: Independently verified SHA256 fingerprint of the pinned physical panel.
+      required: true
+      selector:
+        text:
+    deployment_id:
+      name: Current deployment ID
+      description: Exact 32 lowercase hexadecimal characters from the reviewed live deployment.
+      required: true
+      selector:
+        text:
+    historical_deployment_id:
+      name: Historical deployment ID
+      description: Exact 32 lowercase hexadecimal characters from the reviewed archived deployment.
+      required: true
+      selector:
+        text:
+    capture_id:
+      name: Historical capture ID
+      description: Exact 32 lowercase hexadecimal directory name, not a transaction or a path.
+      required: true
+      selector:
+        text:
+    manifest_sha256:
+      name: Manifest SHA256
+      description: Digest of the exact complete.json file in the private backup.
+      required: true
+      selector:
+        text:
+    archive_sha256:
+      name: Archive SHA256
+      description: Digest of the exact baseline.tar file in the private backup.
+      required: true
+      selector:
+        text:
+    historical_bridge_sha256:
+      name: Historical code digest
+      description: Independent bridge code digest for agent 0.11.4, ordinal 6.
+      required: true
+      selector:
+        text:
+    current_bridge_sha256:
+      name: Current code digest
+      description: Independent bridge code digest for agent 0.17.1, ordinal 13.
+      required: true
+      selector:
+        text:
+    intent_sha256:
+      name: Expired update intent SHA256
+      description: Required only if the owner has a reviewed expired pre-publication request.
+      selector:
+        text:
+    confirm_unused_backup:
+      name: Confirm obsolete capture and verified backup
+      description: >-
+        Only for isolate. I independently verified the failed unused capture,
+        no outstanding write or recovery, and an encrypted backup. I authorize
+        moving it out of rollback storage without deletion.
+      selector:
+        boolean:
 canary_rollback:
   name: Roll back retained canary
   description: Restore one named baseline and require a fresh MQTT session. Select exactly one panel.
