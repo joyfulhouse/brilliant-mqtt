@@ -44,6 +44,33 @@ def test_separate_clocks_and_observers(trace: dict[str, Any]) -> None:
     assert report["mesh_hold_covered"] is True
 
 
+@pytest.mark.parametrize("path", ["wired", "mesh", "independent"])
+@pytest.mark.parametrize("kind", ["step", "partial", "burst"])
+def test_brightness_change_requires_known_difference_at_start(
+    trace: dict[str, Any], path: str, kind: str
+) -> None:
+    trace["kind"] = kind
+    for load in (trace["wired"], trace["mesh"]):
+        final_ms = load["requests"][-1][0]
+        if kind == "partial":
+            load["requests"] = [[100, None, 0], [final_ms, "ON", None]]
+        if kind == "burst":
+            trace["limit_ms"] = 5000
+            load["requests"] = [[final_ms - level, "ON", level] for level in range(9, -1, -1)]
+    rows = trace["mesh"]["independent"] if path == "independent" else trace[path]["primary"]
+    rows[0] = [0, "ON", None]
+    with pytest.raises(ValueError, match="starting brightness"):
+        compare(trace)
+    rows[0] = [0, "ON", 1]
+    assert compare(trace)["mesh_hold_covered"] is True
+    final_request = trace["wired" if path == "wired" else "mesh"]["requests"][-1][0]
+    for state in ("ON", None):
+        rows.insert(1, [final_request - 1, state, None])
+        with pytest.raises(ValueError, match="unknown"):
+            compare(trace)
+        rows.pop(1)
+
+
 def test_late_acceptance_requires_full_new_window(trace: dict[str, Any]) -> None:
     trace["mesh"]["primary"] = trace["mesh"]["primary"][:87]
     trace["mesh"]["independent"] = None

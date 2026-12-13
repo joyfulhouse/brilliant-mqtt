@@ -396,6 +396,9 @@ nonnegative integer offsets from one monotonic origin per load, `"ON"`,
 `null`. Keep unknown states even when brightness is present. Use only fresh,
 comparable entity samples; never fill gaps with retained or interpolated data.
 Start with a known state different from the target before the first request.
+Every sample before the final request must have known power. For an ON target
+with brightness, each earlier ON sample also needs a known, different
+brightness. Missing brightness cannot establish a change.
 The checker rejects a target already observed before the last request or
 an observation tied with it. Preserve rejected cases as inconclusive.
 

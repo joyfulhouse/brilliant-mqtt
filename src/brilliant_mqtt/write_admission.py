@@ -84,6 +84,11 @@ class AdmissionTicket:
             self._on_issued(provenance)
 
     @property
+    def issued_at(self) -> CaptureProvenance | None:
+        """Native issue boundary, even if the adapter reconnects before return."""
+        return self._issued_at
+
+    @property
     def settled(self) -> bool:
         """True once the BusClient reported this ticket's native outcome."""
         return self._settlement is not None
