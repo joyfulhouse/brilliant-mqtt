@@ -116,8 +116,115 @@ def _display(
     }
 
 
+def _alias(value: object) -> int:
+    if type(value) is not int or not 1 <= value <= 65535:
+        raise ValueError("expected a small positive integer alias")
+    return value
+
+
+def _peer_window(
+    data: object, first: int, last: int, end: int, declared: str
+) -> tuple[str, dict[str, object]]:
+    window = _fields(data, "owner", "session", "uncertainty_ms", "coverage_ms", "events")
+    owner = _alias(window["owner"])
+    session = _alias(window["session"])
+    skew = _ms(window["uncertainty_ms"])
+    coverage = window["coverage_ms"]
+    complete = False
+    if coverage is not None:
+        if not isinstance(coverage, list) or len(coverage) != 2:
+            raise ValueError("expected capture bounds or null")
+        start_ms, end_ms = map(_ms, coverage)
+        if start_ms >= end_ms:
+            raise ValueError("invalid capture bounds")
+        complete = start_ms + skew <= first and end_ms - skew >= end
+
+    events = window["events"]
+    if not isinstance(events, list) or len(events) > 4096:
+        raise ValueError("expected at most 4096 peer events")
+    connected: dict[int, int] = {}
+    closed: set[int] = set()
+    lifetimes: list[int] = []
+    failures: list[int] = []
+    seen: set[tuple[int, str, int | None]] = set()
+    ambiguous = connects = disconnects = 0
+    unresolved_at_start = False
+    previous = -1
+    for event in events:
+        if not isinstance(event, list) or len(event) != 5:
+            raise ValueError("expected [ms, session, owner, kind, link]")
+        timestamp, generation, peer, kind, link = event
+        stamp = _ms(timestamp)
+        if stamp < previous:
+            raise ValueError("peer events must be in time order")
+        previous = stamp
+        if kind == "forward_failed":
+            if link is not None:
+                raise ValueError("forwarding failures require a null link")
+        elif kind in ("connected", "disconnected"):
+            link = _alias(link)
+        else:
+            raise ValueError("invalid native peer event kind")
+        if coverage is not None and not start_ms <= stamp <= end_ms:
+            raise ValueError("peer event outside capture bounds")
+        if _alias(generation) != session:
+            raise ValueError("peer evidence must cover one native session")
+        if _alias(peer) != owner:
+            continue
+        key = (stamp, kind, link)
+        if key in seen:
+            raise ValueError("indistinguishable owner events")
+        seen.add(key)
+        overlaps = stamp + skew >= first and stamp - skew <= end
+        inside = stamp - skew >= first and stamp + skew <= end
+        if overlaps and not inside:
+            ambiguous += 1
+        if kind == "forward_failed":
+            if inside:
+                failures.append(stamp - last)
+        elif kind == "connected":
+            if link in connected or link in closed:
+                raise ValueError("reused peer connection alias")
+            connected[link] = stamp
+            if inside:
+                connects += 1
+        else:
+            if link in closed:
+                raise ValueError("duplicate peer disconnect")
+            closed.add(link)
+            began = connected.pop(link, None)
+            if inside:
+                disconnects += 1
+                if began is not None and stamp > began:
+                    lifetimes.append(stamp - began)
+        if stamp + skew < first:
+            unresolved_at_start = bool(closed) and not connected
+
+    effective = declared
+    if failures:
+        effective = "fault"
+    elif declared == "clear" and (
+        not complete or ambiguous or connects or disconnects or unresolved_at_start
+    ):
+        effective = "unknown"
+    return effective, {
+        "declared": declared,
+        "uncertainty_ms": skew,
+        "coverage_complete": complete,
+        "boundary_events": ambiguous,
+        "unresolved_disconnect_at_start": unresolved_at_start,
+        "connects": connects,
+        "disconnects": disconnects,
+        "link_lifetimes_ms": lifetimes,
+        "forward_failure_offsets_ms": failures,
+    }
+
+
 def compare(data: object) -> dict[str, object]:
-    record = _fields(data, "kind", "max_gap_ms", "limit_ms", "network", "peers", "wired", "mesh")
+    fields = ["kind", "max_gap_ms", "limit_ms", "network", "peers", "wired", "mesh"]
+    if isinstance(data, dict) and "peer_window" in data:
+        fields.append("peer_window")
+    record = _fields(data, *fields)
     kind = record["kind"]
     gap = _ms(record["max_gap_ms"])
     limit = _ms(record["limit_ms"])
@@ -128,7 +235,6 @@ def compare(data: object) -> dict[str, object]:
     health = (record["network"], record["peers"])
     if any(value not in ("clear", "fault", "unknown") for value in health):
         raise ValueError("expected clear, fault or unknown health")
-    confounded = True if "fault" in health else None if "unknown" in health else False
     wired = _fields(record["wired"], "requests", "primary")
     mesh = _fields(record["mesh"], "requests", "primary", "independent", "accepted_ms")
     local = _samples(wired["requests"])
@@ -145,19 +251,29 @@ def compare(data: object) -> dict[str, object]:
             raise ValueError("acceptance outside final mesh request window")
         hold_covered = primary[-1].ms >= accepted + HOLD_MS
     independent = mesh["independent"]
+    observer = None if independent is None else _samples(independent)
+    peers = record["peers"]
+    evidence: dict[str, object] = {}
+    if "peer_window" in record:
+        end = max(primary[-1].ms, observer[-1].ms if observer else 0)
+        peers, evidence["peer_window"] = _peer_window(
+            record["peer_window"], remote[0].ms, remote_target.ms, end, peers
+        )
+    health = (record["network"], peers)
     return {
         "kind": kind,
         "limit_ms": limit,
         "max_gap_ms": gap,
         "network": record["network"],
-        "peers": record["peers"],
-        "confounded": confounded,
+        "peers": peers,
+        "confounded": True if "fault" in health else None if "unknown" in health else False,
+        **evidence,
         "wired_primary": _display(_samples(wired["primary"]), local, local_target, limit, gap),
         "mesh_primary": _display(primary, remote, remote_target, limit, gap),
         "mesh_hold_covered": hold_covered,
         "mesh_independent": None
-        if independent is None
-        else _display(_samples(independent), remote, remote_target, limit, gap),
+        if observer is None
+        else _display(observer, remote, remote_target, limit, gap),
     }
 
 

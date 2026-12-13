@@ -414,6 +414,60 @@ Keep the actual status/deadline history and any re-arm with the original trace.
 Report misses even if `confounded` is true; unknown health leaves attribution
 inconclusive. No row proves actuation, restoration or release readiness.
 
+### Correlate existing native peer records (#225)
+
+Optionally add a top-level `peer_window` to that same JSON. Use only
+already-recorded evidence from one continuous mesh leadership and native bus
+session, with a verified mapping from the load to its owning peer. The MQTT
+leader and `ble_mesh` pseudo-device are not that mapping. Without it, or if
+ownership changed, leave `peers` unknown unless independently faulted. Never
+join across a restart. Keep logs, addresses and the alias key private.
+
+Synthetic shape (not an incident record):
+
+```json
+{
+  "owner": 1, "session": 2, "uncertainty_ms": 10, "coverage_ms": [0, 98000],
+  "events": [
+    [1000, 2, 1, "connected", 7],
+    [1130, 2, 1, "disconnected", 7],
+    [1200, 2, 1, "forward_failed", null]
+  ]
+}
+```
+
+- Align the leader journal to the mesh trace clock. Give the worst-case
+  alignment error in ms and the uninterrupted log bounds `[start, end]`;
+  use `null` bounds for gaps/drops. Without bounded clock error, do not
+  correlate. Number owner, session and connection aliases sequentially from
+  1 within the record (maximum 65535); never use addresses, ports or PIDs.
+  Use bounds and rows from the selected session only. An event from another
+  session invalidates the record even outside the trace: the event time is
+  not the restart time. Include pre-request link history. If session bounds
+  are unproven, do not claim uninterrupted coverage.
+- Include up to 4096 ordered rows `[ms, session, owner, kind, connection]`.
+  Match both connection edges by a unique link alias, **not** the nearest
+  timestamp. Never reuse a link alias for a reconnect. A disconnect without
+  a known start or with a start in the same millisecond counts but contributes
+  no lifetime. Duplicate failure times for one owner/session are ambiguous
+  and rejected; do not invent timestamps to separate them. Use `forward_failed`
+  only for an explicit native forwarding failure to that owner, once per
+  incident, not each line of a `NoConnectionError` traceback. Neither a
+  detached caller timeout nor a broker connection error qualifies.
+- Only the selected session and owner count, from the first mesh request
+  through the last mesh primary or independent sample. Failure offsets are
+  relative to the **last** request, so earlier burst failures are negative.
+  An in-window failure sets `peers` to `fault` even with incomplete logs.
+  It confounds the interval, not necessarily the individual request. Confirm
+  request identity separately before claiming that a specific RPC failed.
+- Link edges and same-clock lifetimes measure churn, not forwarding failure.
+  An earlier disconnect with no observed open link at the start, any in-window
+  connect or disconnect, incomplete coverage or boundary uncertainty downgrade
+  `clear` to `unknown`. No recorded disconnect does not prove a link was up.
+  Silence never upgrades `unknown` or `fault`. Keep the independent `network` verdict:
+  [#173 handshake evidence](../TROUBLESHOOTING.md#one-panel-times-out-connecting-to-the-broker-while-others-connect)
+  cannot be inferred from native peer records, or vice versa.
+
 ### Separate operator evidence
 
 - **#173:** The [October recovery record](../live-issue-investigation-2026-10-23.md#2026-10-26-follow-up-on-ap-recovery)
