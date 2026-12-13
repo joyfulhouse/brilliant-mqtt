@@ -63,6 +63,85 @@ def qualify(raw: bytes) -> dict[str, object]:
     }
 
 
+INVENTORY_SCHEMA = "brilliant-kiosk-local-inventory/1"
+INVENTORY_LIMIT = 65536
+INVENTORY_SECTIONS = (
+    "schema",
+    "eligible",
+    "evidence",
+    "not_measured",
+    "host",
+    "abi",
+    "prerequisites",
+    "manager",
+    "units",
+    "processes",
+    "display",
+    "input",
+    "recovery",
+    "mounts",
+    "cgroup",
+    "limits",
+    "watchdog",
+    "kernel",
+    "unknown",
+)
+INVENTORY_PREREQUISITES = (
+    "single_framebuffer",
+    "single_direct_multitouch",
+    "stock_unit_loaded",
+    "stock_main_process_in_unit_cgroup",
+    "message_bus_active",
+    "kiosk_units_absent",
+    "rescue_only_private",
+    "var_persistent_writable",
+    "cgroup_v2",
+    "hardware_watchdog_present",
+)
+
+
+def qualify_inventory(raw: bytes) -> dict[str, object]:
+    """Compare a local read-only inventory. Data only, never a profile, grant or measurement."""
+    require(0 < len(raw) <= INVENTORY_LIMIT)
+    fields = json.loads(raw.decode("ascii"), object_pairs_hook=_unique)
+    require(type(fields) is dict and tuple(sorted(fields)) == tuple(sorted(INVENTORY_SECTIONS)))
+    require(fields["schema"] == INVENTORY_SCHEMA and fields["eligible"] is False)
+    for section in ("host", "manager", "units", "processes", "display", "input", "recovery"):
+        require(type(fields[section]) is dict)
+    for section in ("mounts", "cgroup", "limits", "watchdog", "kernel"):
+        require(type(fields[section]) is dict)
+    unknown_facts = fields["unknown"]
+    require(type(unknown_facts) is dict)
+    require(all(type(value) is str for value in unknown_facts.values()))
+    abi = fields["abi"]
+    require(type(abi) is dict and abi.keys() == _ABI.keys())
+    prerequisites = fields["prerequisites"]
+    require(type(prerequisites) is dict)
+    require(sorted(prerequisites) == sorted(INVENTORY_PREREQUISITES))
+    require(all(value is None or type(value) is bool for value in prerequisites.values()))
+    unknown = [key for key in _ABI if abi[key] is None]
+    mismatch = [
+        key
+        for key, value in _ABI.items()
+        if abi[key] is not None and (type(abi[key]) is not type(value) or abi[key] != value)
+    ]
+    return {
+        "eligible": False,
+        "abi_match": not mismatch and not unknown,
+        "mismatch": mismatch,
+        "unknown": unknown,
+        "unmet": [key for key in INVENTORY_PREREQUISITES if prerequisites[key] is False],
+        "unconfirmed": [key for key in INVENTORY_PREREQUISITES if prerequisites[key] is None],
+        "missing": [
+            "reviewed_profile",
+            "independent_runtime",
+            "rescue_proof",
+            "stock_proof",
+            "live_display_and_touch_measurement",
+        ],
+    }
+
+
 def _binding(role: str) -> Guard:
     """No firmware bindings. A future binding must be compiled into the reviewed image."""
     raise KioskError("kiosk_unqualified")
@@ -110,6 +189,9 @@ def main(role: str) -> int:
         args = sys.argv[1:]
         if args == ["qualify"]:
             print(json.dumps(qualify(sys.stdin.buffer.read(2049)), sort_keys=True))
+        elif args == ["qualify-inventory"]:
+            raw = sys.stdin.buffer.read(INVENTORY_LIMIT + 1)
+            print(json.dumps(qualify_inventory(raw), sort_keys=True))
         else:
             dispatch(role, args, _binding(role), ROOT, RUNTIME)
         return 0
