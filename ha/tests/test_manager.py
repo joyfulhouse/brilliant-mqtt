@@ -4786,6 +4786,50 @@ async def test_update_agent_converges_selected_bus_watchdog(
 
 
 @pytest.mark.allow_lingering_timers
+@pytest.mark.parametrize("operation", ["repair", "update"])
+@pytest.mark.parametrize("component", [COMPONENT_BUS_WATCHDOG, COMPONENT_WIFI_WATCHDOG])
+async def test_equal_watchdog_code_with_older_version_needs_no_restart(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,
+    payload_dir: Path,
+    operation: str,
+    component: str,
+) -> None:
+    from tests.test_panel_ops import _encoded_file
+
+    if component == COMPONENT_BUS_WATCHDOG:
+        inspect = panel_ops.BUS_WATCHDOG_INSPECT_COMMAND
+        paths = (panel_ops.PANEL_BUS_WATCHDOG_UNIT_FILE, panel_ops._BUS_WATCHDOG_STAGED_UNIT)
+    else:
+        inspect = panel_ops.WIFI_WATCHDOG_INSPECT_COMMAND
+        paths = (panel_ops.PANEL_WIFI_WATCHDOG_UNIT_FILE, panel_ops._WATCHDOG_STAGED_UNIT)
+    shell = FakeShell(
+        responses={
+            panel_ops.INSPECT_COMMAND: _AGENT_OK_INSPECT,
+            inspect: RunResult(0, "unit=1\nenabled=1\nactive=1\npayload=1\n0.1.0\n", ""),
+        }
+    )
+    for path in paths:
+        probe = panel_ops._file_probe_command(path, panel_ops.MAX_SNAPSHOT_FILE_BYTES)
+        shell.responses[probe] = _encoded_file(b"incumbent unit\n", 0o644)
+    candidate = await panel_ops.candidate_identities(str(payload_dir))
+    shell.release_identities[component] = {
+        **candidate[component].as_dict(),
+        "version": "0.1.0",
+        "layout": "legacy_fixed",
+    }
+    data = {**ENTRY_DATA, CONF_COMPONENTS: {COMPONENT_BRIDGE: True, component: True}}
+    run = _repair_with if operation == "repair" else _update_with
+    await run(hass, shell, data)
+
+    service = "brilliant-" + component.replace("_", "-")
+    assert inspect in shell.commands
+    assert not any(path.endswith(f"{component}.staging.tar.gz") for path, _, _ in shell.uploads)
+    assert f"systemctl enable --now {service}" in shell.commands
+    assert f"systemctl restart {service}" not in shell.commands
+
+
+@pytest.mark.allow_lingering_timers
 async def test_update_agent_leaves_matching_bus_watchdog_alone(
     hass: HomeAssistant,
     mqtt_mock: MqttMockHAClient,

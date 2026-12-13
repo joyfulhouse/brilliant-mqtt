@@ -475,7 +475,7 @@ class _WatchdogRelaySpec:
     service_filename: str
     payload_subdir: str
     inspect: Callable[[PanelShell], Awaitable[_PayloadState]]
-    deploy: Callable[[PanelShell, str, str], Awaitable[None]]
+    deploy: Callable[[PanelShell, str, str], Awaitable[bool]]
     ensure_unit: Callable[[PanelShell, str], Awaitable[None]]
     enable: Callable[[PanelShell], Awaitable[None]]
     restart: Callable[[PanelShell], Awaitable[None]]
@@ -1483,14 +1483,10 @@ class PanelManager:
     ) -> Exception | None:
         """Restore one selected watchdog without blocking the bridge operation.
 
-        Converges the watchdog code on *version* (the bundled payload release): the
-        tree is redeployed when it is missing OR when its VERSION marker differs —
-        including a legacy install with no marker at all — so an Update-entity
-        install that ships the bridge can no longer leave the watchdog on the
-        previous release (the 0.10.0 bus-phase contract requires the pair to move
-        together). The unit is always re-laid + enabled (OTA hygiene), and the
-        service is restarted ONLY when code was redeployed: `enable --now` does not
-        reload a running service, and a needless restart would just churn it.
+        A stale or missing VERSION marker prompts a deployment check. If
+        the admitted code digest already matches, the installed marker stays
+        unchanged. Restore the unit and enable the service in either case.
+        Only a code swap requires a restart to load the new code.
 
         A known failure is retried once after a short delay (the relay runs
         inside a longer operation — a repair or an Update-entity install —
@@ -1528,8 +1524,9 @@ class PanelManager:
                         or panel_ops.release_component_changed(spec.payload_subdir)
                     )
                 ):
-                    await spec.deploy(shell, str(payload_dir / spec.payload_subdir), version)
-                    owes_restart = True
+                    owes_restart = await spec.deploy(
+                        shell, str(payload_dir / spec.payload_subdir), version
+                    )
                 await spec.ensure_unit(shell, unit)
                 await spec.enable(shell)
                 if owes_restart:
@@ -1571,7 +1568,7 @@ class PanelManager:
         Shared by async_repair, _refresh_staged_copies and async_update_agent. An
         OTA wipes /etc/systemd/system/ (units) — and for hue-ca also /data — even
         though the code in /var survives, so each selected component gets its unit
-        re-laid, its code redeployed when missing or version-skewed (watchdogs),
+        re-laid, its code updated when needed and allowed,
         and its service (re)enabled. A known relay failure is best effort, but
         an unacknowledged dispatch during a managed update requires recovery.
         *context* selects the warning suffix ("repair" / "refresh" / "update").
@@ -2259,10 +2256,8 @@ class PanelManager:
                             self.update_status["stage"] = "activation"
                             _p(80)
                             await panel_ops.ensure_configs(shell, unit, env)
-                            # Ship the selected companion components with the bridge so an
-                            # Update-entity install can no longer leave a watchdog on the previous
-                            # release (0.10.0 bus-phase contract: bridge + bus watchdog move as a
-                            # pair). Runs before the bridge restart so both come up on *version*.
+                            # Apply admitted companion changes before restarting the bridge.
+                            # Unchanged watchdogs keep their installed identity.
                             await self._relay_selected_components(
                                 shell, context="update", version=version
                             )
@@ -2978,7 +2973,7 @@ class PanelManager:
                         env = await self._async_stage_broker_ca(shell)
                         await panel_ops.ensure_configs(shell, unit, env)
                         # Companion components: re-lay units the OTA wiped (code in /var
-                        # survives) and converge watchdog code on the bundled release.
+                        # survives) while keeping installed watchdog code.
                         await self._relay_selected_components(
                             shell, context="refresh", version=await self._payload_version()
                         )
