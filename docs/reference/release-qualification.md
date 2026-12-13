@@ -112,9 +112,9 @@ change code they capture a journaled predecessor baseline under
 restores (see the [rollback runbook](../canary-rollback.md)). This is the path
 the 2026-10-26 rollback rehearsal exercised.
 
-**(b) Onboarding conversion: unqualified.** Adding a panel through onboarding
-runs `PanelProvisioner.async_install`, the journaled conversion from the fixed
-layout to `current`/`releases`. The flow reaches it from `_async_provision`
+**(b) Onboarding conversion: off-panel rehearsal only.** Adding a panel through
+onboarding runs `PanelProvisioner.async_install`, the journaled conversion from
+the fixed layout to `current`/`releases`. The flow reaches it from `_async_provision`
 in `custom_components/brilliant_mqtt/flow/onboarding.py`. It runs only if
 all of the following hold:
 
@@ -133,10 +133,41 @@ for any snapshot that is not `ABSENT`, stages the release with `stage_release`,
 and activation repoints `current` at the staged release (`activate_staged`
 and `_activation_commit_command` in `panel_ops.py`). Rolling
 back a converted legacy panel restores the saved fixed-layout files and removes
-`current` (`rollback_snapshot` in `panel_ops.py`). Off-panel coverage is partial:
-the tests in `ha/tests` exercise parts of this sequence with fakes, not a complete
-legacy-to-release conversion and rollback on a real tree, and it has not been
-rehearsed on a panel. Use path (a) for qualified upgrades of legacy panels.
+`current` (`rollback_snapshot` in `panel_ops.py`).
+
+Run the isolated filesystem rehearsal from the repository root:
+
+```sh
+uv run --project ha --frozen pytest -c ha/pyproject.toml \
+  ha/tests/test_canary_rollback.py -k legacy_onboarding_conversion_and_rollback
+```
+
+The two cases start with synthetic legacy bridge and watchdog code, use
+the bundled payload and generated environment, and run the production
+provisioner, disk-backed journal and panel recipes on a temporary tree. They
+check the inactive stage, the actual `current` symlink, selected unit files,
+service states and component digests and ordinals. The candidate selects the
+bridge and bus watchdog, leaving out the previously active Wi-Fi watchdog.
+The tests damage inactive legacy files so that removing the link alone cannot
+pass as restoration.
+
+- **Named rollback:** commit the simulated config handoff, reload the retained
+  `soak` record and roll back that transaction.
+- **Failed onboarding (#226):** simulate a health failure after activation,
+  verify automatic rollback, then check that another add remains blocked until
+  explicit ownerless finalization. A fresh add must reach a new `soak` record.
+
+Both paths verify the restored component identities, service units and states,
+version, CA and environment. After exact restoration `restart_restored` changes
+only the live environment's deployment ID for the recovery health check. The
+staged environment remains the captured copy. This is not an OTA test: HA
+repair renders broker settings and `ensure_configs` writes both copies.
+Both paths check that the candidate is gone and the journal is clear.
+SSH, inspection, systemd, broker checks, health reports and HA ownership
+are simulated. The recipes use the HA test interpreter and host `mv`, not
+panel Python or firmware tools, and do not verify root ownership. This does
+not diagnose the reporter's failure or qualify conversion on a panel (#164).
+Use path (a) for qualified upgrades of legacy panels.
 
 Never hand-create a `current` link to make a legacy panel pass the
 `panel-release` leg. A link the integration did not stage is not a release,
