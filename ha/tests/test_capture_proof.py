@@ -104,7 +104,8 @@ async def test_move_preserves_every_inode_and_survives_uninstall(
     with pytest.raises(HomeAssistantError):
         await manager.async_update_agent()
     admit.assert_not_called()
-    assert manager.update_status["error"] == "baseline_capture_interrupted"
+    assert manager.update_status["stage"] == "admission"
+    assert manager.update_status["error"] == "baseline_admission_occupied"
     assert await async_core_code_policy(hass, shell, "office") == "frozen"
     await manager._async_retire_legacy_ha_mirror_on_shell(shell)
     await manager._relay_selected_components(shell, context="repair", version="0.17.1")
