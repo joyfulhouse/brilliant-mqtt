@@ -30,7 +30,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.service import async_register_admin_service
 
-from . import capture_proof
+from . import capture_proof, panel_ops
 from .canary_actions import _candidates, _pin
 from .const import (
     AVAILABILITY_ONLINE,
@@ -44,7 +44,7 @@ from .const import (
 )
 from .entry_data import FleetPanelStore, PanelConfig
 from .fleet_manager import FleetManager, _is_exact_fleet_entry, _shared_ssh_lock
-from .manager import PanelManager
+from .manager import PanelManager, _payload_dir
 from .panel_provisioner import _settle
 from .provisioning_journal import JOURNAL_STORAGE_KEY, ProvisioningJournal, RetainedRollback
 from .release_identity import ReleaseIdentity
@@ -149,9 +149,19 @@ def _disk_rows(storage: Path) -> dict[str, RetainedRollback]:
 
 
 def _intent(
-    storage: Path, owner: str, panel: str, components: tuple[str, ...], digest: str | None
+    storage: Path,
+    owner: str,
+    panel: str,
+    components: tuple[str, ...],
+    digest: str | None,
+    bundled: Mapping[str, ReleaseIdentity],
 ) -> str:
-    """Allow only an absent file or the exact expired, pre-publication request."""
+    """Allow only an absent file or the exact expired, pre-publication request.
+
+    The candidate must be the original v0.17.2/14 attempt or this build's own
+    bundled release. A refused update on this build rewrites the same checkpoint
+    before admission, so rejecting it would leave no supported path forward.
+    """
     path = storage / ("brilliant_mqtt.update." + hashlib.sha256(owner.encode()).hexdigest())
     raw = _private_read(path, 16384)
     if raw is None and digest is None:
@@ -189,11 +199,15 @@ def _intent(
         or data["candidate"].keys() != _PRIOR_CANDIDATE.keys()
     ):
         raise ValueError
-    for name, expected in _PRIOR_CANDIDATE.items():
-        if ReleaseIdentity.from_dict(data["candidate"][name]) != ReleaseIdentity(
-            "0.17.2", 14, expected, None, "candidate"
-        ):
-            raise ValueError
+    candidate = {
+        name: ReleaseIdentity.from_dict(value) for name, value in data["candidate"].items()
+    }
+    prior = {
+        name: ReleaseIdentity("0.17.2", 14, expected, None, "candidate")
+        for name, expected in _PRIOR_CANDIDATE.items()
+    }
+    if candidate not in (prior, dict(bundled)):
+        raise ValueError
     return str(data["audit"])
 
 
@@ -355,6 +369,7 @@ async def _guard(
     except Exception:
         raise _Refusal("capture_recovery_pending") from None
     try:
+        bundled = await panel_ops.candidate_identities(str(_payload_dir()))
         audit = await owner.hass.async_add_executor_job(
             _intent,
             storage,
@@ -362,6 +377,7 @@ async def _guard(
             owner.panel.panel,
             owner.manager._identity_components(),
             data.get("intent_sha256"),
+            bundled,
         )
     except Exception:
         raise _Refusal("capture_intent_conflict") from None

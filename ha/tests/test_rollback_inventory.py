@@ -109,6 +109,25 @@ async def test_check_real_capture_then_reject_ambiguous_slot(tmp_path: Path, rel
     assert archive.read_bytes() == b"tampered"
 
 
+@pytest.mark.parametrize("kind", ["file", "symlink", "fifo"])
+async def test_unexpected_release_entry_is_ambiguous_not_a_read_failure(
+    tmp_path: Path, kind: str
+) -> None:
+    shell = RehearsalShell(tmp_path)
+    shell.install(release=False)
+    releases = shell.panel / "releases"
+    releases.mkdir(exist_ok=True)
+    entry = releases / "stray"
+    if kind == "file":
+        entry.write_text("x")
+    elif kind == "symlink":
+        entry.symlink_to(tmp_path)
+    else:
+        os.mkfifo(entry, 0o600)
+    with pytest.raises(panel_ops.PanelOpError, match="baseline_inventory_ambiguous"):
+        await asyncio.wait_for(panel_ops.check_rollback_slot(shell), 10)
+
+
 @pytest.mark.parametrize("moved", [False, True])
 async def test_extra_capture_preserves_rollback_and_no_restart_retirement(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, moved: bool

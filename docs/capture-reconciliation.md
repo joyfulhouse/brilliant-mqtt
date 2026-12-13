@@ -46,13 +46,16 @@ with responses enabled; do not use a script, automation, area or device target.
 
 An absent target update intent requires **omitting** `intent_sha256`. The only
 exception is the exact private, expired `connect` or pre-publication `admission`
-checkpoint for this owner, panel, components and official `v0.17.2` candidate
-(ordinal 14, all three code digests). Use the SHA-256 of the raw file, not a
-JSON reserialization. There must be no transaction, attempt outside 1–5 or
-matching override/auto-admit audit on the panel. Investigate the attempt
-independently; audit absence alone is not proof. The action neither modifies
-the intent nor requires the running HA payload to equal that earlier candidate.
-Never edit HA storage to qualify.
+checkpoint for this owner, panel and components. Its candidate must be either
+the official `v0.17.2` candidate (ordinal 14, all three code digests) or exactly
+the release bundled with the running integration. Pressing Update on the
+affected panel after installing this build stops at admission with
+`baseline_admission_occupied` and rewrites the checkpoint with that bundled
+candidate. Wait for its deadline to pass, then hash the rewritten file. Use the
+SHA-256 of the raw file, not a JSON reserialization. There must be no
+transaction, attempt outside 1–5 or matching override/auto-admit audit on the
+panel. Investigate the attempt independently; audit absence alone is not proof.
+The action never modifies the intent. Never edit HA storage to qualify.
 
 ## Run in order
 

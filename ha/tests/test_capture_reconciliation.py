@@ -21,8 +21,9 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.typing import MqttMockHAClient
 
-from custom_components.brilliant_mqtt import capture_proof
+from custom_components.brilliant_mqtt import capture_proof, panel_ops
 from custom_components.brilliant_mqtt import capture_reconciliation as action
+from custom_components.brilliant_mqtt import manager as manager_module
 from custom_components.brilliant_mqtt.const import DOMAIN
 from custom_components.brilliant_mqtt.manager import PanelManager
 from custom_components.brilliant_mqtt.provisioning_journal import (
@@ -264,6 +265,26 @@ async def test_expired_exact_request_does_not_need_current_ha_payload(case: _Cas
     with pytest.raises(HomeAssistantError, match="capture_inventory_conflict"):
         await case.isolate()
     assert case.shell.steps.count("isolate") == 1
+
+
+async def test_refused_update_on_this_build_does_not_wedge_reconciliation(
+    case: _Case,
+) -> None:
+    """A refused update rewrites the intent with the bundled candidate, not the tag's."""
+    bundled = await panel_ops.candidate_identities(str(manager_module._payload_dir()))
+    candidate = {name: identity.as_dict() for name, identity in bundled.items()}
+    for stage in ("connect", "admission"):
+        await asyncio.to_thread(case.intent, stage=stage, candidate=candidate)
+        assert await case.call() == {"status": "eligible", "capture_id": "1" * 32}
+    for name in candidate:
+        drifted = {**candidate, name: {**candidate[name], "digest": "f" * 64}}
+        await asyncio.to_thread(case.intent, stage="admission", candidate=drifted)
+        with pytest.raises(HomeAssistantError, match="capture_intent_conflict"):
+            await case.call()
+    unexpired = time.time() + 300
+    await asyncio.to_thread(case.intent, candidate=candidate, deadline=unexpired)
+    with pytest.raises(HomeAssistantError, match="capture_intent_conflict"):
+        await case.call()
 
 
 async def test_pending_or_mismatched_update_intents_refuse_without_contact(case: _Case) -> None:

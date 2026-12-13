@@ -130,6 +130,9 @@ def _inventory(root: str, expected: dict[str, Any] | None) -> str:
         if _present(panel, "releases"):
             with _directory("releases", panel) as releases:
                 for name in _names(releases, 512):
+                    # A stray file, link or device is unexpected, not a read failure.
+                    entry = os.stat(name, dir_fd=releases, follow_symlinks=False)
+                    _require(stat.S_ISDIR(entry.st_mode))
                     with _directory(name, releases) as release:
                         if not _present(release, ".rollback-retained"):
                             continue
