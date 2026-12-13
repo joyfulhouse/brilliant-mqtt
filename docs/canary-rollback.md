@@ -216,9 +216,10 @@ data:
   name: "12345678-1234-4abc-8def-1234567890ab"
 ```
 
-For an unchanged address, HA checks the inventory before saving `finalizing`
+For a new retirement, HA checks the inventory before saving `finalizing`
 and deleting artifacts, all on the same pinned connection. If HA
-restarts, the existing recovery runner finishes deletion at that address.
+restarts, the existing recovery runner finishes ordinary unchanged-address
+deletion at that address.
 Changed-address actions require fresh manual admission as described below.
 Download diagnostics and confirm the name no longer appears. Successful
 finalization synchronously purges the named HA retained record and the on-panel
@@ -249,8 +250,13 @@ startup or reload.
 
 If Finalize failed at the old address and the baseline is already `finalizing`,
 correct the panel address and explicitly choose **Finalize** again. Rollback is
-disabled once this intent is recorded. Changed-address finalization leaves the
-retained record in place until cleanup succeeds.
+disabled once this intent is recorded. Changed-address finalization saves a
+`manual_address` origin on the exact retained record before dispatch. This is
+not permission for automatic cleanup. If the reply is lost before or after
+deletion, check the panel identity and explicitly **Finalize** that same
+transaction again. This requires a fresh login and identity check even if the
+address reverts. An already deleted capture is accepted only on resumption of
+recorded finalization, never as proof for a new retirement.
 
 An interrupted changed-address rollback keeps `canary_manual_action_required` in
 the shared journal. Healthy panels can run, but fleet updates must wait. After

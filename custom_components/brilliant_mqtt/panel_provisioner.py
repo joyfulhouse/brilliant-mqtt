@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import math
 import re
@@ -814,6 +815,7 @@ class _Journal(Protocol):
         state: str,
         *,
         evidence: str | None = None,
+        manual_finalize: bool = False,
         expected: RetainedRollback | None = None,
         expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
@@ -2155,6 +2157,8 @@ class PanelProvisioner:
             or (finalization is not None and retained != finalization)
         ):
             raise _RecoveryDeferred
+        if retained.finalization_origin == "manual_address":
+            raise PanelProvisioningError("canary_manual_action_required")
         if retained.finalization_origin is not None:
             raise PanelProvisioningError("ownerless_finalize_reauthentication_required")
         # Retained rows omit the password; finalization resolves fresh credentials
@@ -2176,6 +2180,9 @@ class PanelProvisioner:
         ownerless_pending = False
         deferred: set[UUID] = set()
         for retained in await self._journal.async_retained_records():
+            if retained.finalization_origin == "manual_address":
+                deferred.add(retained.record.transaction_id)
+                continue
             if self._retained_deferred is not None and self._retained_deferred(retained):
                 if retained.state in {"finalizing", "restore_requested"}:
                     raise PanelProvisioningError(
@@ -3023,6 +3030,7 @@ class PanelProvisioner:
                 transaction,
                 state,
                 evidence=evidence,
+                manual_finalize=state == "finalizing",
                 expected=expected,
                 expected_active=active,
                 authorize=action_authorize,
@@ -3031,6 +3039,7 @@ class PanelProvisioner:
                 expected,
                 state=state,
                 recovery_deployment_id=evidence or expected.recovery_deployment_id,
+                finalization_origin="manual_address" if state == "finalizing" else None,
             )
 
         async def mark_restored(evidence: str | None) -> None:
@@ -3094,7 +3103,9 @@ class PanelProvisioner:
                     await check()
                     if operation == "finalize":
                         if retained.state != "finalizing":
-                            await self._async_check_retirement(shell, retained)
+                            await self._async_check_retirement(shell, retained, host)
+                        if retained.finalization_origin is None:
+                            await mark("finalizing")
                         await _settle_action_step(
                             lambda: self._operations.finalize_baseline(
                                 shell, self._snapshot_from_stored(snapshot)
@@ -3188,14 +3199,16 @@ class PanelProvisioner:
                 raise PanelProvisioningError("canary_record_changed")
             if retained is None:
                 return
-            if retained.finalization_origin == "ownerless_restored":
+            if retained.finalization_origin == "manual_address":
+                raise PanelProvisioningError("canary_manual_action_required")
+            if retained.finalization_origin is not None:
                 raise PanelProvisioningError("ownerless_finalize_reauthentication_required")
             if retained.state not in {"soak", "restored", "finalizing"}:
                 raise PanelProvisioningError("canary_action_unavailable")
             await self._async_finalize(retained, owner_check=authorize)
 
     async def _async_check_retirement(
-        self, shell: _GuardedShell, retained: RetainedRollback
+        self, shell: _GuardedShell, retained: RetainedRollback, host: str
     ) -> None:
         """Check before issuing any durable or remote deletion intent, never on replay."""
         baseline = retained.record.prior_snapshot.baseline
@@ -3219,6 +3232,8 @@ class PanelProvisioner:
                 panel.slug == request.slug
                 or panel.public_key == request.public_key
                 or panel.fingerprint == request.fingerprint
+                or normalized_panel_host(panel.host)
+                in {normalized_panel_host(host), normalized_panel_host(request.host)}
                 or capture is None
                 or capture.identifier == baseline.identifier
                 or capture.digest == baseline.digest
@@ -3412,7 +3427,7 @@ class PanelProvisioner:
                 raise PanelProvisioningError("panel_authentication_failed")
             await shell.connect()
             if retained.state != "finalizing":
-                await self._async_check_retirement(shell, retained)
+                await self._async_check_retirement(shell, retained, request.host)
                 await self._journal.async_retained_state(
                     retained.record.transaction_id,
                     "finalizing",
@@ -3446,6 +3461,18 @@ class PanelProvisioner:
         return candidate
 
 
+def normalized_panel_host(host: str) -> str:
+    """Compare literal addresses and DNS spellings without a network lookup."""
+    normalized = host.strip().casefold().rstrip(".")
+    try:
+        address = ipaddress.ip_address(normalized)
+    except ValueError:
+        return normalized
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return str(address.ipv4_mapped)
+    return str(address)
+
+
 def _allows_address_action(retained: RetainedRollback, operation: str, *, resuming: bool) -> bool:
     """Validate the retained state and evidence before probing a changed address."""
     record = retained.record
@@ -3459,7 +3486,7 @@ def _allows_address_action(retained: RetainedRollback, operation: str, *, resumi
             ProvisioningOperation.UPGRADE,
             ProvisioningOperation.UPDATE,
         }
-        or retained.finalization_origin is not None
+        or retained.finalization_origin not in {None, "manual_address"}
         or baseline is None
     ):
         return False

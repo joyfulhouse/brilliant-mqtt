@@ -19,12 +19,14 @@ from custom_components.brilliant_mqtt import panel_ops, panel_provisioner
 from custom_components.brilliant_mqtt.canary_actions import address_issue_id
 from custom_components.brilliant_mqtt.const import CONF_HOST, DOMAIN
 from custom_components.brilliant_mqtt.entry_data import FleetPanelStore
+from custom_components.brilliant_mqtt.fleet_manager import FleetManager
 from custom_components.brilliant_mqtt.provisioning_journal import ProvisioningJournal
 from custom_components.brilliant_mqtt.release_identity import RollbackBaseline
 from custom_components.brilliant_mqtt.shell import PanelShell
 from tests.canary_rehearsal import RehearsalShell
 from tests.test_canary_address_action import _setup
 from tests.test_canary_address_action import durable_store as durable_store
+from tests.test_fleet_manager import _panel
 
 
 @pytest.mark.parametrize("release", [True, False])
@@ -182,3 +184,78 @@ async def test_no_durable_intent_after_failed_retirement_proof(
     restarted = ProvisioningJournal(hass)
     assert await restarted.async_retained(row.record.transaction_id) == row
     assert await restarted.async_load() is None
+
+
+@pytest.mark.parametrize("after_delete", [False, True])
+async def test_moved_retirement_loss_requires_fresh_manual_retry(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, after_delete: bool
+) -> None:
+    manager, provisioner, journal, _harness, contacts = await _setup(hass, monkeypatch)
+    row = (await journal.async_retained_records())[0]
+    transaction = row.record.transaction_id
+    store = cast(FleetPanelStore, manager.store)
+    shell = RehearsalShell(tmp_path / "panel")
+    shell._pinned = row.record.panel_request.public_key
+    shell.install()
+    snapshot = await panel_ops.capture_baseline(shell, await panel_ops.snapshot_panel(shell))
+    row = replace(
+        row,
+        record=replace(
+            row.record, prior_snapshot=panel_provisioner.stored_snapshot_from_panel(snapshot)
+        ),
+    )
+    await journal._async_retained_save({str(transaction): row})
+
+    def factory(host: str, login: str, pin: str) -> PanelShell:
+        assert pin == shell._pinned
+        contacts.append((host, login))
+        return shell
+
+    provisioner._shell_factory = factory
+    provisioner._operations = panel_ops
+    finalize = panel_ops.finalize_baseline
+
+    async def lose(transport: PanelShell, selected: panel_ops.PanelSnapshot) -> None:
+        if after_delete:
+            await finalize(transport, selected)
+        raise TimeoutError
+
+    with monkeypatch.context() as fault:
+        fault.setattr(panel_ops, "finalize_baseline", lose)
+        with pytest.raises(HomeAssistantError):
+            await manager.async_canary_operation("finalize", str(transaction))
+    assert await panel_ops.baseline_retained(shell) is not after_delete
+    pending = await ProvisioningJournal(hass).async_retained(transaction)
+    assert pending == replace(row, state="finalizing", finalization_origin="manual_address")
+    contacts.clear()
+    store.update_data({**store.data, CONF_HOST: row.record.panel_request.host})
+    runtime = FleetManager(hass, store.entry)
+    await runtime._async_prepare_provisioning()
+    assert runtime._recovery_task is None
+    await provisioner.async_recover()
+    with pytest.raises(panel_provisioner.PanelProvisioningError, match="canary_manual_action"):
+        await provisioner.async_recover(expected_record=row.record)
+    with pytest.raises(HomeAssistantError):
+        await manager.async_canary_operation("rollback", str(transaction))
+    assert not contacts
+    if not after_delete:
+        store.update_data({**store.data, CONF_HOST: "new.example"})
+    await manager.async_canary_operation("finalize", str(transaction))
+    assert len(contacts) == 1 and contacts[0][0] == store.data[CONF_HOST]
+    assert await journal.async_retained(transaction) is None
+    assert not await panel_ops.baseline_retained(shell)
+
+
+@pytest.mark.parametrize("host", ["NEW.EXAMPLE.", "OFFICE.IOT.EXAMPLE."])
+async def test_duplicate_address_blocks_retirement_before_contact(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    manager, _provisioner, journal, _harness, contacts = await _setup(hass, monkeypatch)
+    row = (await journal.async_retained_records())[0]
+    store = cast(FleetPanelStore, manager.store)
+    sibling = _panel("kitchen", "SHA256:kitchen", subentry_id="kitchen", host=host)
+    hass.config_entries.async_add_subentry(store.entry, sibling)
+    with pytest.raises(HomeAssistantError, match="canary_owner_changed"):
+        await manager.async_canary_operation("finalize", str(row.record.transaction_id))
+    assert not contacts
+    assert await journal.async_retained(row.record.transaction_id) == row

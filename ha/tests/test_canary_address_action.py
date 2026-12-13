@@ -534,7 +534,9 @@ async def test_cancelled_cleanup_settles_without_removing_retained_row(
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await action
-    assert await journal.async_retained(retained.record.transaction_id) == retained
+    assert await journal.async_retained(retained.record.transaction_id) == replace(
+        retained, state="finalizing", finalization_origin="manual_address"
+    )
     assert not provisioner._lock.locked()
     assert ("shell_close",) in harness.events
     assert (
@@ -774,7 +776,9 @@ async def test_final_retained_removal_rechecks_exact_row_and_authority_after_sto
     assert reached
     assert sum(event[0] == "finalize_baseline" for event in harness.events) == 1
     assert await journal.async_retained(retained.record.transaction_id) == (
-        replacement if fault == "record" else retained
+        replacement
+        if fault == "record"
+        else replace(retained, state="finalizing", finalization_origin="manual_address")
     )
 
 

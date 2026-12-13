@@ -426,7 +426,7 @@ async def test_real_finalize_dispatch_checks_after_source_preparation(
                 cast(FleetPanelStore, manager.store).entry, "office"
             )
         else:
-            await journal.async_retained_state(transaction, "finalizing")
+            await journal._async_retained_save({str(transaction): retained})
         return ""
 
     monkeypatch.setattr(panel_ops, "_identity_source", source)
@@ -571,9 +571,11 @@ async def test_missing_remote_baseline_never_publishes_manual_restore_intent(
     assert await journal.async_load() is None
     with pytest.raises(HomeAssistantError):
         await manager.async_canary_operation("rollback", str(retained.record.transaction_id))
-    assert commands == ["verify_present", "finalize", "verify_missing"]
+    assert commands == ["verify_present", "finalize"]
     assert await journal.async_load() is None
-    assert await journal.async_retained(retained.record.transaction_id) == retained
+    assert await journal.async_retained(retained.record.transaction_id) == replace(
+        retained, state="finalizing", finalization_origin="manual_address"
+    )
 
 
 @pytest.mark.parametrize("operation", ["finalize", "rollback"])

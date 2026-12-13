@@ -1090,7 +1090,8 @@ class RetainedRollback:
             raise _invalid()
         if self.finalization_origin is not None and (
             self.state != "finalizing"
-            or self.finalization_origin not in {"ownerless_restored", "ownerless_unactivated"}
+            or self.finalization_origin
+            not in {"ownerless_restored", "ownerless_unactivated", "manual_address"}
             or (
                 self.finalization_origin == "ownerless_restored"
                 and not self.ownerless_finalization_allowed
@@ -1507,6 +1508,7 @@ class ProvisioningJournal:
         state: str,
         *,
         evidence: str | None = None,
+        manual_finalize: bool = False,
         expected: RetainedRollback | None = None,
         expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
@@ -1518,6 +1520,15 @@ class ProvisioningJournal:
             await self._async_assert_action_row(current, expected, expected_active, authorize)
         if current is None:
             raise ProvisioningJournalError("journal_transaction_missing")
+        if manual_finalize and (
+            state != "finalizing"
+            or current.state not in {"soak", "restored", "finalizing"}
+            or current.finalization_origin is not None
+            or expected is None
+            or expected_active is not None
+            or authorize is None
+        ):
+            raise ProvisioningJournalError("invalid_journal_transition")
         allowed = {
             "armed": {"soak", "restore_requested", "finalizing", "restored", "rollback_failed"},
             "soak": {"restore_requested", "finalizing"},
@@ -1529,7 +1540,12 @@ class ProvisioningJournal:
         if state != current.state and state not in allowed[current.state]:
             raise ProvisioningJournalError("invalid_journal_transition")
         records[key] = replace(
-            current, state=state, recovery_deployment_id=evidence or current.recovery_deployment_id
+            current,
+            state=state,
+            recovery_deployment_id=evidence or current.recovery_deployment_id,
+            finalization_origin="manual_address"
+            if manual_finalize
+            else current.finalization_origin,
         )
         await self._async_retained_save(records)
 
@@ -1539,6 +1555,7 @@ class ProvisioningJournal:
         state: str,
         *,
         evidence: str | None = None,
+        manual_finalize: bool = False,
         expected: RetainedRollback | None = None,
         expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
@@ -1548,6 +1565,7 @@ class ProvisioningJournal:
                 transaction_id,
                 state,
                 evidence=evidence,
+                manual_finalize=manual_finalize,
                 expected=expected,
                 expected_active=expected_active,
                 authorize=authorize,

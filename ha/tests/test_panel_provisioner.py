@@ -577,6 +577,7 @@ class _FakeJournal:
         state: str,
         *,
         evidence: str | None = None,
+        manual_finalize: bool = False,
         expected: RetainedRollback | None = None,
         expected_active: ActiveExpectation = ...,
         authorize: Callable[[], None] | None = None,
