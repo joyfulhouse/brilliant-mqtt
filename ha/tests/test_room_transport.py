@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import socket
 import ssl
 from dataclasses import dataclass, replace
@@ -11,9 +12,14 @@ from uuid import uuid4
 
 import pytest
 
+from custom_components.brilliant_mqtt import room_transport
 from custom_components.brilliant_mqtt.room_relay import RoomBinding, RoomStream
 from custom_components.brilliant_mqtt.room_transport import RoomTransport, TransportError
 from tools.kiosk_tls_demo import synthetic_contexts
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("openssl") is None, reason="OpenSSL CLI required for disposable mTLS identities"
+)
 
 
 @dataclass
@@ -259,5 +265,54 @@ async def test_close_fences_immediately_and_releases_after_reader_cleanup() -> N
                 await asyncio.sleep(0)
                 write.sendall(b"x")
                 assert await asyncio.wait_for(receive, 1) == b"x"
+    finally:
+        await pair.close()
+
+
+def test_deadlines_fit_inside_relay_admission() -> None:
+    assert room_transport._HANDSHAKE + room_transport._PREPARE + 1 < 30
+
+
+async def test_buffered_data_is_discarded_when_transport_reports_loss() -> None:
+    pair = Pair()
+    try:
+        stream = await pair.open()
+        with stream.channel:
+            stream.channel.setblocking(False)
+            stream.start()
+            await asyncio.wait_for(pair.started.wait(), 1)
+            assert pair.browser is not None
+            pair.browser.sendall(b"ready")
+            loop = asyncio.get_running_loop()
+            assert await asyncio.wait_for(loop.sock_recv(stream.channel, 5), 1) == b"ready"
+            reader = pair.client._reader
+            assert reader is not None
+            reader.feed_data(b"discard me")
+            reader.feed_eof()
+            assert not reader.at_eof() and not stream.valid()
+            await asyncio.wait_for(pair.client.wait_closed(), 1)
+            assert await asyncio.wait_for(loop.sock_recv(stream.channel, 10), 1) == b""
+    finally:
+        await pair.close()
+
+
+async def test_wrong_start_echo_refuses_all_browser_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    pair = Pair()
+    try:
+        stream = await pair.open()
+        with stream.channel:
+            stream.channel.setblocking(False)
+            send = pair.server._send
+
+            async def wrong_echo(data: bytes) -> None:
+                assert data[:1] == b"A" and len(data) == 33
+                await send(data[:-1] + bytes([data[-1] ^ 1]) + b"never share")
+
+            monkeypatch.setattr(pair.server, "_send", wrong_echo)
+            stream.start()
+            await asyncio.wait_for(pair.client.wait_closed(), 1)
+            assert not stream.valid()
+            loop = asyncio.get_running_loop()
+            assert await asyncio.wait_for(loop.sock_recv(stream.channel, 11), 1) == b""
     finally:
         await pair.close()
