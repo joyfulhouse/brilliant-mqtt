@@ -188,6 +188,7 @@ async def async_run_canary(
         async def clear_retired_issue() -> None:
             if await ProvisioningJournal(hass).async_retained(transaction) is None:
                 ir.async_delete_issue(hass, DOMAIN, address_issue_id(retained))
+                ir.async_delete_issue(hass, DOMAIN, f"canary_inventory_{transaction.hex}")
             elif operation == "finalize":
                 raise PanelProvisioningError("canary_record_changed")
 
@@ -229,4 +230,19 @@ async def async_run_canary(
     if operation == "rollback":
         await provisioner.async_rollback(transaction, expected=retained, authorize=authorize)
     else:
-        await provisioner.async_finalize(transaction, expected=retained, authorize=authorize)
+        issue_id = f"canary_inventory_{transaction.hex}"
+        try:
+            await provisioner.async_finalize(transaction, expected=retained, authorize=authorize)
+        except PanelProvisioningError as error:
+            if error.code == "baseline_retirement_blocked":
+                ir.async_create_issue(
+                    hass,
+                    DOMAIN,
+                    issue_id,
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.ERROR,
+                    translation_key="canary_inventory",
+                    translation_placeholders={"panel": request.slug},
+                )
+            raise
+        ir.async_delete_issue(hass, DOMAIN, issue_id)

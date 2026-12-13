@@ -463,6 +463,7 @@
         "snapshot_probe_failed": "The panel service snapshot could not be read safely. Wait for restarting services to settle, check panel connectivity, and retry. No candidate was staged.",
         "service_crash_looping": "The earlier bridge (or a watchdog) kept restarting during the check (crash-looping), so no safe rollback baseline can be taken. No agent code, unit or configuration was changed. Likely causes: missing or changed broker credentials, or an unreachable broker. Restore the old bridge so it stays up. After recovery is settled and retained baselines are finalized after sign-off, an existing HA panel owner can turn off both watchdog switches and use brilliant_mqtt.uninstall, then re-add. Without an HA panel owner, preserve the installation and collect redacted diagnostics; see docs/TROUBLESHOOTING.md. If it was a one-off restart and the service now stays up, simply retry. If the release needed an explicit override, that override was consumed and a retry needs a fresh approval.",
         "baseline_capture_interrupted": "Baseline capture was interrupted and a rollback baseline may remain on the panel. Preserve any journal and baseline, and follow docs/canary-rollback.md before retrying.",
+        "baseline_retirement_blocked": "Could not verify a single matching rollback capture. Keep the retained record and all panel artifacts. See docs/canary-rollback.md.",
         "ownerless_recovery_unavailable": "This retained baseline is owned, still in use, or not verified restored. Preserve the journal and baseline. Finish recovery or use the owning panel's canary actions; do not delete private storage to retry.",
         "ownerless_finalize_reauthentication_required": "Retained baseline cleanup requires fresh authentication. Start Add Brilliant panel again with the panel address and root password, verify its pinned identity, and explicitly confirm cleanup. Interrupted cleanup remains retained.",
         "aarch64_opt_in_required": "Check the box to continue with this experimental i350 / aarch64 panel, or go back to cancel.",
@@ -927,6 +928,10 @@
     }
   },
   "issues": {
+    "canary_inventory": {
+      "title": "Rollback retirement blocked",
+      "description": "Could not prove a single matching rollback capture on `{panel}`. Preserve all records and panel files. Check connectivity and follow the inventory procedure in docs/canary-rollback.md before retrying."
+    },
     "plugin_recovery": {
       "title": "Check managed plugin ownership",
       "description": "Panel {panel} needs review. Open Configure > Advanced > Managed plugins. Recover or disable the replacement, verify stock control and complete cleanup before updating or removing the bridge. If the panel was removed, re-adopt the same pinned identity first."

@@ -63,6 +63,7 @@ from .panel_ops import (
     ReleaseAdmission,
     ReleaseIdentityBlocked,
     ServiceSnapshot,
+    check_rollback_slot,
 )
 from .panel_ops import (
     StagedRelease as StagedRelease,
@@ -3092,6 +3093,8 @@ class PanelProvisioner:
                         raise PanelProvisioningError(recovery_connect_failure_code(error)) from None
                     await check()
                     if operation == "finalize":
+                        if retained.state != "finalizing":
+                            await self._async_check_retirement(shell, retained)
                         await _settle_action_step(
                             lambda: self._operations.finalize_baseline(
                                 shell, self._snapshot_from_stored(snapshot)
@@ -3187,15 +3190,41 @@ class PanelProvisioner:
                 return
             if retained.finalization_origin == "ownerless_restored":
                 raise PanelProvisioningError("ownerless_finalize_reauthentication_required")
-            check = self._retained_authorizer(retained, authorize)
-            await self._journal.async_retained_state(
-                transaction_id,
-                "finalizing",
-                expected=retained,
-                expected_active=None,
-                authorize=check,
-            )
-            await self._async_finalize(replace(retained, state="finalizing"), owner_check=check)
+            if retained.state not in {"soak", "restored", "finalizing"}:
+                raise PanelProvisioningError("canary_action_unavailable")
+            await self._async_finalize(retained, owner_check=authorize)
+
+    async def _async_check_retirement(
+        self, shell: _GuardedShell, retained: RetainedRollback
+    ) -> None:
+        """Check before issuing any durable or remote deletion intent, never on replay."""
+        baseline = retained.record.prior_snapshot.baseline
+        request = retained.record.panel_request
+        if baseline is None:
+            raise PanelProvisioningError("baseline_incomplete")
+        try:
+            await check_rollback_slot(shell, baseline)
+            if any(identity.layout == "release_link" for identity in baseline.identities.values()):
+                await self._operations.verify_baseline(
+                    shell, self._snapshot_from_stored(retained.record.prior_snapshot)
+                )
+        except PanelOpError:
+            raise PanelProvisioningError("baseline_retirement_blocked") from None
+        for other in await self._journal.async_retained_records():
+            if other.record.transaction_id == retained.record.transaction_id:
+                continue
+            panel = other.record.panel_request
+            capture = other.record.prior_snapshot.baseline
+            if (
+                panel.slug == request.slug
+                or panel.public_key == request.public_key
+                or panel.fingerprint == request.fingerprint
+                or capture is None
+                or capture.identifier == baseline.identifier
+                or capture.digest == baseline.digest
+            ):
+                raise PanelProvisioningError("baseline_retirement_blocked")
+        await shell._admit()
 
     async def _async_assert_ownerless(self, expected: RetainedRollback) -> None:
         current = await self._journal.async_retained(expected.record.transaction_id)
@@ -3382,6 +3411,17 @@ class PanelProvisioner:
             if shell.pinned_host_key() != request.public_key:
                 raise PanelProvisioningError("panel_authentication_failed")
             await shell.connect()
+            if retained.state != "finalizing":
+                await self._async_check_retirement(shell, retained)
+                await self._journal.async_retained_state(
+                    retained.record.transaction_id,
+                    "finalizing",
+                    expected=retained,
+                    expected_active=None,
+                    authorize=authorize,
+                )
+                retained = replace(retained, state="finalizing")
+                authorize = self._retained_authorizer(retained, authorize)
             await self._operations.finalize_baseline(
                 shell, self._snapshot_from_stored(retained.record.prior_snapshot)
             )

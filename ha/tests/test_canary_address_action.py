@@ -296,6 +296,8 @@ async def test_old_address_finalize_requires_fresh_explicit_finalize_after_move(
     store.update_data({**store.data, CONF_HOST: row.record.panel_request.host})
     with pytest.raises(HomeAssistantError, match="rollback_credentials_unavailable"):
         await manager.async_canary_operation("finalize", str(transaction))
+    assert await journal.async_retained(transaction) == row
+    await journal.async_retained_state(transaction, "finalizing")
     pending = replace(row, state="finalizing")
     assert await journal.async_retained(transaction) == pending
     store.update_data({**store.data, CONF_HOST: "new.example"})
