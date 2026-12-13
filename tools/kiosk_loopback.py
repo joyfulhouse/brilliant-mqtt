@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import fcntl
 import os
@@ -26,6 +27,7 @@ from brilliant_kiosk_recovery.helper import (
 )
 from brilliant_kiosk_recovery.office_display import Binding, Handles, Office, OfficeDisplay
 from tools.kiosk_host import RoomHost
+from tools.kiosk_tls_demo import synthetic_contexts
 
 ROOT = Path(__file__).resolve().parents[1]
 RELAY = runpy.run_path(str(ROOT / "custom_components/brilliant_mqtt/room_relay.py"))
@@ -114,7 +116,7 @@ class SyntheticPanel:
             os.close(descriptor)
 
 
-async def main() -> None:
+async def main(*, authenticated: bool = False) -> None:
     binding = RELAY["RoomBinding"](
         "office",
         "SHA256:" + "a" * 43,
@@ -127,23 +129,53 @@ async def main() -> None:
     panel = SyntheticPanel(binding)
     host = RoomHost(binding, RELAY["RoomStream"], panel.live.is_set, demo=True)
     relay = RELAY["RoomRelay"](binding, panel.live.is_set)
+    service = None
+    client = None
     try:
         await host.prepare()
-        await relay.prepare(host.open)
+        if authenticated:
+            transport = runpy.run_path(
+                str(ROOT / "custom_components/brilliant_mqtt/room_transport.py")
+            )
+            server_tls, relay_pin, client_tls, host_pin = await asyncio.to_thread(
+                synthetic_contexts
+            )
+            left, right = socket.socketpair()
+            server = transport["RoomTransport"](
+                binding, left, server_tls, relay_pin, panel.live.is_set
+            )
+            client = transport["RoomTransport"](
+                binding, right, client_tls, host_pin, panel.live.is_set
+            )
+            service = asyncio.create_task(server.serve(host.open))
+            await relay.prepare(lambda grant: client.open(grant, RELAY["RoomStream"]))
+        else:
+            await relay.prepare(host.open)
         await relay.connect(panel.open)
         frames, _ = await asyncio.gather(asyncio.to_thread(panel.exercise), relay.wait_ready())
         await asyncio.wait_for(relay.wait_closed(), 3)
         require(panel.released and not relay.valid())
+        if service is not None:
+            await asyncio.wait_for(service, 3)
+            print("transport=mutual-tls-1.3 binding=verified")
         print(
             f"frames={frames} probation=blocked tap=verified "
             "local_return=verified released=verified"
         )
     finally:
         relay.close()
+        if client is not None:
+            client.close()
+            await client.wait_closed()
+        if service is not None:
+            service.cancel()
+            await asyncio.gather(service, return_exceptions=True)
         host.close()
         await host.wait_closed()
         panel.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--authenticated", action="store_true")
+    asyncio.run(main(authenticated=parser.parse_args().authenticated))

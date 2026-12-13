@@ -65,6 +65,51 @@ An interrupted start is not a grant to launch a replacement. See the
 [room handoff contract](plugin-metadata-contract.md#private-room-handoff)
 and the independent [stock recovery requirements](kiosk-launcher.md).
 
+### Authenticated host link (offline rehearsal)
+
+From the same Linux environment, with OpenSSL 3 on the path, exercise the
+browser-to-relay leg over TLS rather than a direct socketpair:
+
+```sh
+PYTHONPATH=src uv run --no-project --python 3.13 --with playwright==1.66.0 --with pillow==13.0.0 python -m tools.kiosk_loopback --authenticated
+```
+
+The demo generates two disposable identities in a private temporary directory
+and removes the files before starting the handshake. No listener, DNS lookup,
+real account, external TLS peer or physical IO is involved. Look for
+`transport=mutual-tls-1.3 binding=verified` and the same display verification
+as in the plain loopback. The demo is not a certificate provisioning tool.
+
+`custom_components/brilliant_mqtt/room_transport.py` is a standalone Python
+3.13+ module packaged with HA. A trusted owner on **each** side supplies one
+connected private stream socket, a role-specific TLS context, the expected
+peer leaf certificate SHA-256 (lowercase hex over DER), an independently
+authorized frozen `RoomBinding`, and a synchronous live-grant check. The
+caller owns the socket until construction succeeds. Contexts require TLS 1.3,
+peer certificates, no key logging and no session resumption. The client also
+checks the fixed certificate name `kiosk-host.invalid`; it is a TLS identity,
+not a destination to resolve. Rotate credentials and grant pins out of band.
+Use separate keys per role and room, and refuse expired, previously consumed
+or withdrawn grants at the provider. Each transport object is one-shot.
+
+Run `await server.serve(host.open)` at the browser owner. On the relay side,
+the host opener passed to `FleetManager` can call
+`await client.open(binding, RoomStream)`. The panel opener stays separate.
+The authenticated peers exchange `BRM1`, complementary role bytes and a
+digest of the seven binding fields in order: panel, fingerprint, path,
+manifest SHA-256, generation, transaction UUID and boot UUID. Mismatch closes
+the link before the browser opener runs. Only after host readiness and the
+relay's explicit start does the relay send a fresh challenge. The host echoes
+it before forwarding the unchanged BFR1/BIN1 stream. Consent must remain
+valid during setup and transfer. Revoke locally with `close()` and await
+`wait_closed()`; also drain the host and serving task. A closed connection
+is not proof of successful display or stock restoration.
+
+This implements only the host leg. No live socket provider, certificate store,
+room grant, panel transport or qualified firmware is installed or enabled.
+No activity on this link can substitute for the independently authenticated
+panel opener, local rescue or explicit session consent.
+
 ### Office readiness checklist
 
 1. **Allowed without a display handoff:** compare sanitized ABI and unit
