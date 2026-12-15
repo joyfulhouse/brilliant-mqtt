@@ -18,7 +18,9 @@ from uuid import UUID
 
 import asyncssh
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.brilliant_mqtt.const import (
     COMPONENT_BRIDGE,
@@ -26,6 +28,7 @@ from custom_components.brilliant_mqtt.const import (
     CONF_IDENTITY_FINGERPRINT,
     CONF_SCENE_PANEL,
     CONF_SSH_HOST_KEY,
+    DOMAIN,
 )
 from custom_components.brilliant_mqtt.fleet_manager import FleetManager
 from custom_components.brilliant_mqtt.manager import PanelManager
@@ -208,6 +211,8 @@ async def test_concurrent_installs_queue_without_starving_connects(
     )
     fleet = FleetManager(hass, entry)
     await fleet.async_setup()
+    entry.runtime_data = fleet
+    entry.mock_state(hass, ConfigEntryState.LOADED)
     managers = list(fleet.panels.values())
     entities: list[AgentUpdate] = []
     for manager in managers:
@@ -257,7 +262,13 @@ async def test_concurrent_installs_queue_without_starving_connects(
             await shells[0].connect_entered.wait()
             assert factory.call_count == 1
             assert all(entity.in_progress for entity in entities)
-            assert all(entity.update_percentage == 10 for entity in entities)
+            assert entities[0].update_percentage == 10
+            for position, entity in enumerate(entities[1:], 1):
+                assert entity.update_percentage is None
+                assert entity.extra_state_attributes
+                assert entity.extra_state_attributes["queue_position"] == position
+                assert f"Queued #{position}" in (entity.release_summary or "")
+                assert not entity._manager.update_status
             first_connect.set()
             await asyncio.gather(*installs, probe)
     finally:
@@ -269,6 +280,7 @@ async def test_concurrent_installs_queue_without_starving_connects(
                 task.cancel()
         await asyncio.gather(*installs, probe, return_exceptions=True)
         await fleet.async_shutdown()
+        entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
 
     assert len(observed_walks) == panel_count
     assert factory.call_count == panel_count
@@ -288,3 +300,101 @@ async def test_concurrent_installs_queue_without_starving_connects(
             assert timeline.index(f"panel-{index - 1}:close") < timeline.index(
                 f"panel-{index}:connect"
             )
+
+
+@pytest.mark.parametrize("fault", ["cancel", "remove", "unload", "replace", "cancel_head"])
+async def test_queue_drops_stale_waiters_and_holds_through_retry(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from tests.test_init import ENTRY_DATA
+    from tests.test_repairs import _legacy_manager
+
+    calls: list[int] = []
+    release = asyncio.Event()
+    entries = []
+    entities = []
+    for index in range(3):
+        entry = MockConfigEntry(domain=DOMAIN, unique_id=f"test-{index}", data=ENTRY_DATA)
+        entry.add_to_hass(hass)
+        panel = _legacy_manager(hass, entry)
+        entry.runtime_data = Mock(panels={entry.entry_id: panel})
+        entry.mock_state(hass, ConfigEntryState.LOADED)
+        entries.append(entry)
+        entity = AgentUpdate(panel, "0.2.0")
+        monkeypatch.setattr(entity, "async_write_ha_state", Mock())
+        entities.append(entity)
+
+    async def install(panel: PanelManager, **kwargs: Any) -> None:
+        index = next(i for i, entity in enumerate(entities) if entity._manager is panel)
+        calls.append(index)
+        panel.update_status = {
+            "stage": "connect",
+            "attempt": 1,
+            "next_attempt": 2,
+            "retry_in_seconds": 5,
+        }
+        kwargs["progress"](10)
+        await release.wait()
+        panel.update_status = {"stage": "complete"}
+        kwargs["progress"](100)
+
+    monkeypatch.setattr(PanelManager, "async_update_agent", install)
+    tasks = [asyncio.create_task(e.async_install_with_progress(None, False)) for e in entities]
+    try:
+        await asyncio.sleep(0)
+        assert calls == [0]
+        assert not entities[0]._manager._ssh_lock.locked()
+        for entity in entities:
+            with pytest.raises(HomeAssistantError):
+                await entity.async_install_with_progress(None, False)
+            assert entity.in_progress
+        assert entities[0].update_percentage == 10
+        assert "Attempt 2" in (entities[0].release_summary or "")
+        assert "Queued #2" in (entities[2].release_summary or "")
+        if fault == "cancel_head":
+            # A failed state write on the third entity during renumbering must
+            # neither mask cancellation nor prevent the next install.
+            with monkeypatch.context() as broken:
+                broken.setattr(
+                    entities[2], "async_write_ha_state", Mock(side_effect=RuntimeError())
+                )
+                tasks[0].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await tasks[0]
+            assert not entities[0].in_progress
+            assert "cancelled" in (entities[0].release_summary or "")
+            assert "Queued #1" in (entities[2].release_summary or "")
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*tasks[1:]), timeout=3)
+            assert calls == [0, 1, 2]
+            assert all(not e.in_progress and e.update_percentage is None for e in entities)
+            return
+        if fault == "cancel":
+            tasks[1].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[1]
+        elif fault == "remove":
+            await entities[1].async_will_remove_from_hass()
+            with pytest.raises(HomeAssistantError):
+                await tasks[1]
+        elif fault == "unload":
+            entries[1].mock_state(hass, ConfigEntryState.NOT_LOADED)
+        else:
+            entries[1].runtime_data.panels.clear()
+        if fault in ("cancel", "remove"):
+            assert "Queued #1" in (entities[2].release_summary or "")
+        assert calls == [0]
+        release.set()
+        await asyncio.wait_for(asyncio.gather(tasks[0], tasks[2]), timeout=3)
+        if fault in ("unload", "replace"):
+            with pytest.raises(HomeAssistantError):
+                await tasks[1]
+        assert calls == [0, 2]
+        assert all(not e.in_progress and e.update_percentage is None for e in entities)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for entry in entries:
+            entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
