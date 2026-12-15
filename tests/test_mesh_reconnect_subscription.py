@@ -18,7 +18,7 @@ from tests.test_mesh_availability_ownership import (
     _closed,
     _turns,
 )
-from tests.test_mesh_capacity_removal import _Rig, _until
+from tests.test_mesh_capacity_removal import _report, _Rig, _until
 from tests.test_mesh_capacity_removal import capacity_rig as capacity_rig
 
 
@@ -71,7 +71,7 @@ async def test_partial_subscription_preserves_panel_and_fences_mesh(
             await rig.bridge.poll_once(await rig.adapter.get_all())
             await rig.bridge.reconcile()
         await rig.drain()
-        assert rig.availability(offset) and set(rig.availability(offset)) == {"offline"}
+        assert rig.availability(offset) == ["offline"]
         assert not rig.bridge.mesh_native_ready()
         await _closed(rig)
         await _closed(rig, INFRASTRUCTURE)
@@ -136,3 +136,86 @@ async def test_obsolete_subscription_success_cannot_reopen_newer_generation(
     finally:
         for gate in releases:
             gate.set()
+
+
+@pytest.mark.parametrize("resistant", [False, True])
+async def test_subscription_deadline_retries_only_the_missing_stream(
+    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, resistant: bool
+) -> None:
+    rig = capacity_rig
+    observer = rig.harness.observers[0]
+    subscribe = observer.subscribe
+    cancelled = asyncio.Event()
+    retry = asyncio.Event()
+    release = asyncio.Event()
+    attempts: list[str] = []
+    monkeypatch.setattr(bus_module, "_RESUBSCRIBE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(bus_module, "_RESUBSCRIBE_BACKOFF_S", 0)
+
+    async def wedged(request: Any) -> None:
+        attempts.append(request.device_id)
+        if request.device_id == "ble_mesh":
+            if attempts.count("ble_mesh") == 1:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    if not resistant:
+                        raise
+                    return
+            retry.set()
+            await release.wait()
+        await subscribe(request)
+
+    monkeypatch.setattr(observer, "subscribe", wedged)
+    rig.adapter.on_reconnect(rig.bridge.reconcile)
+    rig.adapter._on_proc_reconnect()
+    await asyncio.wait_for(cancelled.wait(), timeout=3)
+    monkeypatch.setattr(bus_module, "_RESUBSCRIBE_TIMEOUT_S", 10)
+    await _until(retry.is_set)
+    await rig.bridge.poll_once()
+    assert not rig.bridge.mesh_native_ready()
+    release.set()
+    await _until(rig.bridge.mesh_native_ready)
+    assert attempts == ["own-device", "ble_mesh", "ble_mesh"]
+    assert rig.availability()[-2:] == ["offline", "online"]
+
+
+async def test_queued_push_and_stale_delivery_cannot_cross_reconnect(
+    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = capacity_rig
+    observer = rig.harness.observers[0]
+    release = asyncio.Event()
+    subscribe = observer.subscribe
+
+    async def gated(request: Any) -> None:
+        if request.device_id == "ble_mesh":
+            await release.wait()
+        await subscribe(request)
+
+    monkeypatch.setattr(observer, "subscribe", gated)
+    assert rig.raw.peripherals is not None
+    rig.raw.peripherals["load"].variables["on"].value = "0"
+    old = next(d for d in await rig.adapter.get_all() if d.peripheral_id == "load")
+    offset = len(rig.mqtt.published)
+    rig.adapter._dispatch_raw_device(rig.raw)
+    rig.adapter._on_proc_reconnect()
+    rig.raw.peripherals["load"].variables["on"].value = "1"
+    await rig.notify([_report("load")])
+    await rig.bridge._on_change(old)
+    await _closed(rig)
+    state = "brilliant/mesh/load/state"
+    assert not any(topic == state for topic, _, _ in rig.mqtt.published[offset:])
+    release.set()
+    await _turns()
+    await rig.bridge.reconcile()
+    await rig.drain()
+    assert rig.bridge.mesh_native_ready()
+    offset = len(rig.mqtt.published)
+    await rig.bridge._on_change(old)
+    assert not any(topic == state for topic, _, _ in rig.mqtt.published[offset:])
+    assert rig.harness.write_starts == []
+    await rig.mqtt.inject("brilliant/mesh/load/set", '{"state":"OFF"}')
+    await rig.bridge.reconcile()
+    assert rig.harness.write_starts == ["ble_mesh"]

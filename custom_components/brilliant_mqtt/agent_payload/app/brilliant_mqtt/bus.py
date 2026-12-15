@@ -1348,9 +1348,13 @@ class RpcBusAdapter:
                 and generation == self._capture_generation
             )
 
-        async def restore() -> None:
+        async def restore(deadline: float | None = None) -> None:
             if current() and self._resubscribe is not None:
                 await self._resubscribe()
+                # wait_for can return success when a native coroutine swallows
+                # cancellation. An expired attempt cannot certify this stream.
+                if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                    raise asyncio.TimeoutError
                 if current():
                     self._mesh_subscription_pending = False
 
@@ -1359,7 +1363,8 @@ class RpcBusAdapter:
         while current():
             try:
                 if self._mesh_subscription_pending:
-                    await asyncio.wait_for(restore(), _RESUBSCRIBE_TIMEOUT_S)
+                    deadline = asyncio.get_running_loop().time() + _RESUBSCRIBE_TIMEOUT_S
+                    await asyncio.wait_for(restore(deadline), _RESUBSCRIBE_TIMEOUT_S)
                 else:
                     await restore()
             except Exception:
@@ -1417,11 +1422,10 @@ class RpcBusAdapter:
                     if device_id == "ble_mesh" and mesh_boundary is not None
                     else self._next_capture_provenance()
                 )
-                # get_device is notification-fed. A nonempty pre-reconnect mirror
-                # cannot prove the new mesh stream is subscribed. Revoke at the
-                # shared read boundary, including on a newly elected leader.
+                # Keep the generation's begin fence until subscription succeeds.
+                # No mesh read was issued, so don't report a new failure (and
+                # force another retained OFFLINE) on every wired poll.
                 if device_id == "ble_mesh" and self._mesh_subscription_pending:
-                    self._mesh_inventory(MeshInventory(0, provenance=boundary, phase="failed"))
                     continue
                 raw_device = await asyncio.wait_for(
                     obs.get_device(device_id), timeout=_READ_DEADLINE_S
