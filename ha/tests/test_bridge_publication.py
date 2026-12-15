@@ -124,3 +124,43 @@ async def test_identity_write_error_preserves_matching_files(
         else:
             assert observed == admission.incumbent["bridge"]
             assert (shell.panel / "vendor/original.py").is_file()
+
+
+async def test_bridge_only_publication_preserves_watchdogs(payload_dir: Path) -> None:
+    shell = RehearsalShell(payload_dir.parent / (payload_dir.name + "-disk"))
+    shell.install(release=False)
+    (payload_dir / "VERSION").write_text("0.11.0")
+    paths: list[Path] = []
+    for component in ("bus_watchdog", "wifi_watchdog"):
+        directory = shell.panel / component
+        code = directory / f"brilliant_{component}" / "run.py"
+        code.parent.mkdir(parents=True)
+        code.write_text("original = True")
+        version = directory / "VERSION"
+        version.write_text("0.10.2")
+        unit = shell.units / f"brilliant-{component.replace('_', '-')}.service"
+        unit.write_text("original unit")
+        paths.extend((code, version, unit))
+
+    installed = await panel_ops._read_release_identities(shell)
+    for component in ("bus_watchdog", "wifi_watchdog"):
+        identity = installed[component]
+        assert identity is not None
+        await panel_ops._write_release_record(
+            shell, component, {**identity.as_dict(), "release_ordinal": 37}
+        )
+        paths.append(shell.panel / ".release-identities" / f"{component}.json")
+
+    def snapshot() -> dict[Path, tuple[bytes, int, int]]:
+        return {
+            path: (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns) for path in paths
+        }
+
+    before = snapshot()
+    async with panel_ops.release_transaction(
+        shell, str(payload_dir), panel="test", allow_pre_ordinal_upgrade=True
+    ):
+        await panel_ops.deploy_payload(shell, str(payload_dir), "0.11.0")
+    assert len(shell.bridge_publications) == 1
+    assert (shell.panel / "VERSION").read_text() == "0.11.0"
+    assert snapshot() == before
