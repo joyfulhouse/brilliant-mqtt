@@ -24,6 +24,9 @@ The separate preview client is now 0.1.1.
 
 - Queue panel updates one at a time in Home Assistant. The update entity
   shows queue position, stage, uploaded bytes, retry delay and outcome.
+- Before a newer update, verify the running panel and its exact healthy
+  rollback record, finalize that record and capture the current installation
+  for rollback. Failed or ambiguous recovery still blocks installation.
 - Retry an interrupted bridge staging transfer up to twice with backoff
   and the original verified backup. An uncertain activation is never replayed.
 - Publish the bridge code, version and ordinal in one supervised command.

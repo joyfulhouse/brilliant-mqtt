@@ -111,11 +111,26 @@ async def soak(run: _Run, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[list
 async def test_rollover_after_ha_restart(
     run: _Run, soak: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from unittest.mock import Mock
+
+    from homeassistant.config_entries import ConfigEntryState
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.brilliant_mqtt.entry_data import FleetPanelStore
     from custom_components.brilliant_mqtt.update import AgentUpdate
 
+    store = run.manager.store
+    assert isinstance(store, FleetPanelStore)
+    entry = store.entry
+    assert isinstance(entry, MockConfigEntry)
+    entry.runtime_data = Mock(panels={store.panel_id: run.manager})
+    entry.mock_state(run.hass, ConfigEntryState.LOADED)
     entity = AgentUpdate(run.manager, "0.12.0")
     monkeypatch.setattr(entity, "async_write_ha_state", lambda: None)
-    await entity.async_install(version=None, backup=False)
+    try:
+        await entity.async_install(version=None, backup=False)
+    finally:
+        entry.mock_state(run.hass, ConfigEntryState.NOT_LOADED)
     assert soak.count("proof") == 3
     assert soak[soak.index("finalize") - 1] == "proof"
     assert soak.count("finalize") == 1
