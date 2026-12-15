@@ -590,7 +590,7 @@ _NEVER_READ = (
 )
 
 _AUDIT_CHILD = r"""
-import importlib.util, json, os, sys
+import importlib.util, json, os, stat, subprocess, sys
 script, mode, root = sys.argv[1:4]
 spec = importlib.util.spec_from_file_location("kiosk_inventory", script)
 module = importlib.util.module_from_spec(spec)
@@ -603,7 +603,13 @@ def hook(event, args):
     if not recording[0]:
         return
     if event == "open":
-        path, _, flags = args
+        path, mode, flags = args
+        # Popen wraps the write end of its empty stdin pipe as a binary stream.
+        if (isinstance(path, int) and mode == "w"
+                and sys._getframe(1).f_code is subprocess.Popen.__init__.__code__
+                and stat.S_ISFIFO(os.fstat(path).st_mode)):
+            events.append(["stdin_pipe", path, flags])
+            return
         events.append([event, os.fsdecode(path) if isinstance(path, (str, bytes)) else repr(path),
                        flags if isinstance(flags, int) else -1])
     elif event == "subprocess.Popen":
@@ -613,7 +619,11 @@ def hook(event, args):
     elif not event.startswith(("object.", "sys.", "code.", "import", "compile", "exec")):
         events.append([event, repr(args)[:200], 0])
 
-if mode == "fake":
+if mode == "pipes":
+    sys.addaudithook(hook)
+    subprocess.run([sys.executable, "-ISB", "-c", "pass"], input=b"", check=True)
+    report = {"eligible": False}
+elif mode == "fake":
     def show(unit, properties, timeout):
         if unit == "switch_ui_app.service":
             return ("LoadState=loaded\nMainPID=700\n"
@@ -661,11 +671,16 @@ def _audit(mode: str, root: Path | str) -> list[list[Any]]:
 
 def _check_read_only(events: list[list[Any]], root: str) -> list[str]:
     opened: list[str] = []
+    pending_stdin = False
     for event, target, detail in events:
         if event == "open":
             assert detail != -1 and detail & _WRITE_FLAGS == 0, (target, detail)
             opened.append(target)
+        elif event == "stdin_pipe":
+            assert not pending_stdin
+            pending_stdin = True
         elif event == "subprocess.Popen":
+            pending_stdin = False
             assert target in ("/usr/bin/systemctl", "/bin/systemctl"), target
             assert detail[1:4] == ["show", "--no-pager", detail[3]], detail
             assert detail[3].startswith("--property=")
@@ -673,12 +688,29 @@ def _check_read_only(events: list[list[Any]], root: str) -> list[str]:
             assert not target.startswith(root.rstrip("/") + "/dev"), target
         else:
             assert not event.startswith(_FORBIDDEN_EVENTS), (event, target)
+    assert not pending_stdin
     for path in opened:
         relative = path[len(root.rstrip("/")) :] if path.startswith(root) else path
         assert not relative.startswith("/dev"), path
         for fragment in _NEVER_READ:
             assert fragment not in relative, path
     return opened
+
+
+def test_audit_distinguishes_empty_stdin_pipe_from_file_writes() -> None:
+    events = _audit("pipes", "/")
+    pipes = [event for event in events if event[0] == "stdin_pipe"]
+    assert len(pipes) == 1
+    show = [
+        "subprocess.Popen",
+        "/bin/systemctl",
+        ["systemctl", "show", "--no-pager", "--property=MainPID"],
+    ]
+    assert _check_read_only([*pipes, show], "/") == []
+    with pytest.raises(AssertionError):
+        _check_read_only([*pipes, show, ["open", "4", os.O_WRONLY]], "/")
+    with pytest.raises(AssertionError):
+        _check_read_only([*pipes, show, ["open", "/tmp/output", os.O_RDWR]], "/")
 
 
 def test_audit_fake_tree_reads_only_proc_and_sys(tmp_path: Path) -> None:
