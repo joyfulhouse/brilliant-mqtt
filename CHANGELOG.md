@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Include the repository's MIT license alongside `manifest.json` in the HACS ZIP.
+
 ## [0.18.0] - 2026-12-13
 
 Integration and panel agent 0.18.0 use ordinal 15. Voice remains 0.1.1.
