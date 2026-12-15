@@ -26,6 +26,7 @@ from .provisioning_journal import (
 )
 from .release_identity import ReleaseIdentity
 from .shell import PanelProcess, PanelShell, RunResult, _ShellOperations
+from .soak_rollover import SoakRollover
 
 
 class UpdateIntent:
@@ -44,6 +45,8 @@ class UpdateIntent:
         self.hass = hass
         self.authorize = authorize
         self.candidate = candidate
+        self.allow_rollover = False
+        self.soak: RetainedRollback | None = None
         self.audit = uuid4()
         self.request = uuid4().hex
         self.probe: dict[str, ReleaseIdentity | None] | None = None
@@ -116,6 +119,7 @@ class AuthorizedShell:
     def __init__(self, shell: PanelShell, intent: UpdateIntent, path: str) -> None:
         self._shell = shell
         self._intent = intent
+        self.rollover: SoakRollover | None = None
         self._revoked = False
         self._unknown_dispatch = False
         self._path = path

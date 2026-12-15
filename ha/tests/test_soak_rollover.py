@@ -1,0 +1,225 @@
+"""A second versioned entity install can retire only the first healthy soak."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from dataclasses import replace
+
+import pytest
+
+from custom_components.brilliant_mqtt.shell import PanelProcess, RunResult
+from tests.fakes import FakePanelProcess
+from tests.test_canary_rollback import durable_store as durable_store
+from tests.test_intermittent_update import _Run
+from tests.test_intermittent_update import run as run
+from tests.test_manager import _availability_message
+from tests.test_panel_ops import _snapshot_responses
+
+
+@pytest.fixture
+async def soak(run: _Run, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[list[str]]:
+    from custom_components.brilliant_mqtt.manager import PanelManager
+
+    await run.update()
+    old = run.manager
+    await old.async_shutdown()
+    run.manager = PanelManager(run.hass, old.store, old.fleet, run.lock)
+    monkeypatch.setattr(run.manager, "_shell", run.shell)
+    (first,) = await run.journal.async_retained_records()
+    panel = run.panel
+    manager = run.manager
+    deployment = first.record.transaction_id.hex
+    panel.responses.update(
+        _snapshot_responses(
+            layout="legacy_fixed",
+            target=None,
+            env=f"BRILLIANT_DEPLOYMENT_ID={deployment}\n".encode(),
+            version=b"0.11.0",
+            wifi_unit=None,
+            bus_unit=None,
+            wifi_state=(False, False),
+            bus_state=(False, False),
+        )
+    )
+    monkeypatch.setattr(manager, "_broker_available", lambda: True)
+    await manager._on_availability(replace(_availability_message("online"), retain=True))
+    await manager._on_meta(
+        replace(
+            _availability_message(
+                json.dumps({"agent_version": "0.11.0", "deployment_id": deployment})
+            ),
+            retain=True,
+        )
+    )
+    (run.payload / "VERSION").write_text("0.12.0")
+    (run.payload / "RELEASE_ORDINAL").write_text("2\n")
+    (run.payload / "app/brilliant_mqtt/new.py").write_text("# new version\n")
+    actions: list[str] = []
+    start = panel.start
+    execute = panel.run
+
+    async def observe(command: str) -> PanelProcess:
+        if "BRILLIANT_BASELINE_INVENTORY" in command:
+            expected = "'identifier': 'dddddddddddddddddddddddddddddddd'" in command
+            actions.append("named" if expected else "empty")
+            if "inventory" in panel.faults:
+                return FakePanelProcess(RunResult(0, "ambiguous\n", ""))
+            assert expected == panel.baseline_retained
+            return FakePanelProcess(RunResult(0, "ready\n", ""))
+        if "BRILLIANT_BASELINE_ACTION" in command:
+            if "'finalize')" in command:
+                assert "'dddddddddddddddddddddddddddddddd'" in command
+                row = await run.journal.async_retained(first.record.transaction_id)
+                assert row == replace(first, state="finalizing")
+                actions.append("finalize")
+                if "finalize" in panel.faults:
+                    return FakePanelProcess(RunResult(1, "", ""))
+                panel.baseline_retained = False
+            if "'verify')" in command:
+                actions.append("verify")
+                if "verify" in panel.faults:
+                    return FakePanelProcess(RunResult(1, "", ""))
+        if "BRILLIANT_BASELINE_CAPTURE" in command:
+            actions.append("capture")
+        return await start(command)
+
+    async def probe(command: str) -> RunResult:
+        if "BRILLIANT_SOAK_PROOF" in command:
+            actions.append("proof")
+            if "admission" in panel.faults:
+                bridge = panel.release_identities["bridge"]
+                assert bridge is not None
+                bridge["digest"] = "a" * 64
+            if actions.count("proof") == 2:
+                if "owner_lost" in panel.faults:
+                    manager._shutting_down = True
+                if "process_changed" in panel.faults:
+                    return RunResult(0, "a" * 36 + ":234:567\n", "")
+                if "candidate_changed" in panel.faults:
+                    (run.payload / "VERSION").write_text("0.13.0")
+            if "post_proof" in panel.faults and "empty" in actions:
+                return RunResult(1, "", "")
+            return RunResult(0, "" if "process" in panel.faults else "a" * 36 + ":123:456\n", "")
+        return await execute(command)
+
+    monkeypatch.setattr(panel, "start", observe)
+    monkeypatch.setattr(panel, "run", probe)
+    yield actions
+
+
+async def test_rollover_after_ha_restart(
+    run: _Run, soak: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from custom_components.brilliant_mqtt.update import AgentUpdate
+
+    entity = AgentUpdate(run.manager, "0.12.0")
+    monkeypatch.setattr(entity, "async_write_ha_state", lambda: None)
+    await entity.async_install(version=None, backup=False)
+    assert soak.count("proof") == 3
+    assert soak[soak.index("finalize") - 1] == "proof"
+    assert soak.count("finalize") == 1
+    assert (
+        soak.index("verify") < soak.index("finalize") < soak.index("empty") < soak.index("capture")
+    )
+    assert "proof" in soak[soak.index("empty") : soak.index("capture")]
+    (row,) = await run.journal.async_retained_records()
+    assert row.state == "soak" and row.record.staged_version == "0.12.0"
+    assert row.record.transaction_id == run.panel.transactions[1]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "unversioned",
+        "same",
+        "downgrade",
+        "override",
+        "pilot",
+        "offline",
+        "stale",
+        "degraded",
+        "wrong_meta",
+        "broker",
+        "duplicate",
+        "restored",
+        "ordinal",
+        "version",
+        "deployment",
+        "process",
+        "verify",
+        "admission",
+        "inventory",
+        "stopped",
+        "owner_lost",
+        "process_changed",
+        "candidate_changed",
+    ],
+)
+async def test_refuses_uncertain_rollover(
+    run: _Run, soak: list[str], fault: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.brilliant_mqtt.incumbent_health import PILOT_ENV
+    from tests.test_manager import _fleet_panel_manager
+
+    target: str | None = "0.12.0"
+    override = None
+    panel = run.panel
+    manager = run.manager
+    bridge = panel.release_identities["bridge"]
+    assert bridge is not None
+    (row,) = await run.journal.async_retained_records()
+    if fault == "unversioned":
+        target = None
+    elif fault in {"same", "downgrade"}:
+        target = "0.11.0" if fault == "same" else "0.10.0"
+        (run.payload / "VERSION").write_text(target)
+    elif fault == "override":
+        override = {"transaction": "0" * 32}
+    elif fault == "pilot":
+        monkeypatch.setenv(PILOT_ENV, row.record.panel_request.fingerprint)
+    elif fault == "offline":
+        await manager._on_availability(_availability_message("offline"))
+    elif fault == "stale":
+        manager._meta_seen = 0
+    elif fault in {"degraded", "wrong_meta"}:
+        assert manager.meta
+        manager.meta["degraded" if fault == "degraded" else "deployment_id"] = "wrong"
+    elif fault == "broker":
+        monkeypatch.setattr(manager, "_broker_available", lambda: None)
+    elif fault == "duplicate":
+        _, duplicate = _fleet_panel_manager(run.hass)
+        await duplicate.async_shutdown()
+    elif fault == "restored":
+        await run.journal.async_retained_state(row.record.transaction_id, "restore_requested")
+        await run.journal.async_retained_state(row.record.transaction_id, "restored")
+    elif fault == "ordinal":
+        bridge["release_ordinal"] = 2
+    elif fault == "version":
+        bridge["version"] = "0.10.9"
+    elif fault == "deployment":
+        bridge["deployment_id"] = "f" * 32
+    elif fault == "stopped":
+        panel.responses.update(_snapshot_responses(bridge_state=(True, False)))
+    else:
+        panel.faults.add(fault)
+    expected = await run.journal.async_retained_records()
+    with pytest.raises(HomeAssistantError):
+        await manager.async_update_agent(requested_version=target, release_override=override)
+    assert await run.journal.async_retained_records() == expected
+    assert "finalize" not in soak and "capture" not in soak
+    assert panel.captures == 1 and panel.baseline_retained
+
+
+@pytest.mark.parametrize("fault", ["finalize", "post_proof"])
+async def test_stop_after_retirement_decision(run: _Run, soak: list[str], fault: str) -> None:
+    from homeassistant.exceptions import HomeAssistantError
+
+    run.panel.faults.add(fault)
+    with pytest.raises(HomeAssistantError):
+        await run.manager.async_update_agent(requested_version="0.12.0")
+    assert soak.count("finalize") == 1 and "capture" not in soak
+    rows = await run.journal.async_retained_records()
+    assert [row.state for row in rows] == (["finalizing"] if fault == "finalize" else [])
