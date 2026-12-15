@@ -1043,8 +1043,10 @@ class _UploadFile:
     async def chmod(self, mode: int) -> None:
         self.owner.modes[self.path] = mode
 
-    async def write(self, data: bytes) -> int:
+    async def write(self, data: bytes, offset: int | None = None) -> int:
         assert asyncio.get_running_loop() is self.owner.loop
+        if offset is not None:
+            assert offset == len(self.owner.files[self.path])
         self.owner.files.setdefault(self.path, bytearray()).extend(data)
         self.owner.chunks.append(len(data))
         return len(data)
@@ -1123,7 +1125,7 @@ async def test_staging_progress_counts_acknowledged_batches_only(
     shell = AsyncsshShell("panel.local", "pw", _REAL_ED25519_PUB)
     await shell.connect()
     reports: list[tuple[int, int]] = []
-    size = 256 * 1024
+    size = 32 * 1024
     archive = b"a" * (size + 17)
     shell.track_upload("/archive", lambda sent, total: reports.append((sent, total)))
     await shell.put_bytes(b"not measured", "/other", 0o600)
@@ -1133,10 +1135,10 @@ async def test_staging_progress_counts_acknowledged_batches_only(
     reports.clear()
     original = _UploadFile.write
 
-    async def lose_connection(handle: _UploadFile, data: bytes) -> int:
+    async def lose_connection(handle: _UploadFile, data: bytes, offset: int | None = None) -> int:
         if len(data) < size:
             raise ConnectionResetError
-        return await original(handle, data)
+        return await original(handle, data, offset)
 
     monkeypatch.setattr(_UploadFile, "write", lose_connection)
     with pytest.raises(ConnectionResetError):

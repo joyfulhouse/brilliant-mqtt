@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Resume interrupted bridge uploads from the verified byte offset during
+  the same update. Home Assistant shows confirmed bytes, and the panel
+  verifies the entire archive before extraction.
+
 ### Fixed
 
 - A newer panel update now verifies and records the replacement backup before

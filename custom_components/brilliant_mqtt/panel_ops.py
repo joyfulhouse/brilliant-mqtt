@@ -3492,7 +3492,9 @@ async def deploy_payload(shell: PanelShell, local_payload_dir: str, version: str
     archive = await loop.run_in_executor(None, _build_payload_archive, local_payload_dir)
     await _checked(shell, f"rm -rf {_STAGING_DIR} {_STAGING_TARBALL}")
     await shell.put_bytes(archive, _STAGING_TARBALL, 0o600)
-    await _checked(shell, _extract_payload_command())
+    result = await shell.run(_extract_payload_command(archive))
+    if result.exit_status != 0 or result.interrupted:
+        raise PanelOpError(f"staging_archive_invalid: extraction exited {result.exit_status}")
     await _revalidate_release(shell, admission, local_payload_dir)
     incumbent = admission.incumbent["bridge"]
     selected = incumbent is None or incumbent.layout == "legacy_fixed"
@@ -3536,14 +3538,67 @@ def _normalize_payload_member(member: tarfile.TarInfo) -> tarfile.TarInfo:
     return member
 
 
-def _extract_payload_command() -> str:
-    return " && ".join(
-        [
-            f"mkdir -p {_STAGING_DIR}",
-            f"tar xzf {_STAGING_TARBALL} -C {_STAGING_DIR}",
-            f"rm -f {_STAGING_TARBALL}",
-        ]
-    )
+def _archive_check(size: int, digest: str | None = None) -> str:
+    """Hash the private staging file in place. Only extraction requires a full match."""
+    return f"""\
+{_PANEL_PYTHON} -I -S -B - <<'BRILLIANT_ARCHIVE_CHECK'
+import hashlib, os, stat, subprocess
+path = {_STAGING_TARBALL!r}
+expected = {digest!r}
+limit = {size}
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+except FileNotFoundError:
+    if expected is not None:
+        raise SystemExit(1)
+    print("missing")
+    raise SystemExit(0)
+with os.fdopen(fd, "rb") as stream:
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+        raise SystemExit(1)
+    checksum = hashlib.sha256()
+    if info.st_size <= limit:
+        remaining = info.st_size
+        while remaining:
+            chunk = stream.read(min(remaining, 65536))
+            if not chunk:
+                raise SystemExit(1)
+            checksum.update(chunk)
+            remaining -= len(chunk)
+        if stream.read(1):
+            raise SystemExit(1)
+    if expected is None:
+        print(info.st_size, checksum.hexdigest())
+    else:
+        if info.st_size != limit or checksum.hexdigest() != expected:
+            raise SystemExit(1)
+        os.mkdir({_STAGING_DIR!r}, 0o755)
+        os.lseek(fd, 0, os.SEEK_SET)
+        subprocess.run(["tar", "xzf", "-", "-C", {_STAGING_DIR!r}], stdin=stream, check=True)
+        os.unlink(path)
+BRILLIANT_ARCHIVE_CHECK"""
+
+
+async def archive_prefix(shell: PanelShell, archive: bytes) -> tuple[int | None, int]:
+    """Return observed size and verified resume offset for this exact archive."""
+    result = await shell.run(_archive_check(len(archive)))
+    if result.exit_status != 0 or result.interrupted or result.stderr:
+        raise PanelOpError("staging_archive_invalid")
+    if result.stdout == "missing\n":
+        return None, 0
+    match = re.fullmatch(r"([0-9]{1,19}) ([0-9a-f]{64})\n", result.stdout)
+    if match is None:
+        raise PanelOpError("staging_archive_invalid")
+    size = int(match[1])
+    if size > len(archive) or hashlib.sha256(memoryview(archive)[:size]).hexdigest() != match[2]:
+        return size, 0
+    return size, size
+
+
+def _extract_payload_command(archive: bytes) -> str:
+    return _archive_check(len(archive), hashlib.sha256(archive).hexdigest())
 
 
 def _bridge_publish_command(source: str, candidate: ReleaseIdentity, *, selected: bool) -> str:

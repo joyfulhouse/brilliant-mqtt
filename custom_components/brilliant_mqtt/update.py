@@ -226,7 +226,7 @@ class AgentUpdate(BrilliantPanelEntity, UpdateEntity):
             and total > 0
         ):
             details.update(bytes_sent=sent, bytes_total=total)
-            label += f". {sent:,} of {total:,} bytes sent"
+            label += f". {sent:,} of {total:,} bytes confirmed"
         delay = status.get("retry_in_seconds")
         next_attempt = status.get("next_attempt")
         if type(next_attempt) is int and isinstance(delay, (float, int)) and math.isfinite(delay):

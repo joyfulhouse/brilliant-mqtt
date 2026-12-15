@@ -372,9 +372,18 @@ class AuthorizedShell:
         try:
             self._authorize()
             try:
-                await self._shell.put_bytes(archive, panel_ops._STAGING_TARBALL, 0o600)
+                if isinstance(self._shell, _ShellOperations):
+                    await self._check_replay()
+                    # A dropped read-only probe may retry without declaring an
+                    # unknown publication. The adapter still owns the same fence.
+                    observed, offset = await panel_ops.archive_prefix(self._shell, archive)
+                    await self._shell.put_archive(
+                        archive, panel_ops._STAGING_TARBALL, observed, offset
+                    )
+                else:
+                    await self._shell.put_bytes(archive, panel_ops._STAGING_TARBALL, 0o600)
             except (OSError, asyncssh.Error) as error:
-                # Only the unselected staging archive is safe to overwrite.
+                # Only the unselected staging archive is safe to retry.
                 return error
             await self._check_replay()
             return None
