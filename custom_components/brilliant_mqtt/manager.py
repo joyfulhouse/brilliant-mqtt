@@ -120,6 +120,8 @@ from .shell import (
     _LegacyAsyncsshShell,
     _ShellOperations,
 )
+from .soak_rollover import SoakRetained as _SoakRetained
+from .soak_rollover import SoakRollover, bind_soak
 from .update_intent import AuthorizedShell, UpdateIntent
 from .voice_payload import VoicePayloadError, async_fetch_voice_payload
 
@@ -215,6 +217,10 @@ _RETAINED_LEDGER_PROBLEM = (
     "check /var/brilliant-mqtt/state/owned-topics.json and panel storage"
 )
 _SAFE_PANEL_OP_DETAILS = {
+    "soak_retired_install_aborted": (
+        "soak_retired_install_aborted: the old rollback was finalized. "
+        "Check current panel health before retrying the update"
+    ),
     "snapshot_probe_failed": (
         "snapshot_probe_failed: wait for restarting panel services to settle, "
         "check connectivity, and retry"
@@ -294,10 +300,6 @@ _SAFE_PANEL_OP_DETAILS["provisioning_recovery_required"] = (
     "provisioning_recovery_required: an interrupted provisioning transaction "
     "must be recovered first; check diagnostics and see docs/canary-rollback.md"
 )
-
-
-class _SoakRetained(PanelOpError):
-    """A normal rollback hold blocks an update but is not a panel health fault."""
 
 
 class _HostKeyChanged(Exception):
@@ -545,6 +547,8 @@ class PanelManager:
         self._broker_available = broker_available
         self.availability: str | None = None  # None until the retained LWT arrives
         self.meta: dict[str, Any] | None = None
+        self._meta_seen: float | None = None
+        self._online_seen: float | None = None
         self.problem = False
         self.problem_reason: str | None = None
         self.legacy_mirror_problem: str | None = None
@@ -849,7 +853,9 @@ class PanelManager:
                     if attempt > 1 and _connect_retry_clock() >= connect_deadline:
                         raise _PanelConnectFailed(failure, attempt - 1)
                     self.update_status = {"stage": "connect", "attempt": attempt}
-                    await self._async_require_update_slot()
+                    await self._async_require_update_slot(intent)
+                    if intent.soak is not None:
+                        trace.allow_repin = False
                     await intent.checkpoint(
                         "connect",
                         attempt=attempt,
@@ -1318,6 +1324,9 @@ class PanelManager:
             # Any decodable LWT/availability publish is the bridge (or its broker
             # session) showing signs of life; undecodable bytes prove nothing.
             self._recovery_activity = True
+        self._online_seen = time.monotonic() if payload == AVAILABILITY_ONLINE else None
+        if self._online_seen is None:
+            self._meta_seen = None
         self.availability = payload
         if payload == AVAILABILITY_ONLINE:
             self._cancel("_grace_cancel")
@@ -1921,7 +1930,25 @@ class PanelManager:
                 code = "canary_operation_failed"
             raise HomeAssistantError(f"{code}: see docs/canary-rollback.md") from None
 
-    async def _async_require_update_slot(self) -> None:
+    def _healthy_soak(self, version: str, deployment: str) -> bool:
+        # Both topics are republished at resync (default 300s). A recent retained
+        # delivery is useful after HA restart only alongside live process proof.
+        now = time.monotonic()
+        return (
+            self._broker_available() is True
+            and self.availability == AVAILABILITY_ONLINE
+            and not self.problem
+            and self._online_seen is not None
+            and 0 <= now - self._online_seen <= 360
+            and self._meta_seen is not None
+            and 0 <= now - self._meta_seen <= 360
+            and self.meta is not None
+            and self.meta.get("agent_version") == version
+            and self.meta.get("deployment_id") == deployment
+            and "degraded" not in self.meta
+        )
+
+    async def _async_require_update_slot(self, intent: UpdateIntent | None = None) -> None:
         """Protect recovery evidence before replacing an intent or enrolling a release."""
         journal = ProvisioningJournal(self.hass)
         pin = self.store.data.get(DATA_SSH_HOST_KEY)
@@ -1942,8 +1969,14 @@ class PanelManager:
                     and request.slug == self.panel
                     and request.fingerprint == self.store.data.get(CONF_IDENTITY_FINGERPRINT)
                 ):
+                    if intent is not None and intent.allow_rollover:
+                        bind_soak(self, matches[0], intent)
+                        if intent.data["stage"] != "queued" and intent.soak != matches[0]:
+                            raise _SoakRetained("baseline_retained_finalize_first")
+                        intent.soak = matches[0]
+                        return
                     raise _SoakRetained("baseline_retained_finalize_first")
-            if matches:
+            if matches or (intent is not None and intent.soak is not None):
                 raise PanelOpError("baseline_retained_finalize_first")
         except ProvisioningJournalError:
             raise PanelOpError("baseline_read_failed") from None
@@ -2192,6 +2225,9 @@ class PanelManager:
                 audit if isinstance(audit, str) else None,
                 authorize,
             )
+            intent.allow_rollover = (
+                requested_version is not None and override is None and pilot is None
+            )
             # The stack owns the fleet SSH lock from the successful connect onward; a
             # transient connect failure is retried before anything is mutated, with
             # progress held at the pre-connect stage while waiting.
@@ -2234,7 +2270,13 @@ class PanelManager:
                     _p(25)
                     self.update_status["stage"] = "admission"
                     await intent.checkpoint("admission")
-                    await panel_ops.check_rollback_slot(shell)
+                    if intent.soak is None:
+                        await panel_ops.check_rollback_slot(shell)
+                    else:
+                        await self._async_require_plugin_handback()
+                        shell.rollover = await SoakRollover.prepare(
+                            self, intent, shell, intent.soak, shell.verify_update
+                        )
                     await intent.check_candidate(str(_payload_dir()))
                     retirement_result: bool | None = None
                     async with panel_ops.release_transaction(
@@ -2940,6 +2982,7 @@ class PanelManager:
         if self._shutting_down:
             return  # defense-in-depth: don't spawn a staged-copy task on a dead entry
         self._recovery_activity = True
+        self._meta_seen = None
         try:
             meta = json.loads(decode_mqtt_payload(msg.payload))
         except (TypeError, ValueError):
@@ -2948,6 +2991,7 @@ class PanelManager:
         if not isinstance(meta, dict):
             _LOGGER.warning("%s: discarded invalid bridge meta payload", self.panel)
             return
+        self._meta_seen = time.monotonic()
         self.meta = meta
         if meta.get("degraded") == _RETAINED_LEDGER_DEGRADED:
             # The agent republishes this retained marker on each failed session.
