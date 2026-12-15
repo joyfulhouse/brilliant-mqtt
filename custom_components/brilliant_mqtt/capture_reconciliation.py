@@ -75,6 +75,11 @@ _PRIOR_CANDIDATE = {
     "wifi_watchdog": "7146c9c81da9c75159be4b1d65edf65c493a2a0a0e5bb919631c04bd86b45e3a",
     "bus_watchdog": "11675050dbfe4beb2835f0a7d93e7557da40cdd245b7391d160636a662f9c73a",
 }
+_CANDIDATE_0180 = {
+    "bridge": "2ff2bd22249b15def0012ed9982c6cb6b338c3bf2001feb82883acdccb897963",
+    "wifi_watchdog": "7146c9c81da9c75159be4b1d65edf65c493a2a0a0e5bb919631c04bd86b45e3a",
+    "bus_watchdog": "31cad07d8207c9daa7d43412ade6d42da06c4c4224233c34a05aea0a3e67e044",
+}
 
 
 class _Refusal(Exception):
@@ -158,9 +163,9 @@ def _intent(
 ) -> str:
     """Allow only an absent file or the exact expired, pre-publication request.
 
-    The candidate must be the original v0.17.2/14 attempt or this build's own
-    bundled release. A refused update on this build rewrites the same checkpoint
-    before admission, so rejecting it would leave no supported path forward.
+    A refused update rewrites the checkpoint before admission. Keep the
+    exact released candidates across HA upgrades without accepting a mix
+    of components from different releases.
     """
     path = storage / ("brilliant_mqtt.update." + hashlib.sha256(owner.encode()).hexdigest())
     raw = _private_read(path, 16384)
@@ -206,7 +211,11 @@ def _intent(
         name: ReleaseIdentity("0.17.2", 14, expected, None, "candidate")
         for name, expected in _PRIOR_CANDIDATE.items()
     }
-    if candidate not in (prior, dict(bundled)):
+    previous = {
+        name: ReleaseIdentity("0.18.0", 15, expected, None, "candidate")
+        for name, expected in _CANDIDATE_0180.items()
+    }
+    if candidate not in (prior, previous, dict(bundled)):
         raise ValueError
     return str(data["audit"])
 

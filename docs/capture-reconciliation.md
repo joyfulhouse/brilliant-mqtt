@@ -51,8 +51,9 @@ with responses enabled; do not use a script, automation, area or device target.
 
 An absent target update intent requires **omitting** `intent_sha256`. The only
 exception is the exact private, expired `connect` or pre-publication `admission`
-checkpoint for this owner, panel and components. Its candidate must be either
-the official `v0.17.2` candidate (ordinal 14, all three code digests) or exactly
+checkpoint for this owner, panel and components. Its candidate must match
+all three official component identities for `v0.17.2` (ordinal 14),
+`v0.18.0` (ordinal 15), or exactly
 the release bundled with the running integration. Pressing Update on the
 affected panel after installing this build stops at admission with
 `baseline_admission_occupied` and rewrites the checkpoint with that bundled

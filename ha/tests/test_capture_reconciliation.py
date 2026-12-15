@@ -268,6 +268,28 @@ async def test_expired_exact_request_does_not_need_current_ha_payload(case: _Cas
     assert case.shell.steps.count("isolate") == 1
 
 
+async def test_refused_0180_admission_survives_ha_upgrade(case: _Case) -> None:
+    digests = {
+        **_TAG_DIGESTS,
+        "bridge": "2ff2bd22249b15def0012ed9982c6cb6b338c3bf2001feb82883acdccb897963",
+        "bus_watchdog": "31cad07d8207c9daa7d43412ade6d42da06c4c4224233c34a05aea0a3e67e044",
+    }
+    candidate = {
+        name: ReleaseIdentity("0.18.0", 15, digest, None, "candidate").as_dict()
+        for name, digest in digests.items()
+    }
+    for name in candidate:
+        mixed = {**candidate, name: {**candidate[name], "digest": "f" * 64}}
+        await asyncio.to_thread(case.intent, stage="admission", candidate=mixed)
+        with pytest.raises(HomeAssistantError, match="capture_intent_conflict"):
+            await case.call()
+    case.pin.assert_not_awaited()
+    path = await asyncio.to_thread(case.intent, stage="admission", candidate=candidate)
+    before = await asyncio.to_thread(path.read_bytes)
+    assert await case.isolate() == {"status": "isolated", "capture_id": "1" * 32}
+    assert await asyncio.to_thread(path.read_bytes) == before
+
+
 async def test_refused_update_on_this_build_does_not_wedge_reconciliation(
     case: _Case,
 ) -> None:
