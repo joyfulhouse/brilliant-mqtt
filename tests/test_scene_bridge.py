@@ -2569,12 +2569,9 @@ async def test_replacement_bridge_state_io_queues_behind_abandoned_old_writer(
         replacement_was_queued = not replacement_start.done()
     finally:
         release.set()
-    await asyncio.wait_for(replacement_start, timeout=0.2)
-    for _ in range(200):
-        if old_write_finished.is_set():
-            break
-        await asyncio.sleep(0.001)
-
+    # Both fsyncs can outlast a short scheduling window on a busy runner.
+    await asyncio.wait_for(replacement_start, timeout=5)
+    assert old_write_finished.is_set()
     assert replacement_was_queued is True
     assert ("load", 100) in observations
     assert json.loads(path.read_text())["watermarks"][_PANEL]["all_off"]["executed_at_ms"] == 200
