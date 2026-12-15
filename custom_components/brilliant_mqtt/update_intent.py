@@ -342,7 +342,8 @@ class AuthorizedShell:
         await self._check_replay()
         try:
             await self._shell.commit_bridge_configs(unit, env)
-        except BaseException:
+        except BaseException as error:
+            self._lost_transport |= isinstance(error, (ConnectionError, asyncssh.ConnectionLost))
             self._unknown_dispatch = True
             raise
         self._authorize()

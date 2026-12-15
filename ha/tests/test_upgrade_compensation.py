@@ -10,6 +10,8 @@ import asyncssh
 import pytest
 from homeassistant.exceptions import HomeAssistantError
 
+from custom_components.brilliant_mqtt import panel_ops
+from custom_components.brilliant_mqtt.const import PANEL_ENV_FILE, PANEL_UNIT_FILE
 from custom_components.brilliant_mqtt.mutation_fence import PanelWriterError
 from custom_components.brilliant_mqtt.provisioning_journal import ProvisioningPhase
 from custom_components.brilliant_mqtt.shell import PanelProcess, RunResult, _ShellOperations
@@ -97,15 +99,27 @@ async def test_compensate_on_new_transport_only_after_writer_settles(
             assert recovery_commands == ["true"]
 
 
+@pytest.mark.parametrize("drop_config", [False, True])
 async def test_closed_transport_before_health_failure(
-    run: _Run, monkeypatch: pytest.MonkeyPatch
+    run: _Run, monkeypatch: pytest.MonkeyPatch, drop_config: bool
 ) -> None:
     """A lost connection may only be noticed after the last command succeeded."""
 
     class TransportPanel(_Panel, _ShellOperations):
-        pass
+        commits = 0
 
-    panel = run.panel = TransportPanel(run.hass)
+        async def commit_bridge_configs(self, unit: bytes, env: bytes) -> None:
+            self.commits += 1
+            assert unit and env
+            if drop_config:
+                raise asyncssh.ConnectionLost("lost config acknowledgement")
+            await self.put_bytes(unit, PANEL_UNIT_FILE, 0o644)
+            await self.put_bytes(env, PANEL_ENV_FILE, 0o600)
+            await self.put_bytes(unit, panel_ops._STAGED_UNIT, 0o644)
+            await self.put_bytes(env, panel_ops._STAGED_ENV, 0o600)
+
+    panel = TransportPanel(run.hass)
+    run.panel = panel
     monkeypatch.setattr(
         panel, "_conn", SimpleNamespace(is_closed=lambda: not panel.connected), raising=False
     )
@@ -119,5 +133,7 @@ async def test_closed_transport_before_health_failure(
 
     with pytest.raises(HomeAssistantError):
         await run.manager.async_update_agent(progress=drop)
+    assert panel.commits == 1
+    assert (95 in run.progress) is not drop_config
     assert panel.connect_count == 2
     assert panel.restores == 1 and await run.journal.async_load() is None
