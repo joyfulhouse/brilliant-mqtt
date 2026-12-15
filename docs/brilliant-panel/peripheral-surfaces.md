@@ -113,8 +113,9 @@ allows GENERIC_ON_OFF, LIGHT and ALWAYS_ON for switches. Its
 defaults to LIGHT with writable `on`, `dimmable=0` and an `intensity` value.
 The bridge honors the explicit dimming flag even when intensity is present.
 
-For #307, the five motion entities are consistent with an ALWAYS_ON mesh load.
-The report has no native capture establishing its type or writability.
+In #307, agent 0.17.2 reported the same diagnostic for all four motion-only
+switches. Each was type 46 (ALWAYS_ON) with `on: "missing"`, `dimmable: null`
+and `slider_target: "external"`. The switch itself advertises no on/off value.
 Mesh LIGHT (27), OUTLET (40), GENERIC_ON_OFF (45) and ALWAYS_ON (46) require
 their own externally settable `on` reading of `0` or `1` for primary control.
 Only LIGHT with writable `intensity` can expose brightness. A missing
@@ -141,12 +142,24 @@ has its own light or switch mapping, `unmapped_mesh` means it lacks one, and
 never creates an alias or forwards commands. No names, target IDs or slider
 blobs are included in the diagnostic.
 
-For #307, include the installed **panel agent** version as well as the HA
-integration version. `mesh_load` was added in agent 0.15.0; an older agent's
-missing diagnostic is not evidence that `on` is absent. A paired slider or
-power reading on another gang is not proof of a writable local load. If no
-primary appears after resync, the affected load's diagnostic and a reporter
-check of both wall-to-HA state and HA-to-load control are still needed.
+For `external` only, the agent checks the slider's primary device and peripheral
+IDs against the mesh leader's last accepted shared read (its own panel and
+the mesh). A panel-side change may take until the next read to appear.
+An exact match adds an `external_target` object such as
+`{"type": 46, "on": "missing"}` (synthetic example). The `on` categories are
+the same as above plus `writable` for an externally settable binary value.
+The value itself stays private. A null `external_target` means the target could
+not be matched in that read, for example when it belongs to a different panel.
+The agent makes no additional bus queries. Older agents such as 0.17.2 omit
+this field entirely.
+
+Even `writable` describes only the advertised variable. Neither that flag nor
+a gang's power reading establishes which load responds to wall use, whether
+the slider controls a group, or whether writes succeed. Wired ALWAYS_ON gangs
+remain monitoring-only. For #307, share only `mesh_load` and the installed
+**panel agent** and HA integration versions. If already known from ordinary
+use, mention whether a separate control tracks both on and off and whether
+Brilliant shows a single load, group/scene or unknown target.
 
 Mesh motion required special handling. The firmware's `movement_detected` latch did not behave as a useful live sensor in testing. The bridge derives motion from `motion_score`, gates it on `enable_motion_score`, and reconciles the desired reporting state.
 
