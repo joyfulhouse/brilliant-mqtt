@@ -271,6 +271,14 @@ async def test_quarantined_record_halts_outbox_without_churn_and_survives_restar
     await mqtt.inject(scene_command_topic(_PANEL), command)
     await _wait_for_bus_commands(bus, 1)
     await bus.emit(_execution("later", _NOW_MS + 90_000))
+
+    # The bounded bus callback can return before the state writer finishes.
+    def later_recorded() -> bool:
+        state = json.loads(harness.path.read_text())
+        return len(state["events"]) == 2 and f"scene:{_COMMAND_ID}" in state["results"]
+
+    await _until(later_recorded, "durable second event and scene result")
+    # Observe the full quiet window after the write has settled.
     await asyncio.sleep(0.05)
     assert _published(mqtt, scene_event_topic(_PANEL)) == []
     assert _published(mqtt, scene_result_topic(_COMMAND_ID)) == []
