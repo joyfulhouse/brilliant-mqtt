@@ -3072,11 +3072,15 @@ async def ensure_configs(shell: PanelShell, unit_content: str, env_content: str)
             await _write_identity_config(shell, path, env_content.encode(), 0o600)
         await _refresh_admitted_correlation(shell, admission, env_content)
         return
-    await _checked(shell, f"mkdir -p {PANEL_STAGED_DIR}")
-    await shell.put_bytes(unit_content.encode(), PANEL_UNIT_FILE, 0o644)
-    await shell.put_bytes(env_content.encode(), PANEL_ENV_FILE, 0o600)
-    await shell.put_bytes(unit_content.encode(), _STAGED_UNIT, 0o644)
-    await shell.put_bytes(env_content.encode(), _STAGED_ENV, 0o600)
+    from .update_intent import AuthorizedShell
+
+    unit, env = unit_content.encode(), env_content.encode()
+    if not isinstance(shell, AuthorizedShell) or not await shell.commit_bridge_configs(unit, env):
+        await _checked(shell, f"mkdir -p {PANEL_STAGED_DIR}")
+        await shell.put_bytes(unit, PANEL_UNIT_FILE, 0o644)
+        await shell.put_bytes(env, PANEL_ENV_FILE, 0o600)
+        await shell.put_bytes(unit, _STAGED_UNIT, 0o644)
+        await shell.put_bytes(env, _STAGED_ENV, 0o600)
     await _checked(shell, "systemctl daemon-reload")
     if "bridge" in admission.pending:
         await _complete_identity(shell, admission, "bridge")
