@@ -129,7 +129,7 @@ class TestReconnectFanout:
         adapter = RpcBusAdapter()
         calls: list[str] = []
 
-        async def fake_resubscribe() -> None:
+        async def fake_resubscribe(_deadline: float | None) -> None:
             calls.append("resubscribe")
 
         async def reconnect_cb() -> None:
@@ -145,7 +145,7 @@ class TestReconnectFanout:
         adapter = RpcBusAdapter()
         fired: list[str] = []
 
-        async def failing_resubscribe() -> None:
+        async def failing_resubscribe(_deadline: float | None) -> None:
             raise RuntimeError("bus says no")
 
         async def reconnect_cb() -> None:

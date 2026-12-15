@@ -146,7 +146,7 @@ async def test_push_during_resubscribe_does_not_overtake_adapter_generation() ->
     adapter, mqtt, bridge = await _adapter_bridge(observer)
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def resubscribe() -> None:
+    async def resubscribe(_deadline: float | None) -> None:
         entered.set()
         await release.wait()
 

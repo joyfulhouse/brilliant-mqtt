@@ -740,7 +740,7 @@ async def test_reconnect_during_resubscribe_invalidates_match(
     await _push_on(rig, "0")
     _set_on(rig, "1")
     gate = asyncio.Event()
-    monkeypatch.setattr(rig.adapter, "_resubscribe", gate.wait)
+    monkeypatch.setattr(rig.adapter, "_resubscribe", lambda deadline: gate.wait())
     rig.adapter.on_reconnect(rig.bridge.reconcile)
     rig.adapter._on_proc_reconnect()
     try:
