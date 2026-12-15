@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
 import io
@@ -147,6 +148,10 @@ class FakeShell:
         if not self.connected:
             raise RuntimeError("not connected — call connect() first")
 
+    @property
+    def bridge_publications(self) -> list[str]:
+        return [cmd for cmd in self.commands if "BRILLIANT_BRIDGE_PUBLISH" in cmd]
+
     async def run(self, command: str) -> RunResult:
         self._require_connected()
         if "BRILLIANT_BROKER_REACH" in command:
@@ -183,6 +188,22 @@ class FakeShell:
         self.commands.append(command)  # recorded even when it raises: proves it was attempted
         if command in self.run_errors:
             raise self.run_errors[command]
+        if "BRILLIANT_BRIDGE_PUBLISH" in command:
+            if command in self.responses:
+                return self.responses[command]
+            candidate = ast.literal_eval(command.rsplit("\ncandidate = ", 1)[1].splitlines()[0])
+            incumbent = self.release_identities["bridge"]
+            self._observe_payload_version(
+                "/var/brilliant-mqtt/VERSION", candidate["version"].encode()
+            )
+            identity = self._pending_identities["bridge"]
+            if identity["digest"] != candidate["digest"]:
+                return RunResult(1, "", "digest mismatch")
+            if incumbent is not None and incumbent["layout"] == "release_link":
+                return _OK
+            identity["deployment_id"] = incumbent["deployment_id"] if incumbent else None
+            identity["release_ordinal"] = candidate["release_ordinal"]
+            return RunResult(0, json.dumps(identity), "")
         default = _OK
         if command == (
             "systemctl show brilliant-mqtt --property=LoadState --property=ActiveState "
@@ -231,45 +252,7 @@ class FakeShell:
                 if correlated_identity is not None:
                     correlated_identity["deployment_id"] = deployment
         if remote_path.endswith("/VERSION"):
-            component = next(
-                (name for name in ("wifi_watchdog", "bus_watchdog") if f"/{name}/" in remote_path),
-                "bridge",
-            )
-            archive_path = (
-                "/var/brilliant-mqtt.staging.tar.gz"
-                if component == "bridge"
-                else f"/var/brilliant-mqtt/{component}.staging.tar.gz"
-            )
-            archives = [content for path, content, _mode in self.uploads if path == archive_path]
-            if archives:
-                entries: dict[str, str] = {}
-                with tarfile.open(fileobj=io.BytesIO(archives[-1]), mode="r:gz") as archive:
-                    for member in archive.getmembers():
-                        path = member.name.removeprefix("./")
-                        if (
-                            not member.isfile()
-                            or "__pycache__" in path
-                            or re.search(r"\.py[co]$", path)
-                        ):
-                            continue
-                        if component == "bridge" and not path.startswith(("app/", "vendor/")):
-                            continue
-                        source = archive.extractfile(member)
-                        assert source is not None
-                        logical = path if component == "bridge" else f"{component}/{path}"
-                        entries[logical] = hashlib.sha256(source.read()).hexdigest()
-                wire = "".join(f"{path}\t{entries[path]}\n" for path in sorted(entries))
-                identity: dict[str, object] = {
-                    "version": data.decode(),
-                    "release_ordinal": None,
-                    "digest": hashlib.sha256(wire.encode()).hexdigest(),
-                    "deployment_id": None,
-                    "layout": "legacy_fixed",
-                }
-                self._pending_identities[component] = identity
-                incumbent = self.release_identities[component]
-                if incumbent is None or incumbent["layout"] == "legacy_fixed":
-                    self.release_identities[component] = identity
+            self._observe_payload_version(remote_path, data)
         for component, identity in self._pending_identities.items():
             service = (
                 "brilliant-mqtt"
@@ -277,6 +260,47 @@ class FakeShell:
                 else "brilliant-" + component.replace("_", "-")
             )
             if remote_path == f"/etc/systemd/system/{service}.service":
+                self.release_identities[component] = identity
+
+    def _observe_payload_version(self, remote_path: str, data: bytes) -> None:
+        component = next(
+            (name for name in ("wifi_watchdog", "bus_watchdog") if f"/{name}/" in remote_path),
+            "bridge",
+        )
+        archive_path = (
+            "/var/brilliant-mqtt.staging.tar.gz"
+            if component == "bridge"
+            else f"/var/brilliant-mqtt/{component}.staging.tar.gz"
+        )
+        archives = [content for path, content, _mode in self.uploads if path == archive_path]
+        if archives:
+            entries: dict[str, str] = {}
+            with tarfile.open(fileobj=io.BytesIO(archives[-1]), mode="r:gz") as archive:
+                for member in archive.getmembers():
+                    path = member.name.removeprefix("./")
+                    if (
+                        not member.isfile()
+                        or "__pycache__" in path
+                        or re.search(r"\.py[co]$", path)
+                    ):
+                        continue
+                    if component == "bridge" and not path.startswith(("app/", "vendor/")):
+                        continue
+                    source = archive.extractfile(member)
+                    assert source is not None
+                    logical = path if component == "bridge" else f"{component}/{path}"
+                    entries[logical] = hashlib.sha256(source.read()).hexdigest()
+            wire = "".join(f"{path}\t{entries[path]}\n" for path in sorted(entries))
+            identity: dict[str, object] = {
+                "version": data.decode(),
+                "release_ordinal": None,
+                "digest": hashlib.sha256(wire.encode()).hexdigest(),
+                "deployment_id": None,
+                "layout": "legacy_fixed",
+            }
+            self._pending_identities[component] = identity
+            incumbent = self.release_identities[component]
+            if incumbent is None or incumbent["layout"] == "legacy_fixed":
                 self.release_identities[component] = identity
 
     async def put_dir(self, local_dir: str, remote_dir: str) -> None:

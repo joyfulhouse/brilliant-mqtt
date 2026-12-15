@@ -274,7 +274,7 @@ async def test_service_measures_actual_rehearsal_before_update(
                 "rehearsal_ms": manager.update_status["rehearsal_ms"],
             }
             assert shell.commands.count("systemctl restart brilliant-mqtt") == 2
-            assert shell.commands.count(panel_ops._swap_command()) == 1
+            assert len(shell.bridge_publications) == 1
             assert len(await journal.async_retained_records()) == 1
         else:
             if outcome == "cancelled":
@@ -305,7 +305,7 @@ async def test_service_measures_actual_rehearsal_before_update(
             assert shell.commands.count("systemctl start brilliant-mqtt") == (
                 0 if outcome.startswith("snapshot_") else 1
             )
-            assert panel_ops._swap_command() not in shell.commands
+            assert not shell.bridge_publications
             assert not await journal.async_retained_records()
         assert manager.update_status["rehearsal_ms"] > 0
         assert _OFFICE_FINGERPRINT not in str(manager.update_status)

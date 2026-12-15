@@ -1886,7 +1886,7 @@ async def test_repair_deploys_payload_when_code_absent(
         await hass.async_block_till_done()
 
     _assert_payload_archive_uploaded(shell)
-    assert ("/var/brilliant-mqtt/VERSION", b"0.2.0", 0o644) in shell.uploads
+    assert len(shell.bridge_publications) == 1
     # The code is laid down (staging cleared first) before the unit is enabled.
     assert shell.commands.index(
         "rm -rf /var/brilliant-mqtt.staging /var/brilliant-mqtt.staging.tar.gz"
@@ -3219,10 +3219,11 @@ class _OrderedPayloadShell(FakeShell):
         del local_dir, remote_dir
         raise AssertionError("deploy_payload reached recursive SFTP upload")
 
-    async def put_bytes(self, data: bytes, remote_path: str, mode: int) -> None:
-        await super().put_bytes(data, remote_path, mode)
-        if remote_path == "/var/brilliant-mqtt/VERSION":
+    async def run(self, command: str) -> RunResult:
+        result = await super().run(command)
+        if "BRILLIANT_BRIDGE_PUBLISH" in command:
             self._timeline.append(f"{self._label}:deploy-complete")
+        return result
 
 
 async def test_concurrent_agent_updates_serialize_on_existing_fleet_lock(
