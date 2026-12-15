@@ -4854,7 +4854,11 @@ async def test_update_agent_skips_bus_watchdog_when_not_selected(
 ) -> None:
     shell = _bus_watchdog_shell("unit=1\nenabled=1\nactive=1\npayload=1\n0.1.0\n")
     await _update_with(hass, shell, {**ENTRY_DATA, CONF_COMPONENTS: {COMPONENT_BRIDGE: True}})
-    assert not any("bus-watchdog" in c or "bus_watchdog" in c for c in shell.commands)
+    # The bridge publisher embeds the shared manifest, which names every component.
+    (publish,) = shell.bridge_publications
+    operations = [c for c in shell.commands if c != publish]
+    operations.extend(path for path, _, _ in shell.uploads + shell.identity_uploads)
+    assert not any("bus-watchdog" in c or "bus_watchdog" in c for c in operations)
     assert not any("bus_watchdog" in local for (local, _remote) in shell.dir_uploads)
 
 
