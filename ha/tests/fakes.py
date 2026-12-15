@@ -195,6 +195,9 @@ class FakeShell:
 
     async def start(self, command: str) -> PanelProcess:
         self._require_connected()
+        if "BRILLIANT_BASELINE_INVENTORY" in command:
+            status = "occupied" if self.baseline_retained else "ready"
+            return FakePanelProcess(RunResult(0, status + "\n", ""))
         if "BRILLIANT_BASELINE_RETAINED" in command:
             return FakePanelProcess(RunResult(0, "1" if self.baseline_retained else "0", ""))
         if "BRILLIANT_BASELINE_ACTION" in command:

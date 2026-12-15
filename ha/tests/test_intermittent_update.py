@@ -313,8 +313,42 @@ async def test_lost_publication_reply_blocks_second_request(run: _Run, fault: st
     assert not await run.journal.async_retained_records()
     assert await run.journal.async_load() is None
     assert run.manager.update_status["error"] == (
-        "update_audit_uncertain" if fault == "audit" else "baseline_capture_interrupted"
+        "update_audit_uncertain" if fault == "audit" else "baseline_admission_occupied"
     )
+    if fault == "capture":
+        assert first["stage"] == "baseline"
+        assert run.manager.update_status["stage"] == "admission"
+        assert (await asyncio.to_thread(run.checkpoint))["stage"] == "admission"
+
+
+@pytest.mark.parametrize(
+    ("result", "code"),
+    [
+        (RunResult(0, "ambiguous\n", ""), "baseline_inventory_ambiguous"),
+        (RunResult(0, _PRIVATE, ""), "baseline_read_failed"),
+        (RunResult(0, "ready\n", _PRIVATE), "baseline_read_failed"),
+        (RunResult(0, "ready\n", "", interrupted=True), "baseline_read_failed"),
+        (RunResult(1, "ready\n", _PRIVATE), "baseline_read_failed"),
+    ],
+)
+async def test_admission_inventory_failure_never_captures(
+    run: _Run, monkeypatch: pytest.MonkeyPatch, result: RunResult, code: str
+) -> None:
+    async def inventory(command: str) -> PanelProcess:
+        assert "BRILLIANT_BASELINE_INVENTORY" in command
+        return FakePanelProcess(result)
+
+    monkeypatch.setattr(run.panel, "start", inventory)
+    with pytest.raises(HomeAssistantError) as raised:
+        await run.update()
+    checkpoint = await asyncio.to_thread(run.checkpoint)
+    assert run.manager.update_status["stage"] == checkpoint["stage"] == "admission"
+    assert run.manager.update_status["error"] == code
+    assert "admission before baseline capture" in str(raised.value.translation_placeholders)
+    assert _PRIVATE not in str(raised.value.translation_placeholders) + str(checkpoint)
+    assert "transaction" not in checkpoint and not run.panel.audits
+    assert not run.waits and not run.panel.uploads and not run.panel.captures
+    assert not await run.journal.async_retained_records() and not await run.journal.async_load()
 
 
 @pytest.mark.parametrize("fault", ["swap", "restart", "stale", "checkpoint"])

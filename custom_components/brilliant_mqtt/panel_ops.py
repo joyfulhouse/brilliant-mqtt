@@ -32,6 +32,7 @@ from uuid import RFC_4122, UUID, uuid4
 
 import asyncssh
 
+from . import rollback_inventory
 from .agent_payload import bundle_manifest
 from .certificates import MAX_CERTIFICATE_CHAIN_BYTES
 from .const import (
@@ -1764,6 +1765,29 @@ async def probe_broker_reachability(
     command = broker_reachability_command(host, port)
     result = await _provisioning_run(shell, command, "broker_reachability_failed")
     return interpret_broker_reachability(result.stdout)
+
+
+async def check_rollback_slot(shell: PanelShell, expected: RollbackBaseline | None = None) -> None:
+    """Prove an empty update slot or a single, exact capture before retirement."""
+    try:
+        source = await asyncio.to_thread(Path(rollback_inventory.__file__).read_text)
+        reference = expected.as_dict() if expected is not None else None
+        command = _identity_command(
+            source,
+            f"import signal\nsignal.alarm(60)\nprint(inventory({PANEL_VAR_DIR!r}, {reference!r}))",
+            "BRILLIANT_BASELINE_INVENTORY",
+        )
+        async with asyncio.timeout(75):
+            result = await _provisioning_run(shell, command, "baseline_read_failed")
+    except (OSError, PanelOpError):
+        raise PanelOpError("baseline_read_failed") from None
+    allowed = {"ready\n", "occupied\n", "ambiguous\n"}
+    if result.interrupted or result.stderr or result.stdout not in allowed:
+        raise PanelOpError("baseline_read_failed")
+    if result.stdout == "occupied\n" and expected is None:
+        raise PanelOpError("baseline_admission_occupied")
+    if result.stdout != "ready\n":
+        raise PanelOpError("baseline_inventory_ambiguous")
 
 
 async def baseline_retained(shell: PanelShell) -> bool:

@@ -7,6 +7,7 @@ import os
 import time
 from dataclasses import dataclass
 
+from . import phase_veto
 from .phase_record import (
     DEAD_WRITER_RETENTION_S,
     PhaseRecord,
@@ -32,6 +33,7 @@ class BusFailureObserver:
     _revoked: PhaseRecord | None = None
     _leased: tuple[PhaseRecord, tuple[int, int]] | None = None
     _storage_fence: _StorageFence | None = None
+    _vetoes: tuple[bytes, ...] = ()
 
 
 def _read_phase_record_and_lease(
@@ -138,8 +140,16 @@ def bus_failure_age(
         or sampled_at > record.bus_updated_at + DEAD_WRITER_RETENTION_S
     ):
         return None
-    elif not writable:
+    elif not writable or inode is None:
         return None
+    else:
+        attempt = phase_veto.token(path, record)
+        if observer is not None and attempt in observer._vetoes:
+            return None
+        if phase_veto.revoked(inode[0], attempt):
+            if observer is not None:
+                observer._vetoes = (attempt, *observer._vetoes[: phase_veto.LIMIT - 1])
+            return None
     return sampled_at - record.failure_started_at
 
 

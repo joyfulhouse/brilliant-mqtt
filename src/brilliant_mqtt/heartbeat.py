@@ -17,6 +17,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from . import phase_veto
+
 logger = logging.getLogger(__name__)
 
 _MIN_WRITE_INTERVAL_S = 10.0
@@ -181,11 +183,40 @@ def process_is_absent(pid: int) -> bool:
 
 
 def read_phase_record(path: str) -> PhaseRecord | None:
+    return _read_phase(path)[0]
+
+
+def _read_phase(path: str) -> tuple[PhaseRecord | None, int | None]:
     try:
         with open(path, encoding="utf-8") as stream:
-            return PhaseRecord.parse(stream.read())
+            record = PhaseRecord.parse(stream.read())
+            device = (
+                os.fstat(stream.fileno()).st_dev if record and record.pid != os.getpid() else None
+            )
+            return record, device
     except (OSError, UnicodeError):
-        return None
+        return None, None
+
+
+def _publish_veto(path: str, fd: int) -> bool:
+    """Never revoke a different writer's attempt, even on a replaced path."""
+    try:
+        marker = os.pread(fd, 512, 0)
+        record = PhaseRecord.parse(marker.decode())
+        if (
+            len(marker) == 512
+            or record is None
+            or record.phase != "bus"
+            or record.bus_read_succeeded is not False
+            or record.pid != os.getpid()
+            or record.boot_id != current_boot_id()
+            or record.process_generation != process_generation(record.pid)
+            or record.encode().encode() != marker
+        ):
+            return False
+        return phase_veto.publish(os.fstat(fd).st_dev, phase_veto.token(path, record))
+    except (OSError, UnicodeError):
+        return False
 
 
 def _revoke_phase_marker(path: str, fd: int) -> None:
@@ -201,6 +232,9 @@ def _revoke_phase_marker(path: str, fd: int) -> None:
             reason = "zero-byte write"
         except OSError as write_error:
             reason = str(write_error)
+        if _publish_veto(path, fd):
+            logger.warning("bus phase marker unchanged for %s; recorded tmpfs veto", path)
+            return
         logger.warning(
             "bus phase marker revocation refused for %s (truncate: %s, overwrite: %s); "
             "stale marker may remain after lease release",
@@ -280,6 +314,8 @@ def _rewrite_phase_lease(path: str, text: str) -> bool:
 def _inheritable_history(
     record: PhaseRecord | None,
     *,
+    path: str,
+    device: int | None,
     boot_id: str,
     pid: int,
     generation: str,
@@ -302,6 +338,8 @@ def _inheritable_history(
             return None
         return None if record.bus_read_succeeded else record
     if record.bus_read_succeeded or not process_is_absent(record.pid):
+        return None
+    if device is not None and phase_veto.revoked(device, phase_veto.token(path, record)):
         return None
     return record
 
@@ -441,7 +479,7 @@ def write_phase(
         and now - lease.last_success_write < _MIN_WRITE_INTERVAL_S
     ):
         return True
-    previous = read_phase_record(path)
+    previous, device = _read_phase(path)
     owned = _owned_phase_records.get(path) == previous
     _owned_phase_records.pop(path, None)
     try:
@@ -452,6 +490,8 @@ def write_phase(
             raise OSError("cannot establish boot/process generation")
         history = _inheritable_history(
             previous,
+            path=path,
+            device=device,
             boot_id=boot_id,
             pid=pid,
             generation=generation,

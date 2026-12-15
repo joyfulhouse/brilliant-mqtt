@@ -225,7 +225,15 @@ _SAFE_PANEL_OP_DETAILS = {
         "see docs/TROUBLESHOOTING.md"
     ),
     "baseline_capture_interrupted": (
-        "baseline_capture_interrupted: a rollback baseline may remain on the panel; "
+        "baseline_capture_interrupted: cleanup of this attempt's capture was not confirmed; "
+        "see docs/canary-rollback.md"
+    ),
+    "baseline_admission_occupied": (
+        "baseline_admission_occupied: admission found an existing panel capture before "
+        "starting a new one; preserve it and see docs/canary-rollback.md"
+    ),
+    "baseline_inventory_ambiguous": (
+        "baseline_inventory_ambiguous: unexpected rollback artifacts; preserve all evidence; "
         "see docs/canary-rollback.md"
     ),
     "mqtt_ca_promotion_failed": "mqtt_ca_promotion_failed",
@@ -2207,8 +2215,8 @@ class PanelManager:
                 try:
                     _p(25)
                     self.update_status["stage"] = "admission"
-                    if await panel_ops.baseline_retained(shell):
-                        raise PanelOpError("baseline_capture_interrupted")
+                    await intent.checkpoint("admission")
+                    await panel_ops.check_rollback_slot(shell)
                     await intent.check_candidate(str(_payload_dir()))
                     retirement_result: bool | None = None
                     async with panel_ops.release_transaction(
@@ -2300,12 +2308,12 @@ class PanelManager:
             self.update_status["error"] = (
                 code if code in _SAFE_PANEL_OP_DETAILS else "update_failed"
             )
-            summary = _safe_failure_summary(
-                "agent update blocked by retained rollback"
-                if isinstance(err, _SoakRetained)
-                else "agent update failed during deployment",
-                err,
-            )
+            context = "agent update failed during deployment"
+            if isinstance(err, _SoakRetained):
+                context = "agent update blocked by retained rollback"
+            elif self.update_status.get("stage") == "admission":
+                context = "agent update stopped during admission before baseline capture"
+            summary = _safe_failure_summary(context, err)
             if not self._shutting_down and not isinstance(err, _SoakRetained):
                 self._escalate(summary)
             raise self._translated_failure("update_failed", summary) from None

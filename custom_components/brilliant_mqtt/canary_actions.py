@@ -23,7 +23,7 @@ from .const import (
     DOMAIN,
 )
 from .entry_data import FleetPanelStore, PanelConfigStore
-from .panel_provisioner import PanelProvisioningError, _settle
+from .panel_provisioner import PanelProvisioningError, _settle, normalized_panel_host
 from .provisioning_journal import ProvisioningJournal, ProvisioningRecord, RetainedRollback
 from .shell import HostIdentity, PanelIdentityError
 
@@ -127,7 +127,7 @@ def async_defer_address_action(
         for entry, owner in matches
         if owner is not None and owner.data.get(CONF_HOST) != retained.record.panel_request.host
     ]
-    if not moved and not required:
+    if not moved and not required and retained.finalization_origin != "manual_address":
         return False
     entry, owner = moved[0] if moved else (matches[0] if len(matches) == 1 else (None, None))
     ir.async_create_issue(
@@ -176,10 +176,28 @@ async def async_run_canary(
     if operation not in {"rollback", "finalize"}:
         raise PanelProvisioningError("canary_action_unavailable")
     target = owner.data if owner is not None else store.data
-    if request.host != target.get(CONF_HOST):
+
+    def authorize_finalization() -> None:
+        if operation != "finalize":
+            return
+        addresses = {normalized_panel_host(request.host), normalized_panel_host(target[CONF_HOST])}
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            for candidate in entry.subentries.values() or (entry,):
+                if candidate is (owner.panel if owner else getattr(store, "entry", None)):
+                    continue
+                host = candidate.data.get(CONF_HOST)
+                if isinstance(host, str) and normalized_panel_host(host) in addresses:
+                    raise PanelProvisioningError("canary_owner_changed")
+
+    if request.host != target.get(CONF_HOST) or retained.finalization_origin == "manual_address":
         if owner is None:
             raise PanelProvisioningError("canary_owner_changed")
-        owner.check(retained)
+
+        def authorize_address() -> None:
+            owner.check(retained)
+            authorize_finalization()
+
+        authorize_address()
         async_defer_address_action(hass, retained, required=True)
         provisioner = _get_recovery_provisioner(
             hass, expected_identity=HostIdentity(request.public_key, request.fingerprint)
@@ -188,6 +206,7 @@ async def async_run_canary(
         async def clear_retired_issue() -> None:
             if await ProvisioningJournal(hass).async_retained(transaction) is None:
                 ir.async_delete_issue(hass, DOMAIN, address_issue_id(retained))
+                ir.async_delete_issue(hass, DOMAIN, f"canary_inventory_{transaction.hex}")
             elif operation == "finalize":
                 raise PanelProvisioningError("canary_record_changed")
 
@@ -198,7 +217,7 @@ async def async_run_canary(
                 retained,
                 owner.data[CONF_HOST],
                 owner.data[CONF_ROOT_PASSWORD],
-                lambda: owner.check(retained),
+                authorize_address,
             )
             completed = True
         finally:
@@ -225,8 +244,24 @@ async def async_run_canary(
             owner.check(retained)
         else:
             check()
+        authorize_finalization()
 
     if operation == "rollback":
         await provisioner.async_rollback(transaction, expected=retained, authorize=authorize)
     else:
-        await provisioner.async_finalize(transaction, expected=retained, authorize=authorize)
+        issue_id = f"canary_inventory_{transaction.hex}"
+        try:
+            await provisioner.async_finalize(transaction, expected=retained, authorize=authorize)
+        except PanelProvisioningError as error:
+            if error.code == "baseline_retirement_blocked":
+                ir.async_create_issue(
+                    hass,
+                    DOMAIN,
+                    issue_id,
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.ERROR,
+                    translation_key="canary_inventory",
+                    translation_placeholders={"panel": request.slug},
+                )
+            raise
+        ir.async_delete_issue(hass, DOMAIN, issue_id)

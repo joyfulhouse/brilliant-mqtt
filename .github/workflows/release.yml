@@ -35,7 +35,10 @@ jobs:
           test -z "$(git ls-files --others --exclude-standard -- custom_components/brilliant_mqtt/agent_payload)"
           test -z "$(git ls-files --others --ignored --exclude-standard -- custom_components/brilliant_mqtt/agent_payload)"
       - name: Build zip (manifest.json at the zip root, as HACS extracts it)
-        run: cd custom_components/brilliant_mqtt && zip -r ../../brilliant_mqtt.zip . -x "*/__pycache__/*" -x "__pycache__/*" -x "voice_payload/*"
+        run: |
+          (cd custom_components/brilliant_mqtt && zip -r ../../brilliant_mqtt.zip . -x "*/__pycache__/*" -x "__pycache__/*" -x "voice_payload/*")
+          zip brilliant_mqtt.zip LICENSE
+          unzip -p brilliant_mqtt.zip LICENSE | cmp - LICENSE
       - name: Build the voice payload (separate ~57 MB release asset; never in the HACS zip)
         run: ./scripts/build_voice_payload.sh
       - name: Build the separate offscreen client and review inventory

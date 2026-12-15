@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
@@ -30,7 +31,7 @@ PAYLOAD_WORKFLOWS = (
 )
 PAYLOAD_RELATIVE_PATH = Path("custom_components/brilliant_mqtt/agent_payload")
 PAYLOAD_VERSION_FILE = REPOSITORY_ROOT / PAYLOAD_RELATIVE_PATH / "VERSION"
-EXPECTED_PAYLOAD_VERSION = "0.17.2"
+EXPECTED_PAYLOAD_VERSION = "0.18.0"
 RELEASE_SERVICE_TEMPLATES = (
     "brilliant-mqtt-release.service",
     "brilliant-wifi-watchdog-release.service",
@@ -147,6 +148,34 @@ def test_release_guard_requires_matching_tag_integration_and_agent(
         text=True,
     )
     assert (result.returncode == 0) is accepted, result.stdout + result.stderr
+
+
+def test_hacs_zip_includes_repository_license_at_root(tmp_path: Path) -> None:
+    workflow = (REPOSITORY_ROOT / ".github/workflows/release.yml").read_text()
+    step = workflow.split("      - name: Build zip (", 1)[1].split("      - name:", 1)[0]
+    commands = step.split("        run: ", 1)[1].removeprefix("|")
+    notice = (REPOSITORY_ROOT / "LICENSE").read_bytes()
+    (tmp_path / "LICENSE").write_bytes(notice)
+    component = (tmp_path / PAYLOAD_RELATIVE_PATH).parent
+    for name in (
+        "manifest.json",
+        "agent_payload/VERSION",
+        "voice_payload/test",
+        "__pycache__/test",
+    ):
+        path = component / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture")
+
+    subprocess.run(["bash", "-euo", "pipefail", "-c", commands], cwd=tmp_path, check=True)
+
+    with ZipFile(tmp_path / "brilliant_mqtt.zip") as archive:
+        assert sorted(i.filename for i in archive.infolist() if not i.is_dir()) == [
+            "LICENSE",
+            "agent_payload/VERSION",
+            "manifest.json",
+        ]
+        assert archive.read("LICENSE") == notice
 
 
 def test_preflight_and_retained_topic_modules_are_packaged_byte_for_byte() -> None:
