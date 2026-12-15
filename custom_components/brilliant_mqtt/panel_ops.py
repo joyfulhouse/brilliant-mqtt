@@ -3464,8 +3464,8 @@ async def deploy_payload(shell: PanelShell, local_payload_dir: str, version: str
     *local_payload_dir* must contain app/ and vendor/ (built by
     scripts/build_payload.sh). An in-memory archive is uploaded and extracted into
     staging before the swap, briefly using space for the live tree, staging tree,
-    and tarball. The current app/vendor are moved aside (not rm) so a mid-swap mv
-    failure stays recoverable.
+    and tarball. The panel holds the old files in staging until publication
+    finishes. An unacknowledged dispatch still requires normal recovery.
     """
     admission = await _guard_release(shell, local_payload_dir=local_payload_dir)
     if not admission.changes["bridge"]:
@@ -3479,12 +3479,26 @@ async def deploy_payload(shell: PanelShell, local_payload_dir: str, version: str
     await shell.put_bytes(archive, _STAGING_TARBALL, 0o600)
     await _checked(shell, _extract_payload_command())
     await _revalidate_release(shell, admission, local_payload_dir)
-    await _checked(shell, _swap_command())
-    await shell.put_bytes(version.encode(), PANEL_VERSION_FILE, 0o644)
-    admission.pending.add("bridge")
     incumbent = admission.incumbent["bridge"]
-    if incumbent is None or incumbent.layout == "legacy_fixed":
-        await _complete_identity(shell, admission, "bridge")
+    selected = incumbent is None or incumbent.layout == "legacy_fixed"
+    candidate = admission.candidate["bridge"]
+    command = _bridge_publish_command(await _identity_source(), candidate, selected=selected)
+    result = await _provisioning_run(shell, command, "bridge_publication_failed")
+    if not selected:
+        # A release link still owns the unit until ensure_configs selects fixed code.
+        admission.pending.add("bridge")
+        return
+    try:
+        if len(result.stdout) > 16384:
+            raise ValueError
+        identity = ReleaseIdentity.from_dict(json.loads(result.stdout))
+        if identity != replace(
+            candidate, layout="legacy_fixed", deployment_id=identity.deployment_id
+        ):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise PanelOpError("release_identity_verification_failed") from None
+    admission.incumbent["bridge"] = identity
 
 
 def _build_payload_archive(local_payload_dir: str) -> bytes:
@@ -3517,24 +3531,63 @@ def _extract_payload_command() -> str:
     )
 
 
-def _swap_command() -> str:
-    """The move-aside swap. Old dirs go to *.bak before the new ones land; the
-    backups are removed only once both new moves succeed, so any single failed
-    mv leaves a restorable .bak rather than an app-less panel.
-    """
-    return " && ".join(
-        [
-            f"mkdir -p {PANEL_VAR_DIR}",
-            f"rm -rf {PANEL_VAR_DIR}/app.bak {PANEL_VAR_DIR}/vendor.bak",
-            f"{{ [ -e {PANEL_VAR_DIR}/app ] && "
-            f"mv {PANEL_VAR_DIR}/app {PANEL_VAR_DIR}/app.bak; true; }}",
-            f"{{ [ -e {PANEL_VAR_DIR}/vendor ] && "
-            f"mv {PANEL_VAR_DIR}/vendor {PANEL_VAR_DIR}/vendor.bak; true; }}",
-            f"mv {_STAGING_DIR}/app {PANEL_VAR_DIR}/app",
-            f"mv {_STAGING_DIR}/vendor {PANEL_VAR_DIR}/vendor",
-            f"rm -rf {PANEL_VAR_DIR}/app.bak {PANEL_VAR_DIR}/vendor.bak {_STAGING_DIR}",
-        ]
-    )
+def _bridge_publish_command(source: str, candidate: ReleaseIdentity, *, selected: bool) -> str:
+    """Keep the swap, VERSION and verified authority under one writer generation."""
+    action = f"""
+root = Path({PANEL_VAR_DIR!r})
+stage = Path({_STAGING_DIR!r})
+candidate = {candidate.as_dict()!r}
+selected = {selected!r}
+if code_digest(stage, "bridge") != candidate["digest"]:
+    raise ManifestError("staged bridge changed")
+if release_ordinal(stage) != candidate["release_ordinal"]:
+    raise ManifestError("staged ordinal changed")
+if (stage / "VERSION").read_text().strip() != candidate["version"]:
+    raise ManifestError("staged version changed")
+
+root.mkdir(parents=True, exist_ok=True)
+backup = Path(tempfile.mkdtemp(prefix=".previous-", dir=stage))
+version = backup / "new-version"
+with version.open("x") as stream:
+    stream.write(candidate["version"])
+    stream.flush()
+    os.fchmod(stream.fileno(), 0o644)
+    os.fsync(stream.fileno())
+previous = private_record(root, "bridge")
+moves = []
+def move(source, destination):
+    os.replace(source, destination)
+    moves.append((source, destination))
+
+try:
+    for name in ("app", "vendor", "VERSION"):
+        live = root / name
+        if os.path.lexists(live):
+            move(live, backup / name)
+        move(version if name == "VERSION" else stage / name, live)
+    _sync_directory(root)
+    if selected:
+        # Never enroll the intermediate, unknown-ordinal identity.
+        identity = installed_identities(root, enroll=False)["bridge"]
+        if (identity is None or identity["layout"] != "legacy_fixed"
+                or identity["version"] != candidate["version"]
+                or identity["digest"] != candidate["digest"]):
+            raise ManifestError("selected bridge changed")
+        identity["release_ordinal"] = candidate["release_ordinal"]
+        private_record(root, "bridge", identity)
+except Exception:
+    # A failed directory sync can follow a successful record replacement.
+    # Only undo known moves while the previous authority is still present.
+    if private_record(root, "bridge") == previous:
+        for source, destination in reversed(moves):
+            os.replace(destination, source)
+        _sync_directory(root)
+    raise
+if selected:
+    print(json.dumps(identity))
+shutil.rmtree(stage)
+"""
+    return _identity_command(source, action, "BRILLIANT_BRIDGE_PUBLISH")
 
 
 def _slider_state_directory(environment: str) -> str | None:

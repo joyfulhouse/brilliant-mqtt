@@ -121,7 +121,7 @@ def _retain(monkeypatch: pytest.MonkeyPatch, shell: FakeShell, retained: str) ->
 
 def _code_writes(shell: FakeShell) -> list[str]:
     swaps = {
-        panel_ops._swap_command(),
+        *shell.bridge_publications,
         panel_ops._watchdog_swap_command(),
         panel_ops._bus_watchdog_swap_command(),
     }
@@ -211,7 +211,7 @@ async def test_codeless_repair_still_bootstraps_without_baseline(
     await _repair(manager, shell, trigger)
 
     assert manager.problem_reason is None
-    assert panel_ops._swap_command() in shell.commands
+    assert shell.bridge_publications
     assert "systemctl enable --now brilliant-mqtt" in shell.commands
     await manager.async_shutdown()
 

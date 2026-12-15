@@ -93,7 +93,7 @@ class _Panel(FakeShell):
                 raise asyncssh.ConnectionLost(_PRIVATE)
         if command == _RESTART and "restart" in self.faults:
             raise TimeoutError(_PRIVATE)
-        if command == panel_ops._swap_command() and "swap" in self.faults:
+        if "BRILLIANT_BRIDGE_PUBLISH" in command and "swap" in self.faults:
             raise asyncssh.ConnectionLost(_PRIVATE)
         if command == _WATCHDOG_RESTART:
             if "watchdog_restart" in self.faults:
@@ -285,13 +285,13 @@ async def test_one_budget_across_connect_layout_and_archive(run: _Run, stop: str
         ]
         assert len(archives) == 2 and archives[0] == archives[1]
         assert run.panel.connect_count == 2
-        assert run.panel.commands.count(panel_ops._swap_command()) == 1
+        assert len(run.panel.bridge_publications) == 1
         assert run.panel.commands.count(_RESTART) == run.progress.count(100) == 1
         assert run.verified[0].deployment_id == stored["transaction"]
         assert stored["stage"] == "complete" and row.state == "soak"
     else:
         assert run.panel.connect_count == 1 and len(run.panel.transactions) == 1
-        assert panel_ops._swap_command() not in run.panel.commands
+        assert not run.panel.bridge_publications
         assert _RESTART not in run.panel.commands and 100 not in run.progress
         assert run.panel.restores == 1 and row.state == "restored"
 
@@ -359,7 +359,7 @@ async def test_post_write_fault_never_reapplies_candidate(run: _Run, fault: str)
             await run.update()
     assert _PRIVATE not in str(raised.value.translation_placeholders)
     assert _PRIVATE not in str(run.manager.update_status) + str(run.manager.problem_reason)
-    assert run.panel.commands.count(panel_ops._swap_command()) == 1
+    assert len(run.panel.bridge_publications) == 1
     assert run.panel.commands.count(_RESTART) == int(fault != "swap")
     assert run.panel.captures == run.panel.restores == 1
     assert run.panel.release_identities["bridge"] == _INCUMBENT.as_dict()
@@ -479,7 +479,7 @@ async def test_unload_after_activation_restores_original_files_on_restart(
         assert (shell.panel / "VERSION").read_text().strip() == "0.10.2"
         assert (shell.panel / "vendor/original.py").read_text() == "original = True\n"
         assert artifact.read_bytes() == manifest
-        assert shell.commands.count(panel_ops._swap_command()) == 1
+        assert len(shell.bridge_publications) == 1
         assert shell.commands.count(_RESTART) == 1
         assert not manager._ssh_lock.locked() and not shell.connected
 

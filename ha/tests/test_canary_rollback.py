@@ -2975,12 +2975,12 @@ async def test_only_initial_snapshot_timing_failure_can_retry(
             await manager.async_update_agent()
             retained = await journal.async_retained_records()
             assert len(retained) == 1 and retained[0].state == "soak"
-            assert shell.commands.count(panel_ops._swap_command()) == 1
+            assert len(shell.bridge_publications) == 1
         else:
             with pytest.raises(asyncio.CancelledError if fault == "cancel" else HomeAssistantError):
                 await manager.async_update_agent()
             assert not await journal.async_retained_records()
-            assert panel_ops._swap_command() not in shell.commands
+            assert not shell.bridge_publications
             assert probes == (2 if fault in {"twice", "late", "unstable"} else 1)
             # Retry verification keeps its own typed failure, not a generic probe code.
             assert manager.update_status["error"] == {
@@ -3137,7 +3137,7 @@ async def test_interrupted_archive_recovery(
             }
             assert shell.connect_count == (2 if reconnected else 1)
             assert len(transfers) == (2 if fault == "twice" else 1)
-            assert panel_ops._swap_command() not in shell.commands
+            assert not shell.bridge_publications
             assert 100 not in progress
             retained = await ProvisioningJournal(hass).async_retained_records()
             assert len(retained) == 1 and retained[0].state != "soak"
@@ -3161,7 +3161,7 @@ async def test_interrupted_archive_recovery(
         assert shell.connect_count == 2
         assert len(waits) == 1
         assert len(transfers) == 2 and transfers[0] == transfers[1]
-        assert shell.commands.count(panel_ops._swap_command()) == 1
+        assert len(shell.bridge_publications) == 1
         if fault == "pilot":
             assert shell.commands.count("systemctl restart brilliant-mqtt") == 2
         assert progress.count(100) == 1

@@ -538,7 +538,7 @@ async def test_override_executes_update_and_auto_repair_cannot_reuse_it(
             async with panel_ops.release_transaction(shell, str(payload_dir), panel="office"):
                 pytest.fail("unapproved downgrade")
         await manager.async_update_agent(release_override=blocked.value.override)
-        assert panel_ops._swap_command() in shell.commands
+        assert shell.bridge_publications
         assert shell.release_identities["bridge"] is not None
         assert shell.release_identities["bridge"]["release_ordinal"] == 1
         assert shell.identity_uploads[0][0].startswith("/var/brilliant-mqtt/.release-override-")
@@ -564,7 +564,7 @@ async def test_shared_swap_revalidates_incumbent_after_upload(payload_dir: Path)
     await shell.connect()
     with pytest.raises(panel_ops.PanelOpError, match="release_identity_changed"):
         await panel_ops.deploy_payload(shell, str(payload_dir), "0.2.0")
-    assert panel_ops._swap_command() not in shell.commands
+    assert not shell.bridge_publications
 
 
 async def test_known_newer_ordinal_allows_same_version_update_without_override(

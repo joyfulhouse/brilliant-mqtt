@@ -1335,26 +1335,6 @@ async def test_reboot_rejects_failed_command(status: int) -> None:
         await panel_ops.reboot(shell)
 
 
-# Move-aside swap: stage fully, set old app/vendor aside, move new in, drop the
-# backups. Recoverable if any single mv fails mid-way. Spelled out literally
-# (not derived from the impl's path constants) so the assertion is independent;
-# the long segments use adjacent-string concatenation to stay under 100 cols.
-_EXPECTED_SWAP = " && ".join(
-    [
-        "mkdir -p /var/brilliant-mqtt",
-        "rm -rf /var/brilliant-mqtt/app.bak /var/brilliant-mqtt/vendor.bak",
-        "{ [ -e /var/brilliant-mqtt/app ] && "
-        "mv /var/brilliant-mqtt/app /var/brilliant-mqtt/app.bak; true; }",
-        "{ [ -e /var/brilliant-mqtt/vendor ] && "
-        "mv /var/brilliant-mqtt/vendor /var/brilliant-mqtt/vendor.bak; true; }",
-        "mv /var/brilliant-mqtt.staging/app /var/brilliant-mqtt/app",
-        "mv /var/brilliant-mqtt.staging/vendor /var/brilliant-mqtt/vendor",
-        "rm -rf /var/brilliant-mqtt/app.bak /var/brilliant-mqtt/vendor.bak "
-        "/var/brilliant-mqtt.staging",
-    ]
-)
-
-
 async def test_deploy_payload_builds_archive_off_loop_then_extracts_and_swaps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1405,8 +1385,8 @@ async def test_deploy_payload_builds_archive_off_loop_then_extracts_and_swaps(
         "tar xzf /var/brilliant-mqtt.staging.tar.gz -C /var/brilliant-mqtt.staging && "
         "rm -f /var/brilliant-mqtt.staging.tar.gz"
     )
-    assert _EXPECTED_SWAP in shell.commands
-    assert ("/var/brilliant-mqtt/VERSION", b"9.9.9", 0o644) in shell.uploads
+    assert len(shell.bridge_publications) == 1
+    assert len(shell.uploads) == 1
 
 
 def test_build_payload_archive_rejects_special_members(tmp_path: Path) -> None:
@@ -1437,7 +1417,7 @@ async def test_deploy_payload_failed_extraction_recovers_on_retry(tmp_path: Path
         await panel_ops.deploy_payload(shell, str(payload), version="9.9.9")
 
     assert shell.commands == [cleanup_command, extract_command]
-    assert _EXPECTED_SWAP not in shell.commands
+    assert not shell.bridge_publications
     assert all(path != "/var/brilliant-mqtt/VERSION" for path, _, _ in shell.uploads)
 
     shell.responses[extract_command] = RunResult(0, "", "")
@@ -1448,20 +1428,25 @@ async def test_deploy_payload_failed_extraction_recovers_on_retry(tmp_path: Path
         extract_command,
         cleanup_command,
         extract_command,
-        _EXPECTED_SWAP,
+        *shell.bridge_publications,
     ]
-    assert ("/var/brilliant-mqtt/VERSION", b"9.9.9", 0o644) in shell.uploads
+    assert len(shell.bridge_publications) == 1
 
 
 async def test_deploy_payload_raises_and_skips_version_when_swap_fails(tmp_path: Path) -> None:
-    # The swap goes through _checked: a non-zero swap aborts before VERSION lands,
-    # so a panel that failed to swap is never stamped with the new version.
     payload = tmp_path / "payload"
     (payload / "app").mkdir(parents=True)
     (payload / "vendor").mkdir()
     (payload / "VERSION").write_text("9.9.9")
-    shell = await _connected(FakeShell(responses={_EXPECTED_SWAP: RunResult(1, "", "mv failed\n")}))
-    with pytest.raises(panel_ops.PanelOpError, match="exited 1"):
+
+    class RefusePublication(FakeShell):
+        async def run(self, command: str) -> RunResult:
+            if "BRILLIANT_BRIDGE_PUBLISH" in command:
+                return RunResult(1, "", "private failure detail")
+            return await super().run(command)
+
+    shell = await _connected(RefusePublication())
+    with pytest.raises(panel_ops.PanelOpError, match="^bridge_publication_failed$"):
         await panel_ops.deploy_payload(shell, str(payload), version="9.9.9")
     assert all(path != "/var/brilliant-mqtt/VERSION" for path, _, _ in shell.uploads)
 
