@@ -510,8 +510,8 @@ transient failures before authentication or during that probe can back off.
 
 Admission, baseline rehearsal and the original upload all count toward the
 300 seconds. For example, 120 seconds of preparation followed by a 120-second
-upload timeout leaves 60 seconds for backoff, reconnect, verification and one
-replay of the bridge staging archive. The deadline limits retries only. It
+upload timeout leaves 60 seconds for backoff, reconnect, verification and
+up to two resends of the bridge staging archive. The deadline limits retries only. It
 does not interrupt normal deployment or rollback. The retry requires the same pinned writer,
 armed baseline, active journal, incumbent identities and exact candidate.
 It resends the same archive before the swap. It never repeats admission,

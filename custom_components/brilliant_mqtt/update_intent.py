@@ -304,11 +304,17 @@ class AuthorizedShell:
         await self._intent.verify_checkpoint()
         await self._check_records(self._active)
 
-    async def replay_archive(self, archive: bytes) -> None:
+    async def replay_archive(self, archive: bytes) -> Exception | None:
         self._replaying = True
         try:
-            await self.put_bytes(archive, panel_ops._STAGING_TARBALL, 0o600)
+            self._authorize()
+            try:
+                await self._shell.put_bytes(archive, panel_ops._STAGING_TARBALL, 0o600)
+            except (OSError, asyncssh.Error) as error:
+                # Only the unselected staging archive is safe to overwrite.
+                return error
             await self._check_replay()
+            return None
         finally:
             self._replaying = False
 
