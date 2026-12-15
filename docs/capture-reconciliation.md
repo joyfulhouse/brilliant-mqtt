@@ -43,6 +43,11 @@ with responses enabled; do not use a script, automation, area or device target.
    unresolved recovery or address change is allowed. Unrelated retained rows must
    be clean, independently owned soaks with no overlapping evidence. The action
    does not contact other panels or qualify their physical health.
+   An active rollback Repair blocks the action even if dismissed. HA can
+   retain inactive metadata for a nonpersistent rollback Repair after restart.
+   Only that history with a canonical transaction ID is excluded from the
+   Repair check. All journal, identity and storage checks still apply. An
+   inactive Repair alone cannot establish that a failed operation settled.
 
 An absent target update intent requires **omitting** `intent_sha256`. The only
 exception is the exact private, expired `connect` or pre-publication `admission`
