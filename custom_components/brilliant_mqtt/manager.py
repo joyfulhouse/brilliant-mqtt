@@ -148,8 +148,9 @@ _SHELL_CLOSE_TIMEOUT_SECONDS = 5.0
 # One retry budget starts at first fleet SSH lock acquisition (#219). Connect
 # and identity probes have a shorter limit. Baseline rehearsal and the original
 # 120 s upload count against the overall deadline, leaving only the remainder
-# for one fenced replay, including backoff, reconnect and verification.
+# for fenced staging retries, including backoff, reconnect and verification.
 _UPDATE_RETRY_DEADLINE_S = 300.0
+_ARCHIVE_MAX_RETRIES = 2
 _CONNECT_RETRY_MAX_ATTEMPTS = 5
 _CONNECT_RETRY_BASE_DELAY_S = 5.0
 _CONNECT_RETRY_MAX_DELAY_S = 30.0
@@ -2013,7 +2014,24 @@ class PanelManager:
         error: Exception,
         archive: bytes,
     ) -> None:
-        """Retry only the immutable staging tarball, once, inside the original update."""
+        """Repeat only a failed staging upload, within the original update budget."""
+        for _ in range(_ARCHIVE_MAX_RETRIES):
+            failure = await self._async_resend_archive(intent, shell, raw, error, archive)
+            if failure is None:
+                self.update_status.pop("error", None)
+                return
+            error = failure
+        raise error
+
+    async def _async_resend_archive(
+        self,
+        intent: UpdateIntent,
+        shell: AuthorizedShell,
+        raw: PanelShell,
+        error: Exception,
+        archive: bytes,
+    ) -> Exception | None:
+        """Return only an upload failure. A failed reconnect or proof ends the retry."""
         intent.authorize()
         reason = _classify_transient_connect_failure(error)
         if isinstance(error, (asyncssh.SFTPConnectionLost, asyncssh.SFTPNoConnection)):
@@ -2058,8 +2076,7 @@ class PanelManager:
             await shell.reconnect_for_transfer(pin)
             if _connect_retry_clock() >= intent.deadline:
                 raise TimeoutError
-            await shell.replay_archive(archive)
-            self.update_status.pop("error", None)
+            return await shell.replay_archive(archive)
 
     async def async_update_agent(
         self,
