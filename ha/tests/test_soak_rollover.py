@@ -224,8 +224,39 @@ async def test_refuses_uncertain_rollover(
     with pytest.raises(HomeAssistantError):
         await manager.async_update_agent(requested_version=target, release_override=override)
     assert await run.journal.async_retained_records() == expected
+    if fault in {"broker", "offline"}:
+        assert manager.update_status["error"] == "baseline_offline"
+    if fault in {"stale", "degraded", "wrong_meta"}:
+        assert manager.update_status["error"] == "baseline_health_unconfirmed"
     assert "finalize" not in soak and "capture" not in soak
     assert panel.captures == 1 and panel.baseline_retained
+
+
+async def test_lost_mqtt_during_connect_backoff_preserves_rollback(
+    run: _Run, soak: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.brilliant_mqtt import manager
+
+    async def disconnect(seconds: float) -> None:
+        await run.backoff(seconds)
+        await run.manager._on_availability(_availability_message("offline"))
+
+    monkeypatch.setattr(manager, "_connect_retry_sleep", disconnect)
+    run.initial_failures = 1
+    retained = await run.journal.async_retained_records()
+    with pytest.raises(HomeAssistantError) as error:
+        await run.manager.async_update_agent(requested_version="0.12.0")
+    assert run.waits == [("connect", 5.0)]
+    assert run.manager.update_status["error"] == "baseline_offline"
+    assert "finalize" not in str(error.value)
+    assert run.manager.update_connect_retry is None
+    assert (await asyncio.to_thread(run.checkpoint))["attempt"] == 1
+    assert await run.journal.async_retained_records() == retained
+    assert not soak and run.panel.baseline_retained and run.panel.captures == 1
 
 
 @pytest.mark.parametrize("fault", ["finalize", "post_proof"])

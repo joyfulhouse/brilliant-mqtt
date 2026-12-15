@@ -24,6 +24,7 @@ PARALLEL_UPDATES = 0
 _QUEUE = f"{DOMAIN}_update_queue"
 _LOGGER = logging.getLogger(__name__)
 _SAMPLE_SECONDS = 0.5
+_ELAPSED_INTERVAL = 15
 _STAGES = {
     "queued": "Waiting for panel access",
     "connect": "Connecting to the panel",
@@ -37,6 +38,10 @@ _STAGES = {
     "noop": "Already up to date",
 }
 _ACTIONS = {
+    "baseline_offline": "Check panel connectivity and MQTT. Retry once the panel is online.",
+    "baseline_health_unconfirmed": (
+        "Check panel health and wait for fresh matching version and deployment reports."
+    ),
     "baseline_retained_finalize_first": "Review the retained rollback before another update.",
     "baseline_admission_occupied": "Preserve the existing backup and review rollback recovery.",
     "baseline_inventory_ambiguous": "Preserve all backups and review rollback recovery.",
@@ -107,6 +112,8 @@ class AgentUpdate(BrilliantPanelEntity, UpdateEntity):
         self._timer: asyncio.TimerHandle | None = None
         self._retry: tuple[str, int, float] | None = None
         self._retry_at = 0.0
+        self._stage: str | None = None
+        self._stage_started = 0.0
 
     @property
     def installed_version(self) -> str | None:
@@ -196,6 +203,16 @@ class AgentUpdate(BrilliantPanelEntity, UpdateEntity):
             self._display(message, None, **details)
             return
 
+        now = self._manager.hass.loop.time()
+        if self._stage != stage:
+            self._stage = stage
+            self._stage_started = now
+        elapsed = int(now - self._stage_started)
+        # Keep long, quiet stages visible without writing a new state on each tick.
+        if elapsed >= _ELAPSED_INTERVAL:
+            elapsed -= elapsed % _ELAPSED_INTERVAL
+            details["stage_elapsed_seconds"] = elapsed
+            label += f" ({elapsed} s elapsed)"
         attempt = status.get("attempt", 0)
         if type(attempt) is int and 1 <= attempt <= manager._CONNECT_RETRY_MAX_ATTEMPTS:
             details["attempt"] = attempt
@@ -236,6 +253,7 @@ class AgentUpdate(BrilliantPanelEntity, UpdateEntity):
         queue: list[AgentUpdate] = panel.hass.data.setdefault(_QUEUE, [])
         self._turn = asyncio.Event()
         self._retry = None
+        self._stage = None
         queue.append(self)
         pct = 0
         started = False
