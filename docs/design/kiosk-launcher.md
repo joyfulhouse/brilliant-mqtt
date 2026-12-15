@@ -2,8 +2,8 @@
 
 **Offline only.** This supplies the packaging boundary and supervision model
 for [the kiosk lifecycle](kiosk_lifecycle.md), not a deployable firmware
-profile. The only enabled operation in either executable is `qualify` on
-synthetic or sanitized JSON from stdin. `probe`, all mailbox operations,
+profile. The only enabled operations in either executable are `qualify` and
+`qualify-inventory` on synthetic or sanitized JSON from stdin. `probe`, all mailbox operations,
 `serve` and `watch` refuse before touching any recovery path. There is no
 environment override, plugin-selected module, firmware grant or installer.
 
@@ -20,6 +20,7 @@ done
 uv run --offline --frozen pytest tests/test_kiosk_launcher.py tests/test_kiosk_helper.py tests/test_payload_parity.py
 uv run --offline --frozen pytest tests/test_kiosk_office_display.py
 uv run --offline --frozen pytest tests/test_kiosk_rescue_proof.py
+uv run --offline --frozen pytest tests/test_kiosk_inventory.py
 ```
 
 The builder takes only a new output directory. Fixed source inventories and
@@ -49,6 +50,91 @@ observed restarts. The example normalizes 3 seconds to 3000000 microseconds
 and each one-minute start, stop and watchdog timeout to 60000000 microseconds.
 An exact match still returns `eligible=false`. It proves neither stable UI
 readiness nor safe suppression, respawn behavior or a working rescue path.
+
+## Local read-only inventory
+
+`scripts/brilliant-panel/kiosk_inventory.py` is a standalone, stdlib-only
+Python 3.10 source. It produces the local observation that `qualify-inventory`
+compares. A trusted operator runs it on the panel with the source on stdin
+and no other input.
+
+```sh
+/usr/bin/python3.10 -ISB - --local-inventory < scripts/brilliant-panel/kiosk_inventory.py > inventory.json
+```
+
+It refuses any other argument list and any interpreter without `-I`, `-S` and
+`-B`. There is no installer, root override, environment override, network use
+or path argument. It is not bundled in the bridge payload or either sealed
+image. Running it changes nothing on the panel. Run it as root so that no
+`/proc` or sysfs fact is withheld by permissions. Anything it cannot read is
+reported as `permission_denied` rather than guessed.
+
+### What it reads
+
+- `systemctl show` with a fixed property allowlist for `switch_ui_app.service`,
+  `message_bus.service`, every `brilliant-*` unit in `deploy/` and both kiosk
+  units. Each call gets an empty stdin pipe, a fixed environment and a five
+  second timeout inside a thirty second budget. A timeout, non-zero exit or
+  missing `systemctl` is recorded as an explicit unknown, never as an absent
+  unit. Only `LoadState=not-found` reports absence.
+- `/proc/<pid>/status`, `stat`, `comm` and `cgroup` for each unit's main process
+  and for itself, plus `mountinfo`, `limits`, `meminfo` and two kernel
+  values. It never reads `cmdline`, `environ`, file descriptors, `cpuinfo`,
+  `version`, the hostname or the boot identifier.
+- Framebuffer geometry and input capability bitmaps from sysfs only. It never
+  reads device `name`, `phys`, `uniq`, `id/*` or the framebuffer `name`. It
+  never opens, lists or stats anything under `/dev`, and never reads input
+  events.
+- `lstat` metadata of the fixed recovery directories, cgroup controllers,
+  watchdog timeout and state, CPU count and free space of `/var` and `/run`.
+
+Every opened file must first be a regular file that resolves inside `/proc`
+or `/sys`. It is then opened read-only with `O_NOFOLLOW` and re-checked
+against the same inode. Anything else is reported as `not_regular` without
+being opened. Mount sources, ExecStart, Environment and other free-form
+properties are not requested. Accepted strings must match narrow patterns and
+must not look like a MAC or IPv4 address.
+
+### What the output is
+
+Sanitized JSON with schema `brilliant-kiosk-local-inventory/1` and
+`eligible: false`. Its `abi` section has exactly the keys of
+`office-abi.example.json`. A value that was not observed is `null`, never a
+default. `pixel_format`, `touch_x_max` and `touch_y_max` are always `null`
+because sysfs does not expose them. `input_event_bytes` is derived from the
+interpreter's long size, not read from a device. The `prerequisites` section
+holds fixed booleans such as a single framebuffer, a single direct
+multitouch device, stock main process inside the stock unit cgroup, kiosk
+units absent and a private `rescue-only` directory. Each is `null` when the
+inputs were unknown. The `unknown` map names every unobserved fact with a
+fixed reason such as `missing`, `permission_denied`, `malformed`, `timeout`
+or `not_regular`. `not_measured` lists facts this tool cannot establish.
+
+Either sealed image consumes the file as data only.
+
+```sh
+.venv/bin/python -IS "$scratch/images/kiosk" qualify-inventory < inventory.json
+```
+
+`qualify-inventory` rejects unknown, missing or duplicate sections, a changed
+schema, a claimed `eligible: true` and anything over 64 KiB. It returns the
+mismatched, unknown, unmet and unconfirmed names, never the submitted values.
+It always returns `eligible: false`, and `abi_match` stays false while any
+field is unknown.
+
+### What it does not prove
+
+A clean report is a snapshot of one boot at one moment. It does not prove the
+pixel format, touch axis ranges, device node ownership or that the display
+and touchscreen can be held exclusively. It does not prove panel, boot or
+firmware identity, that rescue and worker identities are isolated, that stock
+can be restored or respawned, or that wired controls keep working offline.
+Capability bitmaps are decoded with the interpreter's long size, so a 32-bit
+interpreter on a 64-bit kernel would misreport them. The tests use synthetic
+trees and the host that runs the suite. They prove parsing, refusal and
+read-only file access, not any Brilliant hardware fact. Treat the report as
+input to a supervised pilot plan, not as permission to run one. Do not attach
+raw reports to public issues.
 
 ## Office display rehearsal
 
