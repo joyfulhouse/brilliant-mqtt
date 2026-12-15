@@ -290,6 +290,19 @@ class AuthorizedShell:
                 raise
         self._authorize()
 
+    async def commit_bridge_configs(self, unit: bytes, env: bytes) -> bool:
+        if not isinstance(self._shell, _ShellOperations):
+            return False
+        self._authorize()
+        await self._check_replay()
+        try:
+            await self._shell.commit_bridge_configs(unit, env)
+        except BaseException:
+            self._unknown_dispatch = True
+            raise
+        self._authorize()
+        return True
+
     async def _check_upload_owner(self) -> None:
         self._authorize()
         if self._rollback_check is not None:
