@@ -21,10 +21,10 @@ class Display(Protocol):
     def clear(self) -> None: ...
 
 
-def _notify(channel: socket.socket, sequence: int, kind: int) -> None:
+def _notify(output_fd: int, sequence: int, kind: int) -> None:
     if sequence:
         try:
-            channel.send(INPUT.pack(b"BIN1", sequence, kind, 0, 0))
+            os.write(output_fd, INPUT.pack(b"BIN1", sequence, kind, 0, 0))
         except OSError:
             pass
 
@@ -41,7 +41,14 @@ def run(
         raise ClientError("private_stream_required")
     channel.getpeername()
     channel.setblocking(False)
-    readers = [channel.fileno()]
+    return _pump(channel.fileno(), channel.fileno(), display, events_fd, touch_mode)
+
+
+def _pump(
+    input_fd: int, output_fd: int, display: Display, events_fd: int | None, touch_mode: str
+) -> str:
+    """Shared nonblocking loop for the private socket and offline anonymous pipes."""
+    readers = [input_fd]
     if events_fd is not None:
         mode = os.fstat(events_fd).st_mode
         if not (stat.S_ISFIFO(mode) or stat.S_ISREG(mode)):
@@ -59,14 +66,12 @@ def run(
             now = time.monotonic()
             if touch.return_at is not None and now >= touch.return_at:
                 if len(pending) % INPUT.size == 0:
-                    _notify(channel, displayed, RETURN)
+                    _notify(output_fd, displayed, RETURN)
                 return "local_return"
             if now >= stale:
                 raise ClientError("frame_stale")
             wake = min(stale, touch.return_at or stale)
-            readable, _, _ = select.select(
-                readers, [channel.fileno()] if pending else [], [], wake - now
-            )
+            readable, _, _ = select.select(readers, [output_fd] if pending else [], [], wake - now)
             now = time.monotonic()
             if now >= stale:
                 raise ClientError("frame_stale")
@@ -76,8 +81,8 @@ def run(
                     raise ClientError("input_closed")
                 for kind, horizontal, vertical in touch.feed(events, now, bool(displayed)):
                     pending.extend(INPUT.pack(b"BIN1", displayed, kind, horizontal, vertical))
-            if channel.fileno() in readable:
-                data = channel.recv(reader.want)
+            if input_fd in readable:
+                data = os.read(input_fd, reader.want)
                 if not data:
                     if not displayed or reader.sequence or reader.buffer or pending:
                         raise ClientError("incomplete_stream")
@@ -100,7 +105,7 @@ def run(
                 raise ClientError("input_backpressure")
             if pending:
                 try:
-                    sent = channel.send(pending)
+                    sent = os.write(output_fd, pending)
                 except BlockingIOError:
                     continue
                 if not sent:
@@ -109,5 +114,5 @@ def run(
     finally:
         if not keep_preview:
             if touch.reported is not None and len(pending) % INPUT.size == 0:
-                _notify(channel, displayed, CANCEL)
+                _notify(output_fd, displayed, CANCEL)
             display.clear()
