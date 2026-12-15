@@ -22,7 +22,8 @@ publishes are needed for these operations.
    captures a complete baseline and durably records `armed`. Capture fails closed
    if code is missing, deployment correlation is unsupported, the prior bridge
    cannot run, storage is insufficient, or a bound is exceeded. An existing
-   retained baseline must be finalized before another manual update is admitted.
+   retained baseline normally blocks another update. See the exception below
+   before selecting Upgrade All.
 3. In Settings > Devices & services > Brilliant MQTT, download diagnostics. In
    `provisioning.retained`, record the exact `name` (transaction UUID), `panel`, and
    `state`. Give these three values and the targeted entity to the second operator.
@@ -36,6 +37,33 @@ publishes are needed for these operations.
    any state including `restored`. They still restore the installed release's
    units, configuration and services, and refuse with
    `baseline_retained_finalize_first` when code would be needed.
+
+## When a new version replaces a healthy soak
+
+**Installing a newer version through the update entity, including Upgrade All,
+can end the current soak.** Exclude a panel from the upgrade if you want to
+keep its previous rollback point. Waiting, restarting HA, repairs, unversioned
+redeploys, release overrides and restart pilots never request this rollover.
+
+HA requires a single matching owner and address, the pinned host key, no active
+recovery, a healthy named `soak` and a different bridge digest with both a
+higher release ordinal and a higher three-part version. It checks broker
+connectivity, online status and matching version and deployment metadata
+received within six minutes. The bridge normally republishes both topics
+every five minutes. After an HA restart, retained messages alone cannot
+authorize retirement. The live bridge must also match the installed code,
+private release records, service process and deployment. Its bus phase marker
+must report a successful read within 30 seconds for that boot and process.
+Missing or stale evidence blocks rollover. Wait for healthy reports or use
+the existing manual procedure after review.
+
+After admission HA verifies the exact archive and any release pin, records
+`finalizing` durably and finalizes that named baseline only. It rechecks the
+empty slot and the running installation before capturing the next baseline.
+An interruption here can leave the original version running without a rollback
+point. Check diagnostics before retrying. Resume any pending named finalization
+as described under Rollback inventory. A restored or failed rollback always
+requires separate review.
 
 ## Incumbent restart pilot (off by default)
 
@@ -510,8 +538,8 @@ transient failures before authentication or during that probe can back off.
 
 Admission, baseline rehearsal and the original upload all count toward the
 300 seconds. For example, 120 seconds of preparation followed by a 120-second
-upload timeout leaves 60 seconds for backoff, reconnect, verification and one
-replay of the bridge staging archive. The deadline limits retries only. It
+upload timeout leaves 60 seconds for backoff, reconnect, verification and
+up to two resends of the bridge staging archive. The deadline limits retries only. It
 does not interrupt normal deployment or rollback. The retry requires the same pinned writer,
 armed baseline, active journal, incumbent identities and exact candidate.
 It resends the same archive before the swap. It never repeats admission,

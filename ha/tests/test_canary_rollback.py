@@ -2975,12 +2975,12 @@ async def test_only_initial_snapshot_timing_failure_can_retry(
             await manager.async_update_agent()
             retained = await journal.async_retained_records()
             assert len(retained) == 1 and retained[0].state == "soak"
-            assert shell.commands.count(panel_ops._swap_command()) == 1
+            assert len(shell.bridge_publications) == 1
         else:
             with pytest.raises(asyncio.CancelledError if fault == "cancel" else HomeAssistantError):
                 await manager.async_update_agent()
             assert not await journal.async_retained_records()
-            assert panel_ops._swap_command() not in shell.commands
+            assert not shell.bridge_publications
             assert probes == (2 if fault in {"twice", "late", "unstable"} else 1)
             # Retry verification keeps its own typed failure, not a generic probe code.
             assert manager.update_status["error"] == {
@@ -3007,6 +3007,7 @@ async def test_only_initial_snapshot_timing_failure_can_retry(
         "partial",
         "lost_ack",
         "twice",
+        "persistent",
         "stale",
         "candidate",
         "denied",
@@ -3069,7 +3070,7 @@ async def test_interrupted_archive_recovery(
         now += delay
         waits.append(delay)
         assert manager._ssh_lock.locked() and manager._repairing
-        assert manager.update_status["next_attempt"] == 2
+        assert manager.update_status["next_attempt"] == len(waits) + 1
         assert manager.update_status["stage"] == "transfer"
         assert progress[-1] == 40
         if fault == "candidate":
@@ -3102,7 +3103,11 @@ async def test_interrupted_archive_recovery(
             transfers.append((active.transaction_id.hex, data))
             if fault == "denied":
                 raise asyncssh.SFTPPermissionDenied("private")
-            if len(transfers) == 1 or fault == "twice":
+            if (
+                len(transfers) == 1
+                or fault == "persistent"
+                or (fault == "twice" and len(transfers) == 2)
+            ):
                 if fault in {"lost_ack", "expired", "expired_during_verify"}:
                     await original(data, path, mode)
                     now += _OPERATION_TIMEOUT
@@ -3124,20 +3129,22 @@ async def test_interrupted_archive_recovery(
             assert not manager._ssh_lock.locked() and not manager._repairing
             assert "next_attempt" not in manager.update_status
             return
-        if fault not in {"partial", "lost_ack", "pilot"}:
+        if fault not in {"partial", "lost_ack", "pilot", "twice"}:
             with pytest.raises(HomeAssistantError) as raised:
                 await manager.async_update_agent(progress=report_progress)
             assert "private" not in str(raised.value.translation_placeholders)
-            assert len(waits) == (0 if fault in {"denied", "expired"} else 1)
+            assert len(waits) == (
+                0 if fault in {"denied", "expired"} else 2 if fault == "persistent" else 1
+            )
             reconnected = fault in {
                 "stale",
-                "twice",
+                "persistent",
                 "expired_during_verify",
                 "replaced_during_verify",
             }
-            assert shell.connect_count == (2 if reconnected else 1)
-            assert len(transfers) == (2 if fault == "twice" else 1)
-            assert panel_ops._swap_command() not in shell.commands
+            assert shell.connect_count == (3 if fault == "persistent" else 2 if reconnected else 1)
+            assert len(transfers) == (3 if fault == "persistent" else 1)
+            assert not shell.bridge_publications
             assert 100 not in progress
             retained = await ProvisioningJournal(hass).async_retained_records()
             assert len(retained) == 1 and retained[0].state != "soak"
@@ -3145,7 +3152,7 @@ async def test_interrupted_archive_recovery(
                 active = await ProvisioningJournal(hass).async_load()
                 assert active and active.transaction_id.hex == transfers[0][0]
                 assert retained[0].state == "rollback_failed"
-            if fault == "twice":
+            if fault == "persistent":
                 assert retained[0].state == "restored"
                 assert await journal.async_load() is None
             if fault == "state":
@@ -3158,10 +3165,11 @@ async def test_interrupted_archive_recovery(
                 assert manager.update_status["error"] == "provisioning_recovery_required"
             return
         await manager.async_update_agent(progress=report_progress)
-        assert shell.connect_count == 2
-        assert len(waits) == 1
-        assert len(transfers) == 2 and transfers[0] == transfers[1]
-        assert shell.commands.count(panel_ops._swap_command()) == 1
+        attempts = 3 if fault == "twice" else 2
+        assert shell.connect_count == attempts
+        assert len(waits) == attempts - 1
+        assert len(transfers) == attempts and len(set(transfers)) == 1
+        assert len(shell.bridge_publications) == 1
         if fault == "pilot":
             assert shell.commands.count("systemctl restart brilliant-mqtt") == 2
         assert progress.count(100) == 1
@@ -3169,6 +3177,6 @@ async def test_interrupted_archive_recovery(
         retained = await journal.async_retained_records()
         assert len(retained) == 1 and retained[0].state == "soak"
         assert retained[0].record.transaction_id.hex == transfers[0][0]
-        assert manager.update_status == {"stage": "complete", "attempt": 2}
+        assert manager.update_status == {"stage": "complete", "attempt": attempts}
     finally:
         await manager.async_shutdown()

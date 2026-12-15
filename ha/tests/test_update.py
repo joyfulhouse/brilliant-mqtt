@@ -70,3 +70,91 @@ async def test_agent_update_declares_progress_feature(
     assert feats & UpdateEntityFeature.INSTALL
     assert feats & UpdateEntityFeature.PROGRESS
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.allow_lingering_timers
+async def test_update_progress_in_ha_state(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,
+    payload_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from typing import Any
+
+    from homeassistant.core import Event, EventStateChangedData, callback
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers.event import async_track_state_change_event
+
+    from custom_components.brilliant_mqtt import update
+    from tests.test_init import _entry_manager
+
+    entry = MockConfigEntry(domain=DOMAIN, unique_id="office", data=ENTRY_DATA)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    panel = _entry_manager(entry)
+    retry_visible = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def install(**kwargs: Any) -> None:
+        panel.update_status = {
+            "stage": "transfer",
+            "attempt": 1,
+            "bytes_sent": 512,
+            "bytes_total": 2048,
+        }
+        kwargs["progress"](50)
+        panel.update_status.update(next_attempt=2, retry_in_seconds=3, error="private data")
+        await finish.wait()
+        panel.update_status = {"stage": "admission", "error": "baseline_retained_finalize_first"}
+        raise HomeAssistantError("update refused")
+
+    def attrs() -> dict[str, Any]:
+        state = hass.states.get(UPDATE)
+        assert state
+        return dict(state.attributes)
+
+    @callback
+    def changed(event: Event[EventStateChangedData]) -> None:
+        state = event.data["new_state"]
+        if state and "retry_in_seconds" in state.attributes:
+            retry_visible.set()
+
+    unsubscribe = async_track_state_change_event(hass, UPDATE, changed)
+    monkeypatch.setattr(update, "_SAMPLE_SECONDS", 0.01)
+    monkeypatch.setattr(panel, "async_update_agent", install)
+    task = asyncio.create_task(
+        hass.services.async_call("update", "install", {"entity_id": UPDATE}, blocking=True)
+    )
+    try:
+        await asyncio.wait_for(retry_visible.wait(), timeout=3)
+        observed = attrs()
+        assert observed["in_progress"] is True
+        assert observed["update_percentage"] == 50
+        assert observed["update_stage"] == "transfer"
+        assert observed["next_attempt"] == 2
+        assert "512 of 2,048 bytes sent" in observed["release_summary"]
+        assert observed["bytes_sent"] == 512 and observed["bytes_total"] == 2048
+        assert "50%" in observed["release_summary"] and "Attempt 2" in observed["release_summary"]
+        assert "private data" not in str(observed)
+        with pytest.raises(HomeAssistantError, match="already in progress"):
+            await hass.services.async_call(
+                "update", "install", {"entity_id": UPDATE}, blocking=True
+            )
+        assert attrs() == observed
+        finish.set()
+        with pytest.raises(HomeAssistantError, match="update refused"):
+            await task
+        result = attrs()
+        assert result["in_progress"] is False
+        assert result["update_percentage"] is None
+        assert result["update_outcome"] == "failed"
+        assert "retained rollback" in result["release_summary"]
+        assert "retry_in_seconds" not in result
+        assert "bytes_sent" not in result and "bytes_total" not in result
+        assert result["failure_reason"] == "baseline_retained_finalize_first"
+    finally:
+        unsubscribe()
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)
+        assert await hass.config_entries.async_unload(entry.entry_id)

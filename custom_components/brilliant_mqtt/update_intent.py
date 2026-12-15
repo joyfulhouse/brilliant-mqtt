@@ -26,6 +26,7 @@ from .provisioning_journal import (
 )
 from .release_identity import ReleaseIdentity
 from .shell import PanelProcess, PanelShell, RunResult, _ShellOperations
+from .soak_rollover import SoakRollover
 
 
 class UpdateIntent:
@@ -44,6 +45,8 @@ class UpdateIntent:
         self.hass = hass
         self.authorize = authorize
         self.candidate = candidate
+        self.allow_rollover = False
+        self.soak: RetainedRollback | None = None
         self.audit = uuid4()
         self.request = uuid4().hex
         self.probe: dict[str, ReleaseIdentity | None] | None = None
@@ -116,8 +119,10 @@ class AuthorizedShell:
     def __init__(self, shell: PanelShell, intent: UpdateIntent, path: str) -> None:
         self._shell = shell
         self._intent = intent
+        self.rollover: SoakRollover | None = None
         self._revoked = False
         self._unknown_dispatch = False
+        self._lost_transport = False
         self._path = path
         self._active: ProvisioningRecord | None = None
         self._replaying = False
@@ -168,6 +173,46 @@ class AuthorizedShell:
             if self.pinned_host_key() != pin:
                 raise panel_ops.PanelOpError("update_owner_changed")
             await self._verify_transfer()
+        except BaseException:
+            self._revoked = True
+            raise
+
+    async def prepare_rollback(self, pin: str) -> None:
+        """Recover a dropped transport once, before dispatching any restore step."""
+        self._authorize()
+        reconnect = self._lost_transport or (
+            isinstance(self._shell, _ShellOperations) and self._shell.transport_closed()
+        )
+        if not self._unknown_dispatch and not reconnect:
+            return
+        active = self._active
+        check = self._rollback_check
+        if (
+            active is None
+            or check is None
+            or active.panel_request.public_key != pin
+            or self.pinned_host_key() != pin
+            or active.transaction_id.hex != self._intent.data.get("transaction")
+        ):
+            raise panel_ops.PanelOpError("provisioning_recovery_required")
+        # Keep the same adapter. A new MutationFence could observe a different
+        # writer's generation and authorize restoration over its changes.
+        try:
+            await check()
+            if reconnect:
+                await self._shell.close()
+                await check()
+                if self.pinned_host_key() != pin:
+                    raise panel_ops.PanelOpError("update_owner_changed")
+                await self._shell.connect()
+                await check()
+                if self.pinned_host_key() != pin:
+                    raise panel_ops.PanelOpError("update_owner_changed")
+            # Consume only the original writer's successor, under its lock.
+            # Never retry the lost command, or a failed restore.
+            if (await self.run("true")).exit_status != 0:
+                raise panel_ops.PanelOpError("panel_writer_unsettled")
+            await check()
         except BaseException:
             self._revoked = True
             raise
@@ -247,7 +292,8 @@ class AuthorizedShell:
             retry, self.retry_layout = self.retry_layout, None
         try:
             result = await self._shell.run(command)
-        except (OSError, asyncssh.Error):
+        except (OSError, asyncssh.Error) as error:
+            self._lost_transport |= isinstance(error, (ConnectionError, asyncssh.ConnectionLost))
             self._unknown_dispatch = True
             raise
         if result.interrupted or result.exit_status < 0:
@@ -285,10 +331,27 @@ class AuthorizedShell:
         else:
             try:
                 await self._shell.put_bytes(data, remote_path, mode)
-            except (OSError, asyncssh.Error):
+            except (OSError, asyncssh.Error) as error:
+                self._lost_transport |= isinstance(
+                    error, (ConnectionError, asyncssh.ConnectionLost)
+                )
                 self._unknown_dispatch = True
                 raise
         self._authorize()
+
+    async def commit_bridge_configs(self, unit: bytes, env: bytes) -> bool:
+        if not isinstance(self._shell, _ShellOperations):
+            return False
+        self._authorize()
+        await self._check_replay()
+        try:
+            await self._shell.commit_bridge_configs(unit, env)
+        except BaseException as error:
+            self._lost_transport |= isinstance(error, (ConnectionError, asyncssh.ConnectionLost))
+            self._unknown_dispatch = True
+            raise
+        self._authorize()
+        return True
 
     async def _check_upload_owner(self) -> None:
         self._authorize()
@@ -304,11 +367,17 @@ class AuthorizedShell:
         await self._intent.verify_checkpoint()
         await self._check_records(self._active)
 
-    async def replay_archive(self, archive: bytes) -> None:
+    async def replay_archive(self, archive: bytes) -> Exception | None:
         self._replaying = True
         try:
-            await self.put_bytes(archive, panel_ops._STAGING_TARBALL, 0o600)
+            self._authorize()
+            try:
+                await self._shell.put_bytes(archive, panel_ops._STAGING_TARBALL, 0o600)
+            except (OSError, asyncssh.Error) as error:
+                # Only the unselected staging archive is safe to overwrite.
+                return error
             await self._check_replay()
+            return None
         finally:
             self._replaying = False
 

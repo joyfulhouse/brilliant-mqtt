@@ -23,6 +23,7 @@ def local_panel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(fence, "_DIRECTORY", str(tmp_path / "lock"))
     monkeypatch.setattr(panel_ops, "PANEL_VAR_DIR", str(tmp_path / "live"))
     monkeypatch.setattr(panel_ops, "_STAGING_DIR", str(tmp_path / "stage"))
+    monkeypatch.setattr(panel_ops, "_PANEL_PYTHON", sys.executable)
     return tmp_path
 
 
@@ -92,10 +93,20 @@ async def test_inflight_swap_cannot_overwrite_recovery(local_panel: Path, discon
         (root / tree / "app").mkdir(parents=True)
         (root / tree / "vendor").mkdir()
         (root / tree / "app/version").write_text(tree)
+    (root / "stage/VERSION").write_text("1.2.3")
+    (root / "stage/RELEASE_ORDINAL").write_text("42")
+    candidate = (await panel_ops.candidate_identities(str(root / "stage")))["bridge"]
+    publish = (
+        panel_ops._bridge_publish_command(
+            await panel_ops._identity_source(), candidate, selected=True
+        )
+        .replace("/etc/systemd/system", str(root / "units"))
+        .replace("/etc/brilliant-mqtt.env", str(root / "env"))
+    )
     writer = fence.MutationFence()
     command = (
         f"echo started; while ! test -f {root}/release; do sleep 0.02; done; "
-        "echo resumed; echo resumed >&2; " + panel_ops._swap_command()
+        "echo resumed; echo resumed >&2; " + publish
     )
     command_wrapper = await writer.wrap(_CONN, command)
     reader, writer_fd = os.pipe()
@@ -124,6 +135,8 @@ async def test_inflight_swap_cannot_overwrite_recovery(local_panel: Path, discon
         if not disconnect:
             os.close(reader)
     assert process.returncode == 0
+    assert (root / "live/VERSION").read_text() == "1.2.3"
+    assert (root / "live/.release-identities/bridge.json").is_file()
     assert (await restore).exit_status == 0
     assert (await _Local().run(command_wrapper)).exit_status == 125
     assert (root / "live/app/version").read_text().strip() == "restored"

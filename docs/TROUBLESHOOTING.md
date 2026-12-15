@@ -275,8 +275,8 @@ stale neighbor (ARP) entry on the Home Assistant host's route to the panel.
 Traffic from the panel toward Home Assistant usually clears it.
 
 If the bridge archive upload times out or loses its connection before the swap,
-HA can use one of the five attempts to resend that archive once. The SSH slot
-stays reserved during this retry. Backoff, reconnect, verification and upload
+HA can resend the same archive up to twice. Each retry uses one of the five
+shared attempts. The SSH slot stays reserved. Backoff, reconnect, verification and upload
 must fit within 5 minutes of the first SSH slot acquisition, including time
 already spent connecting, preparing the panel and uploading. HA never repeats
 admission, baseline capture or activation. See

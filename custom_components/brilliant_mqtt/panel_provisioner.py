@@ -95,6 +95,7 @@ from .shell import (
     RunResult,
     recovery_connect_failure_code,
 )
+from .soak_rollover import SoakRetained, SoakRollover
 from .update_intent import AuthorizedShell
 
 _LOGGER = logging.getLogger(__name__)
@@ -359,12 +360,14 @@ class PanelProvisioningError(RuntimeError):
 class _GuardedShell:
     """Admit each transport call; process settlement and closure remain unconditional."""
 
-    def __init__(self, shell: PanelShell, check: Callable[[], Awaitable[None]]) -> None:
+    def __init__(
+        self, shell: PanelShell, check: Callable[[], Awaitable[None]], *, uploads: bool = True
+    ) -> None:
         self._shell = shell
         self._check = check
         # Helpers translate errors and attempt cleanup; a refused grant stays revoked.
         self.refusal_code: str | None = None
-        if isinstance(shell, (AsyncsshShell, AuthorizedShell)):
+        if uploads and isinstance(shell, (AsyncsshShell, AuthorizedShell)):
             shell.guard_uploads(self._admit)
 
     async def _admit(self) -> None:
@@ -382,6 +385,10 @@ class _GuardedShell:
     async def connect(self) -> None:
         await self._admit()
         await self._shell.connect()
+
+    async def prepare_rollback(self, pin: str) -> None:
+        if isinstance(self._shell, AuthorizedShell):
+            await self._shell.prepare_rollback(pin)
 
     async def close(self) -> None:
         await self._shell.close()
@@ -1299,6 +1306,50 @@ class PanelProvisioner:
         finally:
             self._lock.release()
 
+    async def _async_rollover(
+        self,
+        shell: AuthorizedShell,
+        rollover: SoakRollover,
+    ) -> PanelSnapshot:
+        """Retire exactly one proven soak on this update's already pinned connection."""
+        row = rollover.retained
+        authorize = self._retained_authorizer(row, rollover.authorize)
+        request = row.record.panel_request
+        snapshot = self._snapshot_from_stored(row.record.prior_snapshot)
+
+        async def check() -> None:
+            await self._journal.async_assert_action(row, None, authorize)
+
+        guarded = _GuardedShell(shell, check, uploads=False)
+        current = await self._operations.snapshot_panel(guarded)
+        if (
+            not current.bridge_service.active
+            or current.bridge_service.unit_file.content is None
+            or current.environment_file.content is None
+            or current.environment_file.content.count(b"BRILLIANT_DEPLOYMENT_ID") != 1
+            or current.version_file.content is None
+            or current.version_file.content.strip() != row.record.staged_version.encode()
+        ):
+            raise PanelProvisioningError("baseline_retirement_blocked")
+        await self._async_check_retirement(guarded, row, request.host, verify_archive=True)
+        await rollover.check(guarded)
+        await self._journal.async_retained_state(
+            row.record.transaction_id,
+            "finalizing",
+            expected=row,
+            expected_active=None,
+            authorize=authorize,
+        )
+        row = replace(row, state="finalizing")
+        await self._operations.finalize_baseline(guarded, snapshot)
+        await self._journal.async_remove_retained(
+            row.record.transaction_id,
+            expected=row,
+            expected_active=None,
+            authorize=authorize,
+        )
+        return current
+
     @asynccontextmanager
     async def async_managed_update(
         self,
@@ -1318,21 +1369,38 @@ class PanelProvisioner:
             # The shared lock is held, so this journal is not in flight: it awaits
             # recovery, which the operator can see and settle (docs/canary-rollback.md).
             raise PanelProvisioningError("provisioning_recovery_required")
+        prior = None
+        if isinstance(shell, AuthorizedShell) and shell.rollover is not None:
+            prior = await self._async_rollover(shell, shell.rollover)
         if any(
             item.record.panel_request.fingerprint == request.fingerprint
             for item in await self._journal.async_retained_records()
         ):
             raise PanelProvisioningError("baseline_retained_finalize_first")
         snapshot = await self._operations.snapshot_panel(shell)
-        snapshot = await async_rehearse(
-            shell,
-            snapshot,
-            request.fingerprint,
-            request.slug,
-            self._health_observer_factory,
-            self._health_timeout,
-            pilot=pilot,
-        )
+        if isinstance(shell, AuthorizedShell) and shell.rollover is not None:
+            if prior != snapshot:
+                raise PanelOpError("baseline_changed")
+            await check_rollback_slot(shell)
+            try:
+                await shell.rollover.check(shell)
+                if await self._journal.async_load() is not None:
+                    raise PanelProvisioningError("provisioning_recovery_required")
+                await self._async_check_other_captures(shell.rollover.retained, request.host)
+                shell.rollover.authorize()
+            except SoakRetained:
+                raise PanelOpError("soak_retired_install_aborted") from None
+            shell.rollover = None
+        else:
+            snapshot = await async_rehearse(
+                shell,
+                snapshot,
+                request.fingerprint,
+                request.slug,
+                self._health_observer_factory,
+                self._health_timeout,
+                pilot=pilot,
+            )
         if pilot is not None and pilot.outcome != "passed":
             raise PanelOpError("health_failed")
         snapshot = await self._operations.capture_baseline(shell, snapshot)
@@ -2774,6 +2842,8 @@ class PanelProvisioner:
         failure_code: str | None = None
         try:
             async with asyncio.timeout(RECOVERY_TIMEOUT_SECONDS):
+                if isinstance(shell, _GuardedShell):
+                    await shell.prepare_rollback(current.panel_request.public_key)
                 await self._async_restore_verified(current, shell, snapshot, staged, guard=guard)
         except asyncio.CancelledError:
             raise
@@ -3208,21 +3278,35 @@ class PanelProvisioner:
             await self._async_finalize(retained, owner_check=authorize)
 
     async def _async_check_retirement(
-        self, shell: _GuardedShell, retained: RetainedRollback, host: str
+        self,
+        shell: _GuardedShell,
+        retained: RetainedRollback,
+        host: str,
+        *,
+        verify_archive: bool = False,
     ) -> None:
         """Check before issuing any durable or remote deletion intent, never on replay."""
         baseline = retained.record.prior_snapshot.baseline
-        request = retained.record.panel_request
         if baseline is None:
             raise PanelProvisioningError("baseline_incomplete")
         try:
             await check_rollback_slot(shell, baseline)
-            if any(identity.layout == "release_link" for identity in baseline.identities.values()):
+            if verify_archive or any(
+                identity.layout == "release_link" for identity in baseline.identities.values()
+            ):
                 await self._operations.verify_baseline(
                     shell, self._snapshot_from_stored(retained.record.prior_snapshot)
                 )
         except PanelOpError:
             raise PanelProvisioningError("baseline_retirement_blocked") from None
+        await self._async_check_other_captures(retained, host)
+        await shell._admit()
+
+    async def _async_check_other_captures(self, retained: RetainedRollback, host: str) -> None:
+        request = retained.record.panel_request
+        baseline = retained.record.prior_snapshot.baseline
+        if baseline is None:
+            raise PanelProvisioningError("baseline_incomplete")
         for other in await self._journal.async_retained_records():
             if other.record.transaction_id == retained.record.transaction_id:
                 continue
@@ -3239,7 +3323,6 @@ class PanelProvisioner:
                 or capture.digest == baseline.digest
             ):
                 raise PanelProvisioningError("baseline_retirement_blocked")
-        await shell._admit()
 
     async def _async_assert_ownerless(self, expected: RetainedRollback) -> None:
         current = await self._journal.async_retained(expected.record.transaction_id)

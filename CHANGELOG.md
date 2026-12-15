@@ -22,6 +22,17 @@ The separate preview client is now 0.1.1.
 
 ### Fixed
 
+- Queue panel updates one at a time in Home Assistant. The update entity
+  shows queue position, stage, uploaded bytes, retry delay and outcome.
+- Before a newer update, verify the running panel and its exact healthy
+  rollback record, finalize that record and capture the current installation
+  for rollback. Failed or ambiguous recovery still blocks installation.
+- Retry an interrupted bridge staging transfer up to twice with backoff
+  and the original verified backup. An uncertain activation is never replayed.
+- Publish the bridge code, version and ordinal in one supervised command.
+  Receive the complete configuration before replacing any live file.
+  After connection loss, reconnect for rollback only after rechecking
+  the pinned owner and journal, then verify the previous writer has settled.
 - Keep mesh loads offline after a reconnect until the native subscription
   succeeds and a fresh inventory reaches the bridge. Wired controls remain
   available while the agent retries a failed mesh subscription.

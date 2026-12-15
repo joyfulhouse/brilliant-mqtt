@@ -20,6 +20,7 @@ from typing import Protocol, cast
 import asyncssh
 from asyncssh import SFTPAttrs
 
+from .config_commit import config_packet
 from .mutation_fence import MutationFence, PanelWriterError, command_status
 
 _CONNECT_TIMEOUT = 15
@@ -582,10 +583,18 @@ class _ShellOperations:
         self._reached_auth = False
         self._fence = MutationFence()
         self._upload_guard: Callable[[], Awaitable[None]] | None = None
+        self._progress: tuple[str, Callable[[int, int], None]] | None = None
+
+    def track_upload(self, path: str, report: Callable[[int, int], None] | None) -> None:
+        self._progress = (path, report) if report is not None else None
 
     def guard_uploads(self, check: Callable[[], Awaitable[None]]) -> None:
         """Bind this connection's uploads to the action that owns it."""
         self._upload_guard = check
+
+    def transport_closed(self) -> bool:
+        """Inspect transport state without dispatching a new fenced command."""
+        return self._conn is None or self._conn.is_closed()
 
     async def _admit_upload(self) -> None:
         if self._upload_guard is not None:
@@ -709,8 +718,26 @@ class _ShellOperations:
         self._children.add(process)
         return process
 
+    async def commit_bridge_configs(self, unit: bytes, env: bytes) -> None:
+        """Use one fenced stream. Lost acknowledgements must go to recovery."""
+        command, packet = config_packet(unit, env)
+        conn = self._require_conn()
+        async with asyncio.timeout(_OPERATION_TIMEOUT):
+            await self._admit_upload()
+            wrapped = await self._fence.wrap(conn, command)
+            async with conn.create_process(wrapped, encoding=None) as child:
+                await self._admit_upload()
+                child.stdin.write(packet)
+                child.stdin.write_eof()
+                result = await child.wait()
+                if result.exit_status != 0 or result.stdout != b"CONFIG_COMMITTED\n":
+                    raise PanelWriterError("panel_writer_unsettled")
+
     async def put_bytes(self, data: bytes, remote_path: str, mode: int) -> None:
         conn = self._require_conn()
+        report = self._progress[1] if self._progress and self._progress[0] == remote_path else None
+        if report is not None:
+            report(0, len(data))
         async with asyncio.timeout(_OPERATION_TIMEOUT):
             async with await self._fence.open_sftp(conn) as sftp:
                 # The secret must never sit with wrong permissions: attrs sets the
@@ -726,7 +753,20 @@ class _ShellOperations:
                     await self._admit_upload()
                     await f.chmod(mode)  # converge pre-existing files; no-op on fresh creates
                     await self._admit_upload()
-                    await f.write(data)
+                    if report is None:
+                        await f.write(data)
+                        return
+                    # Keep AsyncSSH's pipelining within each batch. Count only
+                    # completed writes, never bytes merely queued for dispatch.
+                    sent = 0
+                    while sent < len(data):
+                        if sent:
+                            await self._admit_upload()
+                        batch = data[sent : sent + 256 * 1024]
+                        if await f.write(batch) != len(batch):
+                            raise OSError("short staging write")
+                        sent += len(batch)
+                        report(sent, len(data))
 
     async def _async_upload_file(
         self,

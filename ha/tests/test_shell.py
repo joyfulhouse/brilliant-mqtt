@@ -1043,10 +1043,11 @@ class _UploadFile:
     async def chmod(self, mode: int) -> None:
         self.owner.modes[self.path] = mode
 
-    async def write(self, data: bytes) -> None:
+    async def write(self, data: bytes) -> int:
         assert asyncio.get_running_loop() is self.owner.loop
         self.owner.files.setdefault(self.path, bytearray()).extend(data)
         self.owner.chunks.append(len(data))
+        return len(data)
 
 
 class _FakeSFTP:
@@ -1112,6 +1113,39 @@ class _SftpConnection(_FakeConnection):
 
     async def start_sftp_client(self) -> _FakeSFTP:
         return self.sftp
+
+
+async def test_staging_progress_counts_acknowledged_batches_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sftp = _FakeSFTP()
+    _patch_connect(monkeypatch, _SftpConnection(sftp))
+    shell = AsyncsshShell("panel.local", "pw", _REAL_ED25519_PUB)
+    await shell.connect()
+    reports: list[tuple[int, int]] = []
+    size = 256 * 1024
+    archive = b"a" * (size + 17)
+    shell.track_upload("/archive", lambda sent, total: reports.append((sent, total)))
+    await shell.put_bytes(b"not measured", "/other", 0o600)
+    await shell.put_bytes(archive, "/archive", 0o600)
+    assert reports == [(n, len(archive)) for n in (0, size, len(archive))]
+    assert sftp.files["/archive"] == archive
+    reports.clear()
+    original = _UploadFile.write
+
+    async def lose_connection(handle: _UploadFile, data: bytes) -> int:
+        if len(data) < size:
+            raise ConnectionResetError
+        return await original(handle, data)
+
+    monkeypatch.setattr(_UploadFile, "write", lose_connection)
+    with pytest.raises(ConnectionResetError):
+        await shell.put_bytes(archive, "/archive", 0o600)
+    assert reports == [(0, len(archive)), (size, len(archive))]
+    shell.track_upload("/archive", None)
+    await shell.put_bytes(b"x" * size, "/archive", 0o600)
+    assert len(reports) == 2
+    await shell.close()
 
 
 @pytest.mark.parametrize("remote_exists", [False, True])

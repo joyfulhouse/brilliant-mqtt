@@ -1886,7 +1886,7 @@ async def test_repair_deploys_payload_when_code_absent(
         await hass.async_block_till_done()
 
     _assert_payload_archive_uploaded(shell)
-    assert ("/var/brilliant-mqtt/VERSION", b"0.2.0", 0o644) in shell.uploads
+    assert len(shell.bridge_publications) == 1
     # The code is laid down (staging cleared first) before the unit is enabled.
     assert shell.commands.index(
         "rm -rf /var/brilliant-mqtt.staging /var/brilliant-mqtt.staging.tar.gz"
@@ -3219,10 +3219,11 @@ class _OrderedPayloadShell(FakeShell):
         del local_dir, remote_dir
         raise AssertionError("deploy_payload reached recursive SFTP upload")
 
-    async def put_bytes(self, data: bytes, remote_path: str, mode: int) -> None:
-        await super().put_bytes(data, remote_path, mode)
-        if remote_path == "/var/brilliant-mqtt/VERSION":
+    async def run(self, command: str) -> RunResult:
+        result = await super().run(command)
+        if "BRILLIANT_BRIDGE_PUBLISH" in command:
             self._timeline.append(f"{self._label}:deploy-complete")
+        return result
 
 
 async def test_concurrent_agent_updates_serialize_on_existing_fleet_lock(
@@ -4853,7 +4854,11 @@ async def test_update_agent_skips_bus_watchdog_when_not_selected(
 ) -> None:
     shell = _bus_watchdog_shell("unit=1\nenabled=1\nactive=1\npayload=1\n0.1.0\n")
     await _update_with(hass, shell, {**ENTRY_DATA, CONF_COMPONENTS: {COMPONENT_BRIDGE: True}})
-    assert not any("bus-watchdog" in c or "bus_watchdog" in c for c in shell.commands)
+    # The bridge publisher embeds the shared manifest, which names every component.
+    (publish,) = shell.bridge_publications
+    operations = [c for c in shell.commands if c != publish]
+    operations.extend(path for path, _, _ in shell.uploads + shell.identity_uploads)
+    assert not any("bus-watchdog" in c or "bus_watchdog" in c for c in operations)
     assert not any("bus_watchdog" in local for (local, _remote) in shell.dir_uploads)
 
 
