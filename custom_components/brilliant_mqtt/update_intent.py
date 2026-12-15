@@ -374,8 +374,8 @@ class AuthorizedShell:
             try:
                 if isinstance(self._shell, _ShellOperations):
                     await self._check_replay()
-                    # A dropped read-only probe may retry without declaring an
-                    # unknown publication. The adapter still owns the same fence.
+                    # A transport exception in the read-only probe is not a
+                    # publication. The adapter still owns the same fence.
                     observed, offset = await panel_ops.archive_prefix(self._shell, archive)
                     await self._shell.put_archive(
                         archive, panel_ops._STAGING_TARBALL, observed, offset

@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import socket
-from collections.abc import AsyncIterator
+import sys
+from collections.abc import AsyncIterator, Awaitable
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import asyncssh
 import pytest
 
-from custom_components.brilliant_mqtt import panel_ops
+from custom_components.brilliant_mqtt import mutation_fence, panel_ops
 from custom_components.brilliant_mqtt.mutation_fence import MutationFence
-from custom_components.brilliant_mqtt.shell import _LegacyAsyncsshShell
+from custom_components.brilliant_mqtt.shell import PanelShell, _LegacyAsyncsshShell
 from custom_components.brilliant_mqtt.update_intent import AuthorizedShell
 from tests.canary_rehearsal import RehearsalShell
+from tests.test_fenced_ssh import _HANDSHAKE
+from tests.test_fenced_ssh import connection as connection
 
 PATH = panel_ops._STAGING_TARBALL
 CHUNK = 32 * 1024
@@ -79,7 +83,7 @@ async def test_lost_write_ack_resumes_after_verified_bytes(
         handle: asyncssh.SFTPClientFile, block: bytes, offset: int | None = None
     ) -> int:
         assert offset is not None
-        size = await original(handle, block, offset)
+        size = await original(handle, block[:lost_at] if not offset else block, offset)
         writes.append((offset, size))
         if offset + size == lost_at:
             raise asyncssh.SFTPConnectionLost("lost acknowledgement")
@@ -96,8 +100,10 @@ async def test_lost_write_ack_resumes_after_verified_bytes(
     shell.retry_archive = retry
     await shell.put_bytes(data, PATH, 0o600)
     assert path.read_bytes() == data
-    assert reports == [0, CHUNK, 2 * CHUNK, len(data)]
-    assert writes == [(0, CHUNK), (CHUNK, CHUNK), (2 * CHUNK, 17)]
+    assert reports == sorted({0, lost_at, len(data)})
+    assert writes == [(0, lost_at)] + (
+        [(lost_at, len(data) - lost_at)] if lost_at < len(data) else []
+    )
 
 
 @pytest.mark.parametrize("kind", ["partial", "corrupt", "oversize", "missing", "empty", "complete"])
@@ -201,7 +207,7 @@ async def test_two_interruptions_reverify_each_prefix(
     ) -> int:
         assert offset is not None
         offsets.append(offset)
-        size = await original(handle, block, offset)
+        size = await original(handle, block[:CHUNK], offset)
         if len(offsets) < 3:
             raise asyncssh.SFTPConnectionLost("lost acknowledgement")
         return size
@@ -213,3 +219,92 @@ async def test_two_interruptions_reverify_each_prefix(
     assert offsets == [0, CHUNK, 2 * CHUNK]
     assert reports == [0, CHUNK, 2 * CHUNK, len(data)]
     assert path.read_bytes() == data
+
+
+async def test_window_bounds_requests_and_revalidates_once_per_batch(
+    transfer: tuple[AuthorizedShell, Path, list[int]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shell, path, reports = transfer
+    archive = os.urandom(17 * CHUNK + 1)
+    requests: list[tuple[int, int]] = []
+    original = asyncssh.SFTPServer.write
+
+    def record(
+        server: asyncssh.SFTPServer, handle: object, offset: int, block: bytes
+    ) -> int | Awaitable[int]:
+        requests.append((offset, len(block)))
+        return original(server, handle, offset, block)
+
+    monkeypatch.setattr(asyncssh.SFTPServer, "write", record)
+    check = AsyncMock()
+    monkeypatch.setattr(shell, "_check_replay", check)
+    assert await shell.replay_archive(archive) is None
+    assert sorted(requests) == [(i * CHUNK, CHUNK) for i in range(17)] + [(17 * CHUNK, 1)]
+    assert reports == [0, 8 * CHUNK, 16 * CHUNK, len(archive)]
+    assert check.await_count < 10
+    assert path.read_bytes() == archive
+
+
+@pytest.mark.parametrize("initial", [b"part", b"bad"])
+async def test_changed_size_after_probe_blocks_append_and_replacement(
+    transfer: tuple[AuthorizedShell, Path, list[int]],
+    monkeypatch: pytest.MonkeyPatch,
+    initial: bytes,
+) -> None:
+    shell, path, reports = transfer
+    path.write_bytes(initial)
+    path.chmod(0o600)
+    original = panel_ops.archive_prefix
+
+    async def changed(raw: PanelShell, data: bytes) -> tuple[int | None, int]:
+        result = await original(raw, data)
+        path.write_bytes(b"changed")
+        return result
+
+    monkeypatch.setattr(panel_ops, "archive_prefix", changed)
+    error = await shell.replay_archive(b"partial")
+    assert isinstance(error, mutation_fence.PanelWriterError)
+    assert str(error) == "staging_archive_changed"
+    assert path.read_bytes() == b"changed"
+    assert not reports
+
+
+async def test_prefix_probe_consumes_original_writer_successor_after_lost_ack(
+    connection: asyncssh.SSHClientConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "bridge.tar.gz"
+    monkeypatch.setattr(panel_ops, "_PANEL_PYTHON", sys.executable)
+    monkeypatch.setattr(panel_ops, "_STAGING_TARBALL", str(path))
+    shell = _LegacyAsyncsshShell("test", "", None)
+    shell._conn = connection
+    # The peer accepts OPEN, persists WRITE, then closes without returning STATUS.
+    peer = (
+        _HANDSHAKE
+        + """
+import os, struct
+def receive():
+    size = int.from_bytes(sys.stdin.buffer.read(4), "big")
+    return sys.stdin.buffer.read(size)
+request = receive()
+assert request[0] == 3
+sys.stdout.buffer.write(struct.pack(">IB4sI1s", 10, 102, request[1:5], 1, b"h"))
+sys.stdout.buffer.flush()
+write = receive()
+assert write[0] == 6 and write[9:10] == b"h"
+assert int.from_bytes(write[10:18], "big") == 0
+with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+    stream.write(write[22:])
+"""
+    )
+    command = shlex.join([sys.executable, "-I", "-S", "-c", peer, str(path)])
+    monkeypatch.setattr(mutation_fence, "_SFTP", command)
+    async with asyncio.timeout(15):
+        with pytest.raises(asyncssh.SFTPConnectionLost):
+            await shell.put_archive(b"partial", str(path), None, 0)
+    assert await panel_ops.archive_prefix(shell, b"partial archive") == (7, 7)
+    other = _LegacyAsyncsshShell("test", "", None)
+    other._conn = connection
+    assert (await other.run("true")).exit_status == 0
+    with pytest.raises(mutation_fence.PanelWriterError):
+        await panel_ops.archive_prefix(shell, b"partial archive")
+    assert path.read_bytes() == b"partial"

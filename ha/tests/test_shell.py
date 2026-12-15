@@ -1125,7 +1125,7 @@ async def test_staging_progress_counts_acknowledged_batches_only(
     shell = AsyncsshShell("panel.local", "pw", _REAL_ED25519_PUB)
     await shell.connect()
     reports: list[tuple[int, int]] = []
-    size = 32 * 1024
+    size = 256 * 1024
     archive = b"a" * (size + 17)
     shell.track_upload("/archive", lambda sent, total: reports.append((sent, total)))
     await shell.put_bytes(b"not measured", "/other", 0o600)
