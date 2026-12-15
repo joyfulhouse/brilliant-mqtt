@@ -383,6 +383,10 @@ class _GuardedShell:
         await self._admit()
         await self._shell.connect()
 
+    async def prepare_rollback(self, pin: str) -> None:
+        if isinstance(self._shell, AuthorizedShell):
+            await self._shell.prepare_rollback(pin)
+
     async def close(self) -> None:
         await self._shell.close()
 
@@ -2774,6 +2778,8 @@ class PanelProvisioner:
         failure_code: str | None = None
         try:
             async with asyncio.timeout(RECOVERY_TIMEOUT_SECONDS):
+                if isinstance(shell, _GuardedShell):
+                    await shell.prepare_rollback(current.panel_request.public_key)
                 await self._async_restore_verified(current, shell, snapshot, staged, guard=guard)
         except asyncio.CancelledError:
             raise
