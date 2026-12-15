@@ -647,7 +647,7 @@ class RpcBusAdapter:
         self._reconnect_cbs: list[Callable[[], Awaitable[None]]] = []
         # Re-issues this session's subscription; bound as a closure in start()
         # so the reconnect path never needs panel imports of its own.
-        self._resubscribe: Callable[[], Awaitable[None]] | None = None
+        self._resubscribe: Callable[[float | None], Awaitable[None]] | None = None
         self._mesh_subscription_pending = False
         # monotonic timestamp of the last inbound push (None: none yet).
         self._last_push: float | None = None
@@ -967,7 +967,7 @@ class RpcBusAdapter:
 
             own_generation: int | None = None
 
-            async def resubscribe() -> None:
+            async def resubscribe(deadline: float | None) -> None:
                 # Re-issue EVERY subscription (own + extras): the closure runs at
                 # connect time AND after each processor reconnect, where the bus
                 # forgets all of this session's subscriptions.
@@ -975,6 +975,8 @@ class RpcBusAdapter:
                 generation = self._capture_generation
                 if own_generation != generation:
                     await obs.subscribe(SubscriptionRequest(device_id=own_device_id))
+                    if deadline is not None and loop.time() >= deadline:
+                        raise asyncio.TimeoutError
                     if generation != self._capture_generation or session != self._session:
                         return
                     # Retrying a failed extra must not disturb a working panel stream.
@@ -984,7 +986,7 @@ class RpcBusAdapter:
                         return
                     await obs.subscribe(SubscriptionRequest(device_id=extra))
 
-            await resubscribe()
+            await resubscribe(None)
             self._resubscribe = resubscribe
 
             # The pilot showed the notification stream can die and recover with the
@@ -1350,7 +1352,7 @@ class RpcBusAdapter:
 
         async def restore(deadline: float | None = None) -> None:
             if current() and self._resubscribe is not None:
-                await self._resubscribe()
+                await self._resubscribe(deadline)
                 # wait_for can return success when a native coroutine swallows
                 # cancellation. An expired attempt cannot certify this stream.
                 if deadline is not None and asyncio.get_running_loop().time() >= deadline:

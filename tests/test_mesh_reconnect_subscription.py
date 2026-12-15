@@ -139,8 +139,9 @@ async def test_obsolete_subscription_success_cannot_reopen_newer_generation(
 
 
 @pytest.mark.parametrize("resistant", [False, True])
+@pytest.mark.parametrize("stream", ["own-device", "ble_mesh"])
 async def test_subscription_deadline_retries_only_the_missing_stream(
-    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, resistant: bool
+    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, resistant: bool, stream: str
 ) -> None:
     rig = capacity_rig
     observer = rig.harness.observers[0]
@@ -154,8 +155,8 @@ async def test_subscription_deadline_retries_only_the_missing_stream(
 
     async def wedged(request: Any) -> None:
         attempts.append(request.device_id)
-        if request.device_id == "ble_mesh":
-            if attempts.count("ble_mesh") == 1:
+        if request.device_id == stream:
+            if attempts.count(stream) == 1:
                 try:
                     await asyncio.Event().wait()
                 except asyncio.CancelledError:
@@ -177,7 +178,7 @@ async def test_subscription_deadline_retries_only_the_missing_stream(
     assert not rig.bridge.mesh_native_ready()
     release.set()
     await _until(rig.bridge.mesh_native_ready)
-    assert attempts == ["own-device", "ble_mesh", "ble_mesh"]
+    assert attempts == ["own-device", stream, "ble_mesh"]
     assert rig.availability()[-2:] == ["offline", "online"]
 
 
