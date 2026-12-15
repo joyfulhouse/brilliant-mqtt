@@ -587,6 +587,10 @@ class _ShellOperations:
         """Bind this connection's uploads to the action that owns it."""
         self._upload_guard = check
 
+    def transport_closed(self) -> bool:
+        """Inspect transport state without dispatching a new fenced command."""
+        return self._conn is None or self._conn.is_closed()
+
     async def _admit_upload(self) -> None:
         if self._upload_guard is not None:
             await self._upload_guard()

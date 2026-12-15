@@ -118,6 +118,7 @@ class AuthorizedShell:
         self._intent = intent
         self._revoked = False
         self._unknown_dispatch = False
+        self._lost_transport = False
         self._path = path
         self._active: ProvisioningRecord | None = None
         self._replaying = False
@@ -168,6 +169,46 @@ class AuthorizedShell:
             if self.pinned_host_key() != pin:
                 raise panel_ops.PanelOpError("update_owner_changed")
             await self._verify_transfer()
+        except BaseException:
+            self._revoked = True
+            raise
+
+    async def prepare_rollback(self, pin: str) -> None:
+        """Recover a dropped transport once, before dispatching any restore step."""
+        self._authorize()
+        reconnect = self._lost_transport or (
+            isinstance(self._shell, _ShellOperations) and self._shell.transport_closed()
+        )
+        if not self._unknown_dispatch and not reconnect:
+            return
+        active = self._active
+        check = self._rollback_check
+        if (
+            active is None
+            or check is None
+            or active.panel_request.public_key != pin
+            or self.pinned_host_key() != pin
+            or active.transaction_id.hex != self._intent.data.get("transaction")
+        ):
+            raise panel_ops.PanelOpError("provisioning_recovery_required")
+        # Keep the same adapter. A new MutationFence could observe a different
+        # writer's generation and authorize restoration over its changes.
+        try:
+            await check()
+            if reconnect:
+                await self._shell.close()
+                await check()
+                if self.pinned_host_key() != pin:
+                    raise panel_ops.PanelOpError("update_owner_changed")
+                await self._shell.connect()
+                await check()
+                if self.pinned_host_key() != pin:
+                    raise panel_ops.PanelOpError("update_owner_changed")
+            # Consume only the original writer's successor, under its lock.
+            # Never retry the lost command, or a failed restore.
+            if (await self.run("true")).exit_status != 0:
+                raise panel_ops.PanelOpError("panel_writer_unsettled")
+            await check()
         except BaseException:
             self._revoked = True
             raise
@@ -247,7 +288,8 @@ class AuthorizedShell:
             retry, self.retry_layout = self.retry_layout, None
         try:
             result = await self._shell.run(command)
-        except (OSError, asyncssh.Error):
+        except (OSError, asyncssh.Error) as error:
+            self._lost_transport |= isinstance(error, (ConnectionError, asyncssh.ConnectionLost))
             self._unknown_dispatch = True
             raise
         if result.interrupted or result.exit_status < 0:
@@ -285,7 +327,10 @@ class AuthorizedShell:
         else:
             try:
                 await self._shell.put_bytes(data, remote_path, mode)
-            except (OSError, asyncssh.Error):
+            except (OSError, asyncssh.Error) as error:
+                self._lost_transport |= isinstance(
+                    error, (ConnectionError, asyncssh.ConnectionLost)
+                )
                 self._unknown_dispatch = True
                 raise
         self._authorize()
