@@ -95,6 +95,16 @@ _MESH_PANEL = "mesh"
 _MESH_DEVICE_ID = "ble_mesh"
 
 
+def _on_capability(device: BrilliantDevice, *, external: bool = False) -> str:
+    """Describe the native flag and binary value without publishing the value."""
+    on = device.variables.get("on")
+    if on is None:
+        return "invalid" if "on" in device.capture_unknown else "missing"
+    if not on.externally_settable:
+        return "read_only"
+    return "writable" if external and on.value in ("0", "1") else "invalid"
+
+
 @dataclass
 class _CommandSupersession:
     """Keep the original decoder and binding epoch for the ticket's lifetime."""
@@ -268,6 +278,7 @@ class Bridge:
 
         # peripheral_id → most recent BrilliantDevice snapshot.
         self._devices: dict[str, BrilliantDevice] = {}
+        self._mesh_external_targets: dict[tuple[str, tuple[str, str]], dict[str, object]] = {}
         # Camera permission must not inherit discovery's intentionally unpruned cache.
         self._privacy_off = False
         self._privacy_source_generation = getattr(bus, "capture_generation", 0)
@@ -433,6 +444,7 @@ class Bridge:
             task.add_done_callback(lambda completed: self._mesh_feedback_tasks.pop(completed, None))
 
     def _revoke_mesh_read(self, evidence: MeshInventory) -> None:
+        self._mesh_external_targets.clear()
         self._mesh_disabled = True
         self._mesh_read = None
         self._mesh_empty_ok = False
@@ -563,6 +575,7 @@ class Bridge:
         if not self._mesh_scope_active():
             return False
         if provenance is not None and provenance.source_generation != self._mesh_inventory_source:
+            self._mesh_external_targets.clear()
             self._mesh_inventory_source = provenance.source_generation
             self._mesh_invalid_through = -1
             self._mesh_disabled = True
@@ -674,6 +687,7 @@ class Bridge:
             # A push can supersede one member between capture and delivery.
             if not self._stale_mesh_capture(device):
                 self._remember_device(device)
+        self._observe_external_targets(members, devices)
         self._mesh_disabled = False
         self._mesh.enable_feedback()
         return evidence, {
@@ -942,17 +956,12 @@ class Bridge:
             # Preserve the pending overlay without restoring the command route.
             if device.peripheral_id in self._mesh.feedback_view:
                 fields["mesh_write_status"] = "idle"
-            on = device.variables.get("on")
-            if on is None:
-                reason = "invalid" if "on" in device.capture_unknown else "missing"
-            else:
-                reason = "invalid" if on.externally_settable else "read_only"
             flag = device.variables.get("dimmable")
             fields["mesh_load"] = {
                 "type": device.peripheral_type,
-                "on": reason,
+                "on": _on_capability(device),
                 "dimmable": flag.value if flag and flag.value in ("0", "1") else None,
-                "slider_target": self._mesh_slider_target(device.peripheral_id),
+                **self._mesh_slider_fields(device.peripheral_id),
             }
         return fields
 
@@ -1016,7 +1025,38 @@ class Bridge:
             self._mesh_primary_cleared.add(pid)
             self._mesh_primary_topics.pop(pid, None)
 
-    def _mesh_slider_target(self, pid: str) -> str:
+    def _observe_external_targets(
+        self, members: list[BrilliantDevice], devices: list[BrilliantDevice]
+    ) -> None:
+        """Keep only capability evidence for exact targets in this accepted read."""
+        self._mesh_external_targets.clear()
+        configs = {
+            d.peripheral_id: d
+            for d in members
+            if d.peripheral_type == SWITCH_CONFIGURATION_TYPE
+            and self._devices.get(d.peripheral_id) is d
+        }
+        if not configs:
+            return
+        external = {
+            (d.device_id, d.peripheral_id): d
+            for d in devices
+            if d.device_id != _MESH_DEVICE_ID and d.capture_complete
+        }
+        for member in members:
+            if not self._is_mesh_monitor(member):
+                continue
+            pid = member.peripheral_id
+            config = configs.get(f"switch_config:{pid}")
+            slider = config.variables.get("slider_config") if config else None
+            target = decode_slider_config_target(slider.value) if slider else None
+            if target is not None and (device := external.get(target)) is not None:
+                self._mesh_external_targets[pid, target] = {
+                    "type": device.peripheral_type,
+                    "on": _on_capability(device, external=True),
+                }
+
+    def _mesh_slider_fields(self, pid: str) -> dict[str, object]:
         """Classify only the exact paired config. Never expose or route to its IDs."""
         config = self._devices.get(f"switch_config:{pid}")
         if (
@@ -1024,23 +1064,26 @@ class Bridge:
             or config.device_id != _MESH_DEVICE_ID
             or config.peripheral_type != SWITCH_CONFIGURATION_TYPE
         ):
-            return "missing"
+            return {"slider_target": "missing"}
         slider = config.variables.get("slider_config")
         if not slider or not slider.value:
-            return "missing"
+            return {"slider_target": "missing"}
         target = decode_slider_config_target(slider.value)
         if target is None:
-            return "invalid"
+            return {"slider_target": "invalid"}
         if target[0] != _MESH_DEVICE_ID:
-            return "external"
+            return {
+                "slider_target": "external",
+                "external_target": self._mesh_external_targets.get((pid, target)),
+            }
         if target[1] == pid:
-            return "self"
+            return {"slider_target": "self"}
         other = self._devices.get(target[1])
         if other is None or other.device_id != _MESH_DEVICE_ID:
-            return "unseen_mesh"
+            return {"slider_target": "unseen_mesh"}
         if other.kind in (DeviceKind.LIGHT, DeviceKind.SWITCH):
-            return "mapped_mesh"
-        return "unmapped_mesh"
+            return {"slider_target": "mapped_mesh"}
+        return {"slider_target": "unmapped_mesh"}
 
     @staticmethod
     def _same_binding(previous: BrilliantDevice, device: BrilliantDevice) -> bool:
@@ -1263,12 +1306,14 @@ class Bridge:
         lifecycle = self._wired_lifecycle
         if not self._read_feedback_alive(lifecycle):
             return
-        devices = [d for d in await self._bus.get_all() if self._included(d)]
+        devices = await self._bus.get_all()
         if not self._read_feedback_alive(lifecycle):
             return
         self._beat()
         mesh_read = self._settle_mesh_read(devices)
-        await self._reconcile_devices(devices, lifecycle, mesh_read)
+        await self._reconcile_devices(
+            [d for d in devices if self._included(d)], lifecycle, mesh_read
+        )
 
     async def _reconcile_devices(
         self,
@@ -1557,6 +1602,7 @@ class Bridge:
         self._mesh_pending_bindings.clear()
         self._mesh_primary_cleared.clear()
         self._mesh_primary_topics.clear()
+        self._mesh_external_targets.clear()
         self._mesh_invalid_through = max(self._mesh_invalid_through, self._bus.capture_sequence)
         topics = list(self._by_cmd_topic)
         for peripheral_id in self._command_generation:

@@ -7,8 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-15
+
+Integration and panel agent 0.18.1 use ordinal 16. Voice stays at 0.1.1.
+The separate preview client is now 0.1.1.
+
+### Added
+
+- Report the type and on-state category of an external slider target only
+  when the current shared inventory contains its exact paired device and
+  peripheral. Unmatched targets remain unknown. This adds no controls (#307).
+- Add a local read-only inventory tool and an offline Chromium dashboard
+  exercise over anonymous SSH streams. Neither grants display access.
+
 ### Fixed
 
+- Keep mesh loads offline after a reconnect until the native subscription
+  succeeds and a fresh inventory reaches the bridge. Wired controls remain
+  available while the agent retries a failed mesh subscription.
+- Allow capture preflight past inactive, nonpersistent rollback history
+  after HA restarts. Active Repairs still block the action, including those
+  dismissed in the UI. All ownership and backup checks still apply (#219).
 - Include the repository's MIT license alongside `manifest.json` in the HACS ZIP.
 
 ## [0.18.0] - 2026-12-13
@@ -1771,7 +1790,9 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.1...HEAD
+[0.18.1]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.0...v0.18.1
+[0.18.0]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.17.2...v0.18.0
 [0.13.1]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.12.2...v0.13.0
 [0.12.2]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.12.1...v0.12.2

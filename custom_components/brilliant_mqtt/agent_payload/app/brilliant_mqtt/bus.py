@@ -69,6 +69,8 @@ _CONNECT_POLL_S = 0.25
 # caller forever. ``asyncio.wait_for`` preserves the TimeoutError surface that
 # hot-poll callers already handle on the panel's Python 3.10 runtime.
 _READ_DEADLINE_S = 5.0
+_RESUBSCRIBE_TIMEOUT_S = 10.0
+_RESUBSCRIBE_BACKOFF_S = 5.0
 # Caller deadline for a write, measured AFTER the per-device write lock is
 # acquired. Reaching it detaches the caller (TimeoutError) but never cancels
 # the closed-source RPC — it runs on, still holding its device lock (#72).
@@ -645,7 +647,8 @@ class RpcBusAdapter:
         self._reconnect_cbs: list[Callable[[], Awaitable[None]]] = []
         # Re-issues this session's subscription; bound as a closure in start()
         # so the reconnect path never needs panel imports of its own.
-        self._resubscribe: Callable[[], Awaitable[None]] | None = None
+        self._resubscribe: Callable[[float | None], Awaitable[None]] | None = None
+        self._mesh_subscription_pending = False
         # monotonic timestamp of the last inbound push (None: none yet).
         self._last_push: float | None = None
         # Monotonic timestamps of recent processor reconnects (newest last);
@@ -814,6 +817,7 @@ class RpcBusAdapter:
         self._reconnect_times = []
         self._last_push = None
         self._resubscribe = None
+        self._mesh_subscription_pending = False
         # Fresh peer-name suffix per attempt so a ghost registration left by a
         # prior failed attempt can never lock this one out (see _my_name_base).
         self._my_name = _session_client_name(self._my_name_base)
@@ -961,15 +965,28 @@ class RpcBusAdapter:
             own_device_id = obs.get_owning_device_id()
             obs.bind_device_ids(frozenset({own_device_id, *self._extra_device_ids}))
 
-            async def resubscribe() -> None:
+            own_generation: int | None = None
+
+            async def resubscribe(deadline: float | None) -> None:
                 # Re-issue EVERY subscription (own + extras): the closure runs at
                 # connect time AND after each processor reconnect, where the bus
                 # forgets all of this session's subscriptions.
-                await obs.subscribe(SubscriptionRequest(device_id=own_device_id))
+                nonlocal own_generation
+                generation = self._capture_generation
+                if own_generation != generation:
+                    await obs.subscribe(SubscriptionRequest(device_id=own_device_id))
+                    if deadline is not None and loop.time() >= deadline:
+                        raise asyncio.TimeoutError
+                    if generation != self._capture_generation or session != self._session:
+                        return
+                    # Retrying a failed extra must not disturb a working panel stream.
+                    own_generation = generation
                 for extra in self._extra_device_ids:
+                    if generation != self._capture_generation or session != self._session:
+                        return
                     await obs.subscribe(SubscriptionRequest(device_id=extra))
 
-            await resubscribe()
+            await resubscribe(None)
             self._resubscribe = resubscribe
 
             # The pilot showed the notification stream can die and recover with the
@@ -1299,14 +1316,19 @@ class RpcBusAdapter:
             return
         logger.warning("bus processor reconnected; re-subscribing and re-reconciling")
         self._advance_capture_generation()
+        self._mesh_subscription_pending = (
+            "ble_mesh" in self._extra_device_ids and self._resubscribe is not None
+        )
         self._mesh_inventory(
             MeshInventory(0, provenance=self._next_capture_provenance(), phase="begin")
         )
         self._note_push()
         self._note_reconnect()
-        self._spawn(self._after_reconnect(session))
+        self._spawn(self._after_reconnect(session, self._capture_generation))
 
-    async def _after_reconnect(self, session: int | None = None) -> None:
+    async def _after_reconnect(
+        self, session: int | None = None, generation: int | None = None
+    ) -> None:
         """Re-subscribe (belt-and-braces) then notify the bridge to reconcile.
 
         Session-scoped (#88), like :meth:`_drain_pushes`: a slow or
@@ -1318,20 +1340,53 @@ class RpcBusAdapter:
         """
         if session is None:
             session = self._session
-        if self._shutting_down or session != self._session:
-            return
-        if self._resubscribe is not None:
+        if generation is None:
+            generation = self._capture_generation
+
+        def current() -> bool:
+            return (
+                not self._shutting_down
+                and session == self._session
+                and generation == self._capture_generation
+            )
+
+        async def restore(deadline: float | None = None) -> None:
+            if current() and self._resubscribe is not None:
+                await self._resubscribe(deadline)
+                # wait_for can return success when a native coroutine swallows
+                # cancellation. An expired attempt cannot certify this stream.
+                if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                    raise asyncio.TimeoutError
+                if current():
+                    self._mesh_subscription_pending = False
+
+        delay = _RESUBSCRIBE_BACKOFF_S
+        first = True
+        while current():
             try:
-                await self._resubscribe()
+                if self._mesh_subscription_pending:
+                    deadline = asyncio.get_running_loop().time() + _RESUBSCRIBE_TIMEOUT_S
+                    await asyncio.wait_for(restore(deadline), _RESUBSCRIBE_TIMEOUT_S)
+                else:
+                    await restore()
             except Exception:
                 logger.exception("re-subscribe after reconnect failed")
-        for cb in list(self._reconnect_cbs):
-            if self._shutting_down or session != self._session:
+            if not current():
                 return
-            try:
-                await cb()
-            except Exception:
-                logger.exception("reconnect callback failed")
+            # Reconcile the wired side even on failure, then again on recovery.
+            if first or not self._mesh_subscription_pending:
+                for cb in list(self._reconnect_cbs):
+                    if not current():
+                        return
+                    try:
+                        await cb()
+                    except Exception:
+                        logger.exception("reconnect callback failed")
+            if not current() or not self._mesh_subscription_pending:
+                return
+            first = False
+            await asyncio.sleep(delay)
+            delay = min(60.0, delay * 2)
 
     async def get_all(self, *, include_extras: bool = True) -> list[BrilliantDevice]:
         """Return the normalized peripherals of every bridged bus device.
@@ -1369,6 +1424,11 @@ class RpcBusAdapter:
                     if device_id == "ble_mesh" and mesh_boundary is not None
                     else self._next_capture_provenance()
                 )
+                # Keep the generation's begin fence until subscription succeeds.
+                # No mesh read was issued, so don't report a new failure (and
+                # force another retained OFFLINE) on every wired poll.
+                if device_id == "ble_mesh" and self._mesh_subscription_pending:
+                    continue
                 raw_device = await asyncio.wait_for(
                     obs.get_device(device_id), timeout=_READ_DEADLINE_S
                 )

@@ -352,10 +352,99 @@ async def test_paired_slider_is_diagnostic_only(binding: str, category: str) -> 
             "on": "missing",
             "dimmable": "0",
             "slider_target": category,
+            **({"external_target": None} if category == "external" else {}),
         }
         await mqtt.inject(MESH_SET_TOPIC, '{"state":"ON"}')
         assert not bus.commands
         await mqtt.inject("brilliant/mesh/other/set", '{"state":"ON"}')
         assert bus.commands == [("ble_mesh", "other", [VarSet("on", "1")])]
+    finally:
+        await bridge.withdraw()
+
+
+def _external_config(panel: str) -> BrilliantDevice:
+    binding = encode_slider_config(panel, "private-gang", double_tap_scene_id="private-scene")
+    raw = SimpleNamespace(
+        name="Private", peripheral_type=72, variables={"slider_config": _var(binding, True)}
+    )
+    return normalize_peripheral("ble_mesh", f"switch_config:{MESH_PID}", raw)
+
+
+@pytest.mark.parametrize(
+    ("native_type", "on", "writable", "capability"),
+    [
+        (46, None, False, "missing"),
+        (46, "1", True, "writable"),
+        (45, "0", True, "writable"),
+        (27, "1", False, "read_only"),
+        (40, "private-value", True, "invalid"),
+        (999, None, False, "missing"),
+    ],
+)
+async def test_external_target_only_reports_redacted_capability(
+    native_type: int, on: str | None, writable: bool, capability: str
+) -> None:
+    load = _load(46, on=None)
+    config = _external_config("private-panel")
+    target = replace(
+        _load(native_type, device_id="private-panel", on=on, writable=writable),
+        peripheral_id="private-gang",
+        name="private-name",
+    )
+    bus, mqtt, bridge, _, _ = _mesh_bridge([load, config, target])
+    try:
+        await bridge.reconcile()
+        state = json.loads(_mesh_states(mqtt)[-1][1])
+        assert state["mesh_load"] == {
+            "type": 46,
+            "on": "missing",
+            "dimmable": None,
+            "slider_target": "external",
+            "external_target": {"type": native_type, "on": capability},
+        }
+        assert "state" not in state
+        assert all("private-" not in t + p for t, p, _ in mqtt.published)
+        assert all(config.variables["slider_config"].value not in p for _, p, _ in mqtt.published)
+        assert not any(t in _PRIMARY_CONFIGS and p for t, p, _ in mqtt.published)
+        assert MESH_SET_TOPIC not in mqtt.subscriptions
+        await mqtt.inject(MESH_SET_TOPIC, '{"state":"ON"}')
+        assert not bus.commands
+        assert not bus.scoped_reads
+    finally:
+        await bridge.withdraw()
+
+
+async def test_external_target_requires_exact_pair_in_current_shared_read() -> None:
+    load = _load(46, on=None)
+    config = _external_config("private-panel")
+    target = replace(_load(45, device_id="private-panel"), peripheral_id="private-gang")
+    wrong_panel = replace(target, device_id="other-panel")
+    wrong_gang = replace(target, peripheral_id="other-gang")
+    bus, mqtt, bridge, _, _ = _mesh_bridge([load, config, wrong_panel, wrong_gang])
+
+    def diagnostic() -> object:
+        return json.loads(_mesh_states(mqtt)[-1][1])["mesh_load"]["external_target"]
+
+    try:
+        await bridge.reconcile()
+        assert diagnostic() is None
+        bus.set_devices([target, config, load])
+        await bridge.poll_once(await bus.get_all())
+        assert diagnostic() == {"type": 45, "on": "writable"}
+        # The bridge retains configs across omissions. A second monitor bound
+        # to the same target cannot supply this monitor's missing pairing.
+        other = replace(load, peripheral_id="second")
+        other_config = replace(config, peripheral_id="switch_config:second")
+        bus.set_devices([load, target, other, other_config])
+        await bridge.poll_once()
+        assert diagnostic() is None
+        bus.set_devices([load, config, target])
+        await bridge.reconcile()
+        assert diagnostic() == {"type": 45, "on": "writable"}
+        bus.set_devices([load, config])
+        await bridge.poll_once()
+        assert diagnostic() is None
+        assert not bus.scoped_reads
+        assert not bus.commands
     finally:
         await bridge.withdraw()

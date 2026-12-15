@@ -112,6 +112,31 @@ room grant, panel transport or qualified firmware is installed or enabled.
 No activity on this link can substitute for the independently authenticated
 panel opener, local rescue or explicit session consent.
 
+### Offline SSH stdio rehearsal
+
+With the same Linux and Chromium setup, run the synthetic panel leg from
+the repository root. The command takes no arguments.
+
+```sh
+PYTHONPATH=src uv run --no-project --python 3.13 --with playwright==1.66.0 --with pillow==13.0.0 --with asyncssh==2.23.1 python -m tools.kiosk_stdio
+```
+
+The fixture pairs two local AsyncSSH peers on an unnamed Unix socket pair.
+It generates a disposable Ed25519 host key in memory and requires no user
+credentials. `open_display` borrows the already authenticated connection,
+checks the expected SHA-256 host fingerprint before opening a channel and
+requests only the binary `kiosk-offline-v1` subsystem. The fixture supplies
+both the expected pin and the synthetic room binding. There is no listener,
+endpoint argument, shell command, upload, live provider or activation grant.
+
+Chromium renders the bundled lamp demo through `RoomRelay`. Anonymous pipes
+carry frames, input records and synthetic ARM32 touches. The ARMv7 client
+loop runs on the development host with a memory-only simulated framebuffer.
+The first tap must change the lamp pixel. A two-second corner hold then
+returns locally and clears the display. Look for `transport=asyncssh
+pin=verified tap=verified local_return=verified cleared=verified`. This
+rehearsal provides no evidence of hardware compatibility or stock recovery.
+
 ### Office readiness checklist
 
 1. **Allowed without a display handoff:** compare sanitized ABI and unit
@@ -164,7 +189,7 @@ hold is local. Stale or incomplete input is not evidence of readiness.
 uv run --frozen python -m tools.build_kiosk_client /tmp/kiosk-candidate
 ```
 
-The result is `brilliant-ha-kiosk-client-0.1.0.tar.gz` and a JSON inventory
+The result is `brilliant-ha-kiosk-client-0.1.1.tar.gz` and a JSON inventory
 for review. These are separate release assets, not part of the HACS ZIP or
 panel agent. Only the launcher and client modules ship in this candidate.
 Manifest, digest, inventory, firmware profile and exact physical panel must

@@ -9,7 +9,7 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
-NAME = "brilliant-ha-kiosk-client-0.1.0"
+NAME = "brilliant-ha-kiosk-client-0.1.1"
 LAUNCHER = b"""#!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."

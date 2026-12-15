@@ -18,6 +18,7 @@ from homeassistant.auth.models import User
 from homeassistant.core import Context, HomeAssistant, ServiceResponse
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.typing import MqttMockHAClient
 
@@ -328,6 +329,49 @@ async def test_invalid_storage_never_treated_as_absent(case: _Case, suffix: str)
         await case.isolate()
     assert await asyncio.to_thread(path.read_bytes) == b"{not-json"
     case.pin.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("issue", "blocks"),
+    [
+        ("provisioning_rollback_" + "a" * 32, False),
+        ("provisioning_rollback_malformed", True),
+        ("canary_new_address_" + "a" * 32, True),
+        ("fleet_storage_error", True),
+        ("storage_corruption_" + JOURNAL_STORAGE_KEY, True),
+    ],
+)
+async def test_repair_history_after_restart(
+    case: _Case, monkeypatch: pytest.MonkeyPatch, issue: str, blocks: bool
+) -> None:
+    registry = ir.async_get(case.hass)
+    ir.async_create_issue(
+        case.hass,
+        DOMAIN,
+        issue,
+        is_fixable=False,
+        severity=ir.IssueSeverity.ERROR,
+        translation_key="needs_attention",
+    )
+    entry = registry.issues[DOMAIN, issue]
+    registry.async_ignore(DOMAIN, issue, True)
+    with pytest.raises(HomeAssistantError, match="capture_recovery_pending"):
+        await case.isolate()
+    case.pin.assert_not_awaited()
+
+    # Exercise HA's actual reload of nonpersistent repair metadata.
+    history = {"issues": [entry.to_json()]}
+    monkeypatch.setattr(registry._store, "async_load", AsyncMock(return_value=history))
+    await registry._async_load()
+    previous = registry.issues[DOMAIN, issue]
+    assert not previous.active and not previous.is_persistent
+    if blocks:
+        with pytest.raises(HomeAssistantError, match="capture_recovery_pending"):
+            await case.call()
+        case.pin.assert_not_awaited()
+    else:
+        assert await case.call() == {"status": "eligible", "capture_id": "1" * 32}
+    assert registry.issues[DOMAIN, issue] is previous
 
 
 async def test_intent_changed_after_preflight(case: _Case, monkeypatch: pytest.MonkeyPatch) -> None:

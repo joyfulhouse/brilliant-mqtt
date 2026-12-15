@@ -294,15 +294,21 @@ class _Owner:
                     or _pin(data, fingerprint=panel.identity_fingerprint) == self.identity
                 ):
                     raise _Refusal("capture_owner_changed")
-        if any(
-            domain == DOMAIN
-            and issue.startswith(
-                ("canary_new_address_", "fleet_storage_", "provisioning_rollback_")
-            )
-            or issue.startswith("storage_corruption_" + JOURNAL_STORAGE_KEY)
-            for domain, issue in ir.async_get(self.hass).issues
-        ):
-            raise _Refusal("capture_recovery_pending")
+        for (domain, issue), repair in ir.async_get(self.hass).issues.items():
+            if issue.startswith("storage_corruption_" + JOURNAL_STORAGE_KEY):
+                raise _Refusal("capture_recovery_pending")
+            if domain != DOMAIN:
+                continue
+            if issue.startswith(("canary_new_address_", "fleet_storage_")):
+                raise _Refusal("capture_recovery_pending")
+            # HA retains inactive metadata for nonpersistent repairs across
+            # restarts. Dismissing a live repair leaves it active.
+            if issue.startswith("provisioning_rollback_") and (
+                repair.active
+                or repair.is_persistent
+                or not re.fullmatch(r"provisioning_rollback_[0-9a-f]{32}", issue)
+            ):
+                raise _Refusal("capture_recovery_pending")
 
     def check_soaks(self, rows: tuple[RetainedRollback, ...], data: Mapping[str, Any]) -> None:
         reserved = {data["capture_id"], self.deployment, data["historical_deployment_id"]}
