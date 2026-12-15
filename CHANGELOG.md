@@ -28,6 +28,8 @@ The separate preview client is now 0.1.1.
 - Allow capture preflight past inactive, nonpersistent rollback history
   after HA restarts. Active Repairs still block the action, including those
   dismissed in the UI. All ownership and backup checks still apply (#219).
+- Recognize an expired pre-publication checkpoint from the exact 0.18.0
+  release during reconciliation after an integration upgrade (#219).
 - Include the repository's MIT license alongside `manifest.json` in the HACS ZIP.
 
 ## [0.18.0] - 2026-12-13
