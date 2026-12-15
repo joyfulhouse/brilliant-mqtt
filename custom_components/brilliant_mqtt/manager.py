@@ -118,6 +118,7 @@ from .shell import (
     PanelShell,
     RunResult,
     _LegacyAsyncsshShell,
+    _ShellOperations,
 )
 from .update_intent import AuthorizedShell, UpdateIntent
 from .voice_payload import VoicePayloadError, async_fetch_voice_payload
@@ -2274,9 +2275,20 @@ class PanelManager:
                             shell.retry_archive = partial(
                                 self._async_retry_archive, intent, shell, raw_shell
                             )
+
+                            def report_bytes(sent: int, total: int) -> None:
+                                self.update_status.update(bytes_sent=sent, bytes_total=total)
+                                _p(40 + 39 * sent // max(1, total))
+
+                            if isinstance(raw_shell, _ShellOperations):
+                                raw_shell.track_upload(panel_ops._STAGING_TARBALL, report_bytes)
                             try:
                                 await panel_ops.deploy_payload(shell, str(_payload_dir()), version)
                             finally:
+                                if isinstance(raw_shell, _ShellOperations):
+                                    raw_shell.track_upload(panel_ops._STAGING_TARBALL, None)
+                                self.update_status.pop("bytes_sent", None)
+                                self.update_status.pop("bytes_total", None)
                                 shell.retry_archive = None
                             self.update_status["stage"] = "activation"
                             _p(80)

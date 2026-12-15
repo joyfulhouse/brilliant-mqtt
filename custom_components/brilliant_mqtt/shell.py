@@ -583,6 +583,10 @@ class _ShellOperations:
         self._reached_auth = False
         self._fence = MutationFence()
         self._upload_guard: Callable[[], Awaitable[None]] | None = None
+        self._progress: tuple[str, Callable[[int, int], None]] | None = None
+
+    def track_upload(self, path: str, report: Callable[[int, int], None] | None) -> None:
+        self._progress = (path, report) if report is not None else None
 
     def guard_uploads(self, check: Callable[[], Awaitable[None]]) -> None:
         """Bind this connection's uploads to the action that owns it."""
@@ -727,6 +731,9 @@ class _ShellOperations:
 
     async def put_bytes(self, data: bytes, remote_path: str, mode: int) -> None:
         conn = self._require_conn()
+        report = self._progress[1] if self._progress and self._progress[0] == remote_path else None
+        if report is not None:
+            report(0, len(data))
         async with asyncio.timeout(_OPERATION_TIMEOUT):
             async with await self._fence.open_sftp(conn) as sftp:
                 # The secret must never sit with wrong permissions: attrs sets the
@@ -742,7 +749,20 @@ class _ShellOperations:
                     await self._admit_upload()
                     await f.chmod(mode)  # converge pre-existing files; no-op on fresh creates
                     await self._admit_upload()
-                    await f.write(data)
+                    if report is None:
+                        await f.write(data)
+                        return
+                    # Keep AsyncSSH's pipelining within each batch. Count only
+                    # completed writes, never bytes merely queued for dispatch.
+                    sent = 0
+                    while sent < len(data):
+                        if sent:
+                            await self._admit_upload()
+                        batch = data[sent : sent + 256 * 1024]
+                        if await f.write(batch) != len(batch):
+                            raise OSError("short staging write")
+                        sent += len(batch)
+                        report(sent, len(data))
 
     async def _async_upload_file(
         self,
