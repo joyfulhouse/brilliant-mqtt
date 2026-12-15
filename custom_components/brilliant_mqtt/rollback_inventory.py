@@ -104,20 +104,29 @@ def _capture(parent: int, expected: dict[str, Any]) -> str | None:
         return None
 
 
-def _inventory(root: str, expected: dict[str, Any] | None) -> str:
+def _inventory(
+    root: str, expected: dict[str, Any] | None, replacement: dict[str, Any] | None = None
+) -> str:
+    _require(replacement is None or expected is not None)
     try:
         os.lstat(root)
     except FileNotFoundError:
         _require(expected is None)
         return "ready"
     with _directory(root) as panel:
-        target = None
+        pins: dict[str, str] = {}
         if _present(panel, ".rollback"):
             with _directory(".rollback", panel, private=True) as parent:
-                names = _names(parent, 1)
+                names = _names(parent, 1 if replacement is None else 2)
                 if expected is not None:
-                    _require(names == {expected["identifier"]})
-                    target = _capture(parent, expected)
+                    references = [expected] if replacement is None else [expected, replacement]
+                    _require(len(names) == len(references))
+                    _require(names == {ref["identifier"] for ref in references})
+                    for ref in references:
+                        target = _capture(parent, ref)
+                        if target is not None:
+                            _require(target not in pins)
+                            pins[target] = ref["identifier"]
                 elif names:
                     name = names.pop()
                     _require(re.fullmatch("[0-9a-f]{32}", name) is not None)
@@ -136,19 +145,19 @@ def _inventory(root: str, expected: dict[str, Any] | None) -> str:
                     with _directory(name, releases) as release:
                         if not _present(release, ".rollback-retained"):
                             continue
-                        _require(target == root + "/releases/" + name)
-                        if expected is None:
-                            raise AmbiguousInventory
+                        path = root + "/releases/" + name
+                        _require(path in pins)
                         pin = _read(release, ".rollback-retained", 32)
-                        _require(pin == expected["identifier"].encode("ascii"))
-                        target = None
-        _require(target is None)
+                        _require(pin == pins.pop(path).encode("ascii"))
+        _require(not pins)
     return "ready"
 
 
-def inventory(root: str, expected: dict[str, Any] | None) -> str:
+def inventory(
+    root: str, expected: dict[str, Any] | None, replacement: dict[str, Any] | None = None
+) -> str:
     """Return a fixed code only. Never expose identifiers, paths or capture contents."""
     try:
-        return _inventory(root, expected)
+        return _inventory(root, expected, replacement)
     except AmbiguousInventory:
         return "ambiguous"

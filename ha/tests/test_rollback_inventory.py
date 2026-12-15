@@ -278,3 +278,27 @@ async def test_duplicate_address_blocks_retirement_before_contact(
         await manager.async_canary_operation("finalize", str(row.record.transaction_id))
     assert not contacts
     assert await journal.async_retained(row.record.transaction_id) == row
+
+
+async def test_only_rollover_accepts_exact_pair(tmp_path: Path) -> None:
+    shell = RehearsalShell(tmp_path)
+    shell.install(release=False)
+    snapshot = await panel_ops.snapshot_panel(shell)
+    prior = await panel_ops.capture_baseline(shell, snapshot)
+    successor = await panel_ops.capture_baseline(shell, snapshot)
+    first, second = prior.baseline, successor.baseline
+    assert first and second and first.identifier != second.identifier
+    with pytest.raises(panel_ops.PanelOpError):
+        await panel_ops.check_rollback_slot(shell, first)
+    await panel_ops.check_rollback_slot(shell, first, replacement=second)
+    for other in (first, replace(second, digest="f" * 64), replace(second, identifier=uuid4().hex)):
+        with pytest.raises(panel_ops.PanelOpError):
+            await panel_ops.check_rollback_slot(shell, first, replacement=other)
+    extra = shell.panel / ".rollback" / uuid4().hex
+    extra.mkdir()
+    with pytest.raises(panel_ops.PanelOpError):
+        await panel_ops.check_rollback_slot(shell, first, replacement=second)
+    extra.rmdir()
+    await panel_ops.finalize_baseline(shell, prior)
+    await panel_ops.check_rollback_slot(shell, second)
+    await panel_ops.verify_baseline(shell, successor)

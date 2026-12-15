@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import ipaddress
 import logging
 import re
 from collections.abc import Callable, Coroutine, Mapping
@@ -217,6 +218,18 @@ _JOURNAL_ERROR_CODES = frozenset(
         "subentry_creation_not_proven",
     }
 )
+
+
+def normalized_panel_host(host: str) -> str:
+    """Compare literal addresses and DNS spellings without a network lookup."""
+    normalized = host.strip().casefold().rstrip(".")
+    try:
+        address = ipaddress.ip_address(normalized)
+    except ValueError:
+        return normalized
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return str(address.ipv4_mapped)
+    return str(address)
 
 
 class ProvisioningJournalError(ValueError):
@@ -1456,6 +1469,57 @@ class ProvisioningJournal:
     async def async_retained_records(self) -> tuple[RetainedRollback, ...]:
         async with self._coordinator.lock:
             return tuple((await self._async_retained_load()).values())
+
+    async def async_begin_rollover(
+        self,
+        expected: RetainedRollback,
+        successor: ProvisioningRecord,
+        authorize: Callable[[], None],
+        before_save: Callable[[], None],
+    ) -> None:
+        """Persist the replacement owner in the same write that permits old deletion."""
+        async with self._coordinator.lock:
+            records = await self._async_retained_load()
+            old = expected.record
+            key = str(old.transaction_id)
+            new_key = str(successor.transaction_id)
+            await self._async_assert_action_row(records.get(key), expected, None, authorize)
+            prior = old.prior_snapshot.baseline
+            new = successor.prior_snapshot.baseline
+            before, after = old.panel_request, successor.panel_request
+            if (
+                expected.state != "soak"
+                or successor.operation is not ProvisioningOperation.UPDATE
+                or successor.phase is not ProvisioningPhase.STAGED
+                or new_key in records
+                or len(records) >= 256
+                or prior is None
+                or new is None
+                or prior.identifier == new.identifier
+                or prior.digest == new.digest
+                or before.slug != after.slug
+                or before.fingerprint != after.fingerprint
+                or before.public_key != after.public_key
+                or before.host != after.host
+                or before.selected_components != after.selected_components
+                or any(
+                    item.record.panel_request.fingerprint == after.fingerprint
+                    or item.record.panel_request.slug == after.slug
+                    or item.record.panel_request.public_key == after.public_key
+                    or normalized_panel_host(item.record.panel_request.host)
+                    == normalized_panel_host(after.host)
+                    or (capture := item.record.prior_snapshot.baseline) is None
+                    or capture.identifier in (prior.identifier, new.identifier)
+                    or capture.digest in (prior.digest, new.digest)
+                    for name, item in records.items()
+                    if name != key
+                )
+            ):
+                raise ProvisioningJournalError("invalid_journal_transition")
+            records[key] = replace(expected, state="finalizing")
+            records[new_key] = RetainedRollback(successor)
+            before_save()
+            await self._async_retained_save(records, secrets=_storage_secrets(successor))
 
     async def async_begin_ownerless_finalize(self, expected: RetainedRollback) -> RetainedRollback:
         """Publish fresh operator intent only for this exact verified, ownerless restore."""
