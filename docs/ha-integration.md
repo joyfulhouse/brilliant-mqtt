@@ -523,6 +523,34 @@ installed agent with the bundled version. During a staged rollout or after a
 rollback, those two values can differ. Older releases also shipped some
 integration updates with an earlier agent version.
 
+### Follow a Bridge update
+
+Open the panel's **Bridge** update entity in Home Assistant. Its details
+show the native progress bar and a short status message. Multiple Bridge
+installs in the same HA instance run in request order. **Queued #1** is
+next after the active install. Waiting panels show an indeterminate bar
+and their retry deadlines have not started. A connection retry keeps the
+active panel's place while the manager releases SSH for other work.
+Direct services such as `brilliant_mqtt.redeploy` keep their own behavior.
+
+The percentage follows the manager's reported milestones. Waiting for panel
+access, connecting, checking versions, protecting rollback, transferring,
+applying changes and checking health can take different amounts of time.
+With a manager that reports transfer bytes, the display also shows bytes
+sent for the current attempt. A resend can restart that count.
+A retry countdown is approximate. When
+it reaches zero the next attempt may still be waiting for panel access.
+
+In **Developer Tools → States**, look for `in_progress`, `update_percentage`,
+`release_summary`, `update_stage` and `update_outcome`. Waiting installs
+also expose `queue_position`. During an install, `attempt`, `next_attempt`,
+`retry_in_seconds`, `bytes_sent` and `bytes_total` appear when applicable.
+Completion clears the bar. Check the installed version reported by the
+panel. On failure, follow the summary and inspect Repairs before retrying.
+For a retained rollback, review the [canary procedure](canary-rollback.md)
+and preserve the backup. The outcome remains visible until the next install
+or reload. Reloading drops waiting installs for the unloaded entities.
+
 ### Detached input sliders
 
 For sliders opted in through the agent's `VIRTUAL_SLIDERS_JSON`, use the
