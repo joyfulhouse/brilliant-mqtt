@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shape. It never settles or confirms a write, and the mode path's
   conservative timeout is unchanged. docs/issue-142-mode-noop-evidence.md
   lists the on-panel capture needed to validate it (Refs #142).
+- Add `tools/check_group_rx.py`, read-only, stdlib-only checks for the #173
+  broadcast-reception recurrence watch. `rx` compares a panel's received
+  packet and multicast counters over a bounded window. `neigh` summarises
+  `ip -j neigh show` output on the broker host. Both print a compact
+  pass/fail verdict without addresses, MACs or hostnames (Refs #173).
 
 ### Changed
 
