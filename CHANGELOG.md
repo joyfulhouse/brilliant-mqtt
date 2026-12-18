@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `tools/capture_slider_events.py`, a read-only helper for slider field
+  reports. It subscribes to one panel's slider topics for a bounded window, or
+  replays a timestamped `mosquitto_sub` dump or Home Assistant history export.
+  It prints a redacted event sequence with millisecond offsets, the agent
+  version, mode and windows, and checks for a single settled swipe followed by
+  the intended multi-tap with no extra bottom tap. It never publishes or stores
+  credentials (Refs #246).
 - Integration diagnostics gain an `add_panel_blockers` section that states
   which condition blocks adding a panel again: an unfinished install journal,
   or a retained baseline whose panel is no longer configured. It also reports
