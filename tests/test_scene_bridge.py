@@ -1366,7 +1366,9 @@ async def test_failed_terminal_result_publish_retries_until_delivered(tmp_path: 
     await mqtt.inject(scene_command_topic(_PANEL), _command(command_id, "scene", "all_off"))
     # #94: confirming execution stamped at the command baseline (_NOW_MS).
     await bus.emit(_execution("all_off", _NOW_MS))
-    for _ in range(200):
+    # The first delivery attempt follows background persistence; same bound as
+    # the other _wait_for_* helpers.
+    for _ in range(5000):
         if mqtt.failed:
             break
         await asyncio.sleep(0.001)
@@ -1595,7 +1597,7 @@ async def test_event_publish_without_puback_replays_same_key_at_qos1(tmp_path: P
     await mqtt.inject(scene_command_topic(_PANEL), _command(command_id, "scene", "all_off"))
     # #94: confirming execution stamped at the command baseline (_NOW_MS).
     await bus.emit(_execution("all_off", _NOW_MS))
-    for _ in range(200):
+    for _ in range(5000):
         if mqtt.event_attempts >= 1:
             break
         await asyncio.sleep(0.001)
@@ -1650,7 +1652,7 @@ async def test_result_publish_without_puback_replays_same_command_id_at_qos1(
     # #94: confirming execution stamped at the command baseline (_NOW_MS).
     await bus.emit(_execution("all_off", _NOW_MS))
     await _wait_for_publish(mqtt, scene_event_topic(_PANEL))
-    for _ in range(200):
+    for _ in range(5000):
         if mqtt.result_attempts >= 1:
             break
         await asyncio.sleep(0.001)
@@ -1790,7 +1792,7 @@ async def test_lost_puback_after_broker_receipt_republishes_identical_duplicate_
     # #94: confirming execution stamped at the command baseline (_NOW_MS).
     await bus.emit(_execution("all_off", _NOW_MS))
     await _wait_for_publish(mqtt, scene_result_topic(command_id))
-    for _ in range(200):
+    for _ in range(5000):
         if mqtt.result_attempts >= 1:
             break
         await asyncio.sleep(0.001)
@@ -2542,7 +2544,7 @@ async def test_cancelled_persistence_keeps_snapshot_writes_serial_and_newest_win
     finally:
         release_first_write.set()
 
-    for _ in range(200):
+    for _ in range(5000):
         try:
             persisted = json.loads(path.read_text())
             if persisted["watermarks"][_PANEL]["all_off"]["executed_at_ms"] == 200:
@@ -2934,7 +2936,7 @@ async def test_shutdown_abandons_cancellation_resistant_unsubscribe_tasks(
         assert len(bridge._abandoned_cleanup_tasks) == 2
     finally:
         mqtt.release.set()
-    for _ in range(200):
+    for _ in range(5000):
         if not bridge._abandoned_cleanup_tasks:
             break
         await asyncio.sleep(0.001)
@@ -2961,7 +2963,7 @@ async def test_restart_is_fail_closed_until_abandoned_unsubscribe_finishes(
         assert mqtt.subscriptions == []
     finally:
         mqtt.release.set()
-    for _ in range(200):
+    for _ in range(5000):
         if not bridge._abandoned_cleanup_tasks:
             break
         await asyncio.sleep(0.001)
