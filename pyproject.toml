@@ -25,6 +25,9 @@ dev = [
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+    "real_writer_start: use real writer start ticks in the bus-watchdog chain-origin test (#143)",
+]
 
 [tool.ruff]
 target-version = "py310"
