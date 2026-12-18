@@ -499,6 +499,52 @@ Synthetic shape (not an incident record):
   [#173 handshake evidence](../TROUBLESHOOTING.md#one-panel-times-out-connecting-to-the-broker-while-others-connect)
   cannot be inferred from native peer records, or vice versa.
 
+#### Build a record from an exported bus log
+
+[`tools/summarize_peer_churn.py`](../../tools/summarize_peer_churn.py) is a
+read-only, stdlib-only summariser for a leader bus log you already exported
+(for example `journalctl -o short-iso-precise`, `short-unix` or
+`short-monotonic`). It reads `--file` or stdin, prints JSON and never prints
+raw peer IDs, hostnames or PIDs:
+
+```sh
+python3 tools/summarize_peer_churn.py --file "$leader_bus_log" \
+  --connect '<regex with (?P<peer>...) and optional (?P<link>...)>' \
+  --disconnect '<regex with (?P<peer>...) and optional (?P<link>...)>'
+```
+
+Peers become aliases `1..n` in first-appearance order. Each gets line counts
+for `No available client for peer` and `Could not forward request to owning
+device`, failure incidents (failure lines for one peer within `--incident-ms`
+of the incident's first line, default 1000, count once), connects,
+disconnects, unpaired disconnects, link lifetime `count`/`min`/`median`/`max`
+and first/last offsets from the log's first timestamp. `--alias-key PATH`
+writes the private alias-to-ID map to a new mode-0600 file and refuses to
+overwrite one. Keep that file with private evidence.
+
+The line patterns are **assumptions to validate** against your own log. The
+two failure patterns default to the wording quoted in #225 and take the token
+after it, without trailing `.`, `:`, `!` or `?`, as the peer ID. Override them with `--no-client` and
+`--forward-failed`. Connect and disconnect lines have no default because their
+format is not documented here: without `--connect`/`--disconnect` the report
+has failures only. Every pattern needs a named `peer` group. A `link` group
+pairs edges by connection; without one, a disconnect pairs only when exactly
+one connection to that peer is open, otherwise it is unpaired. Lines without
+a leading timestamp are counted in `untimed_matches` and skipped;
+`out_of_order_lines` counts timestamps that went backwards. Events are then
+sorted by time.
+
+Add `--owner <peer-id> --origin <log timestamp of trace 0 ms>
+--uncertainty-ms N` to also emit `peer_window` for that owner in the shape
+above, with owner, session and fresh link aliases numbered from 1. `--origin` must use the
+log's timestamp format, and a log that mixes formats is refused. Owner
+events before `--origin` are dropped and counted in
+`owner_events_before_origin`. `coverage_ms` stays `null` unless you pass
+`--coverage-complete`, which asserts that the log is one uninterrupted native
+session with no gaps: the tool cannot prove that. You still need the verified
+load-to-owner mapping, the clock alignment and the session bounds described
+above; the summariser only turns the log into rows.
+
 ### Separate operator evidence
 
 - **#173:** The [October recovery record](../live-issue-investigation-2026-10-23.md#2026-10-26-follow-up-on-ap-recovery)
