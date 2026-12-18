@@ -82,6 +82,16 @@ from .support import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_RELEASE_OVERRIDE_LABEL = " Release override binding (only after identity refusal): "
+
+
+def _release_override_notice(refusal: Mapping[str, object] | None) -> str:
+    """Show the override label only with a binding to review (Refs #226)."""
+    if not refusal:
+        return ""
+    return _RELEASE_OVERRIDE_LABEL + json.dumps(dict(refusal))
+
+
 PANEL_ADD_IDLE_TIMEOUT_SECONDS = 15 * 60
 
 
@@ -905,9 +915,7 @@ class _PanelOnboardingMixin:
             errors=errors or ({"base": failure.code} if failure is not None else {}),
             description_placeholders={
                 **_facts_placeholders(facts),
-                "release_override": json.dumps(dict(self._identity_refusal))
-                if self._identity_refusal
-                else "",
+                "release_override_notice": _release_override_notice(self._identity_refusal),
                 **(
                     failure.placeholders()
                     if failure is not None

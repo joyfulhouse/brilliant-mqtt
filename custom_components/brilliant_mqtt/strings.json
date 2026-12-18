@@ -223,7 +223,7 @@
         },
         "panel_confirm": {
           "title": "Confirm Brilliant panel",
-          "description": "Detected `{hostname}` ({model}, {architecture}) with SSH fingerprint `{fingerprint}`. Name the panel to continue. Home Assistant will verify durable fleet storage before making any panel changes. [Open troubleshooting]({documentation_url}) Release override binding (only after identity refusal): {release_override}",
+          "description": "Detected `{hostname}` ({model}, {architecture}) with SSH fingerprint `{fingerprint}`. Name the panel to continue. Home Assistant will verify durable fleet storage before making any panel changes. [Open troubleshooting]({documentation_url}){release_override_notice}",
           "data": {
             "name": "Panel name",
             "release_override": "Reviewed single-operation release override"
