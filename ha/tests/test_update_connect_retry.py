@@ -37,8 +37,10 @@ from custom_components.brilliant_mqtt.manager import (
     _CONNECT_RETRY_MAX_ATTEMPTS,
     PanelManager,
     _classify_transient_connect_failure,
+    _failure_errno,
     _HostKeyChanged,
 )
+from custom_components.brilliant_mqtt.mutation_fence import PanelWriterError
 from custom_components.brilliant_mqtt.shell import PanelShell, RunResult
 from tests.fakes import FakeShell
 from tests.test_init import ENTRY_DATA
@@ -47,6 +49,16 @@ _PANEL_ADDRESS = str(ENTRY_DATA[CONF_HOST])
 # asyncio's real message for a failed TCP connect carries the panel address.
 _UNREACHABLE = OSError(errno.EHOSTUNREACH, f"Connect call failed ('{_PANEL_ADDRESS}', 22)")
 _CONNECT_SUMMARY = "agent update could not connect to the panel"
+_UNREACHABLE_ERRNO = " (errno 113 EHOSTUNREACH)"
+
+
+def _errno_text(error: BaseException) -> str:
+    """The address-free errno suffix a summary carries for an OS-level failure."""
+    if isinstance(error, OSError) and error.errno is not None:
+        return f" (errno {error.errno} {errno.errorcode[error.errno]})"
+    return ""
+
+
 _SHUTDOWN_SUMMARY = "agent update stopped before connecting because the integration is unloading"
 _POST_AUTH_FAILURES = [
     TimeoutError(),
@@ -192,6 +204,94 @@ def test_connect_failure_classification(error: BaseException, reason: str | None
     assert _classify_transient_connect_failure(error) == reason
 
 
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            OSError(errno.EHOSTUNREACH, f"Connect call failed ('{_PANEL_ADDRESS}', 22)"),
+            (113, "EHOSTUNREACH"),
+        ),
+        (OSError(errno.EACCES, "Permission denied"), (errno.EACCES, "EACCES")),
+        (ConnectionResetError(errno.ECONNRESET, "reset"), (errno.ECONNRESET, "ECONNRESET")),
+        (socket.gaierror(socket.EAI_AGAIN, "Temporary failure"), (socket.EAI_AGAIN, "EAI_AGAIN")),
+        (OSError(9999, "unknown"), (9999, "unknown")),
+        (OSError("panel SSH session could not be closed"), None),
+        (TimeoutError(), None),
+        (asyncssh.ConnectionLost("lost"), None),
+        (ValueError("identity"), None),
+        (None, None),
+    ],
+)
+def test_failure_errno_keeps_only_number_and_symbolic_name(
+    error: BaseException | None, expected: tuple[int, str] | None
+) -> None:
+    assert _failure_errno(error) == expected
+
+
+def test_failure_errno_unwraps_a_writer_refusal_cause() -> None:
+    wrapped = PanelWriterError("panel_writer_unsettled")
+    wrapped.__cause__ = OSError(errno.ENETUNREACH, "Network is unreachable")
+
+    assert _failure_errno(wrapped) == (errno.ENETUNREACH, "ENETUNREACH")
+
+
+async def test_permanent_connect_failure_keeps_its_errno(
+    hass: HomeAssistant,
+    payload_dir: Path,
+    clock: _Clock,
+    spies: _Spies,
+    shells: _Shells,
+) -> None:
+    """#219: a non-transient errno is not retried but is still reported."""
+    shells.scripted.append(FakeShell(connect_error=OSError(errno.EACCES, _PANEL_ADDRESS)))
+    manager = _manager(hass)
+
+    with pytest.raises(HomeAssistantError) as raised:
+        await manager.async_update_agent()
+
+    assert clock.sleeps == []
+    assert manager.update_status["stage"] == "connect"
+    assert manager.update_status["error"] == "connect_failed"
+    assert manager.update_status["errno"] == errno.EACCES
+    assert manager.update_status["errno_name"] == "EACCES"
+    assert raised.value.translation_placeholders == {
+        "error": f"{_CONNECT_SUMMARY} (errno {errno.EACCES} EACCES)"
+    }
+    assert _PANEL_ADDRESS not in repr(raised.value.translation_placeholders)
+    assert _PANEL_ADDRESS not in repr(manager.update_status)
+
+
+async def test_errno_after_connect_keeps_the_failing_stage(
+    hass: HomeAssistant,
+    payload_dir: Path,
+    clock: _Clock,
+    spies: _Spies,
+    shells: _Shells,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#219: a dropped link during admission reports that stage and its errno."""
+
+    async def dropped(*_args: object, **_kwargs: object) -> None:
+        raise ConnectionResetError(errno.ECONNRESET, f"reset by ('{_PANEL_ADDRESS}', 22)")
+
+    monkeypatch.setattr(panel_ops, "check_rollback_slot", dropped)
+    manager = _manager(hass)
+
+    with pytest.raises(HomeAssistantError) as raised:
+        await manager.async_update_agent()
+
+    assert manager.update_status["stage"] == "admission"
+    assert manager.update_status["error"] == "update_failed"
+    assert manager.update_status["errno"] == errno.ECONNRESET
+    assert manager.update_status["errno_name"] == "ECONNRESET"
+    placeholders = raised.value.translation_placeholders
+    assert placeholders is not None
+    placeholder = placeholders["error"]
+    assert placeholder.endswith(f"(errno {errno.ECONNRESET} ECONNRESET)")
+    assert _PANEL_ADDRESS not in placeholder
+    assert _PANEL_ADDRESS not in repr(manager.update_status)
+
+
 async def test_transient_connect_failure_then_success_updates_once(
     hass: HomeAssistant,
     payload_dir: Path,
@@ -261,7 +361,17 @@ async def test_exhausted_connect_retries_fail_typed_without_mutation(
     assert shells.connects == [1] * _CONNECT_RETRY_MAX_ATTEMPTS
     # Capped exponential backoff: 5, 10, 20, 30 (cap) with jitter pinned to 1.0.
     assert clock.sleeps == [5.0, 10.0, 20.0, 30.0]
-    summary = f"{_CONNECT_SUMMARY} after {_CONNECT_RETRY_MAX_ATTEMPTS} attempts"
+    summary = (
+        f"{_CONNECT_SUMMARY} after {_CONNECT_RETRY_MAX_ATTEMPTS} attempts (errno 113 EHOSTUNREACH)"
+    )
+    # #219: the connection stage and its errno survive, the address does not.
+    assert manager.update_status == {
+        "stage": "connect",
+        "attempt": _CONNECT_RETRY_MAX_ATTEMPTS,
+        "error": "host_unreachable",
+        "errno": errno.EHOSTUNREACH,
+        "errno_name": "EHOSTUNREACH",
+    }
     assert raised.value.translation_key == "update_failed"
     assert raised.value.translation_placeholders == {"error": summary}
     assert raised.value.__cause__ is None
@@ -300,7 +410,7 @@ async def test_permanent_connect_failure_is_not_retried(
 
     assert shells.connects == [1]
     assert clock.sleeps == []
-    assert raised.value.translation_placeholders == {"error": _CONNECT_SUMMARY}
+    assert raised.value.translation_placeholders == {"error": _CONNECT_SUMMARY + _errno_text(error)}
     assert spies.admissions == 0
 
 
@@ -365,7 +475,7 @@ async def test_transient_failure_during_opt_in_repin_is_not_retried(
 
     assert shells.connects == [1, 1]
     assert clock.sleeps == []
-    assert raised.value.translation_placeholders == {"error": _CONNECT_SUMMARY}
+    assert raised.value.translation_placeholders == {"error": _CONNECT_SUMMARY + _UNREACHABLE_ERRNO}
 
 
 async def test_transient_then_permanent_failure_stops_and_counts_attempts(
@@ -428,7 +538,7 @@ async def test_overall_deadline_bounds_retries(
     assert clock.sleeps == [5.0, 10.0]
     assert clock.now - start <= _CONNECT_RETRY_DEADLINE_S + 40.0
     assert raised.value.translation_placeholders == {
-        "error": f"{_CONNECT_SUMMARY} after 3 attempts"
+        "error": f"{_CONNECT_SUMMARY} after 3 attempts{_UNREACHABLE_ERRNO}"
     }
     assert spies.admissions == 0
 
@@ -581,7 +691,7 @@ async def test_retry_lock_wait_past_the_deadline_gives_up_without_connecting(
         await update
 
     assert shells.connects == [1]
-    assert raised.value.translation_placeholders == {"error": _CONNECT_SUMMARY}
+    assert raised.value.translation_placeholders == {"error": _CONNECT_SUMMARY + _UNREACHABLE_ERRNO}
     assert spies.admissions == 0
 
 
@@ -611,7 +721,7 @@ async def test_retry_lock_wait_is_bounded_by_the_deadline(
         await asyncio.wait_for(update, timeout=5)
 
     assert shells.connects == [1]
-    assert raised.value.translation_placeholders == {"error": _CONNECT_SUMMARY}
+    assert raised.value.translation_placeholders == {"error": _CONNECT_SUMMARY + _UNREACHABLE_ERRNO}
     lock.release()
 
 
@@ -633,7 +743,7 @@ async def test_failure_after_authentication_began_is_not_retried(
 
     assert shells.connects == [1]
     assert clock.sleeps == []
-    assert raised.value.translation_placeholders == {"error": _CONNECT_SUMMARY}
+    assert raised.value.translation_placeholders == {"error": _CONNECT_SUMMARY + _errno_text(error)}
 
 
 @pytest.mark.parametrize("error", _POST_AUTH_FAILURES)
