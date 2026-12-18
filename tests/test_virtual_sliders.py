@@ -1523,10 +1523,17 @@ class _InputRig(_RecoveryRig):
         self.host = FakeVirtualPeripheralHost(spec, cb)
         return self.host
 
-    async def start(self, mode: str = "virtual") -> VirtualSliderController:
+    async def start(self, mode: str = "virtual", num_steps: int = 6) -> VirtualSliderController:
         specs = parse_virtual_slider_specs(
             json.dumps(
-                [{"slider_id": "fan", "slider_index": 0, "num_steps": 6, "default_mode": mode}]
+                [
+                    {
+                        "slider_id": "fan",
+                        "slider_index": 0,
+                        "num_steps": num_steps,
+                        "default_mode": mode,
+                    }
+                ]
             ),
             PANEL_DEV_ID,
         )
@@ -1895,6 +1902,168 @@ async def test_stepped_events_report_previous_step_and_signed_delta(tmp_path: Pa
     await rig.sleep.release_all()
     assert [(e["event_type"], e["previous_step"], e["step_delta"]) for e in rig.events()] == [
         ("step_4", 1, 3)
+    ]
+    await ctrl.shutdown()
+
+
+def _fifo_gate_first_intensity_write(
+    rig: _InputRig, monkeypatch: pytest.MonkeyPatch
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Hold the first hosted intensity write; later writes queue strictly FIFO."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    fifo = asyncio.Lock()
+    set_variable = rig.host.set_variable
+
+    async def gated(name: str, value: Any) -> None:
+        if name != "intensity":
+            await set_variable(name, value)
+            return
+        async with fifo:
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            await set_variable(name, value)
+
+    monkeypatch.setattr(rig.host, "set_variable", gated)
+    return entered, release
+
+
+async def _drain(rig: _InputRig, *pending: asyncio.Future[Any]) -> None:
+    await asyncio.wait_for(asyncio.gather(*pending), timeout=2)
+    for _ in range(3):
+        await rig.sleep.release_all()
+
+
+@pytest.mark.parametrize(
+    ("second_raw", "second"), [(1000, ("step_6", 2, 4)), (810, ("step_5", 2, 3))]
+)
+async def test_stepped_events_publish_in_classification_order_during_slow_snap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    second_raw: int,
+    second: tuple[str, int, int],
+) -> None:
+    # A later move (exact notch, or another snap) must not overtake an earlier
+    # event still waiting on its spring-back write: the chain drives pulses.
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("stepped")
+    entered, release = _fifo_gate_first_intensity_write(rig, monkeypatch)
+    await rig.host.simulate_bus_write("intensity", 260)
+    await rig.sleep.release_all()
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    await rig.host.simulate_bus_write("intensity", second_raw)
+    await rig.sleep.release_all()
+    release.set()
+    await _drain(rig)
+    events = rig.events()
+    assert [(e["event_type"], e["previous_step"], e["step_delta"]) for e in events] == [
+        ("step_2", 6, -4),
+        second,
+    ]
+    assert [e["seq"] for e in events] == [1, 2]
+    assert ctrl.state_for("fan").last_event == second[0]
+    await ctrl.shutdown()
+
+
+async def test_bottom_contact_during_slow_snap_publishes_after_the_settled_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("stepped")
+    entered, release = _fifo_gate_first_intensity_write(rig, monkeypatch)
+    await rig.host.simulate_bus_write("intensity", 260)
+    await rig.sleep.release_all()
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    rig.clock.advance(0.42)
+    contact = asyncio.ensure_future(rig.host.simulate_bus_write("on", 0))
+    await rig.sleep.release_all()
+    release.set()
+    await _drain(rig, contact)
+    events = rig.events()
+    assert [(e["event_type"], e["previous_step"], e["step_delta"]) for e in events] == [
+        ("step_2", 6, -4),
+        ("step_1", 2, -1),
+    ]
+    assert [e["seq"] for e in events] == [1, 2]
+    assert rig.host.variables["intensity"] == 100
+    assert ctrl.state_for("fan").last_event == "step_1"
+    await ctrl.shutdown()
+
+
+async def test_failed_snap_write_does_not_block_later_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("stepped")
+    set_variable = rig.host.set_variable
+    failed = False
+
+    async def fail_once(name: str, value: Any) -> None:
+        nonlocal failed
+        if name == "intensity" and not failed:
+            failed = True
+            raise RuntimeError("hosted write lost")
+        await set_variable(name, value)
+
+    monkeypatch.setattr(rig.host, "set_variable", fail_once)
+    await rig.host.simulate_bus_write("intensity", 260)
+    await rig.sleep.release_all()
+    await rig.sleep.release_all()
+    await rig.host.simulate_bus_write("intensity", 1000)
+    await asyncio.wait_for(rig.sleep.release_all(), timeout=2)
+    assert [e["event_type"] for e in rig.events()][-1] == "step_6"
+    await ctrl.shutdown()
+
+
+async def test_hung_snap_write_delays_later_events_only_for_the_order_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(virtual_sliders_module, "_EMIT_ORDER_WAIT_S", 0.05)
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("stepped")
+    entered, release = _fifo_gate_first_intensity_write(rig, monkeypatch)
+    await rig.host.simulate_bus_write("intensity", 260)
+    await rig.sleep.release_all()
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    await rig.host.simulate_bus_write("intensity", 1000)
+    await rig.sleep.release_all()
+    assert not rig.events()
+    for _ in range(40):
+        if rig.events():
+            break
+        await asyncio.sleep(0.01)
+    assert [e["event_type"] for e in rig.events()] == ["step_6"]
+    release.set()
+    await _drain(rig)
+    assert [e["event_type"] for e in rig.events()] == ["step_6", "step_2"]
+    await ctrl.shutdown()
+
+
+async def test_fine_stepped_position_survives_restart_and_on_off_commands(
+    tmp_path: Path,
+) -> None:
+    # 8-bit HA brightness cannot address every notch of a 200-step slider;
+    # neither a restart nor an on/off command may move it to a neighbour.
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("stepped", num_steps=200)
+    await rig.host.simulate_bus_write("intensity", 141)
+    await rig.sleep.release_all()
+    assert ctrl.state_for("fan").step == 10
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_light", '{"state":"OFF"}')
+    await ctrl.on_mqtt_command(_INPUT_TOPIC + "set_light", '{"state":"ON"}')
+    assert ctrl.state_for("fan").step == 10
+    assert rig.host.variables["intensity"] == 141
+    await ctrl.shutdown()
+
+    rig.mqtt.published.clear()
+    ctrl = await rig.start(num_steps=200)
+    assert ctrl.state_for("fan").step == 10
+    assert ctrl.state_for("fan").raw_intensity == 141
+    await rig.host.simulate_bus_write("intensity", 304)
+    await rig.sleep.release_all()
+    assert [(e["event_type"], e["previous_step"], e["step_delta"]) for e in rig.events()] == [
+        ("step_46", 10, 36)
     ]
     await ctrl.shutdown()
 

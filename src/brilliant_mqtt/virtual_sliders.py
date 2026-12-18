@@ -65,6 +65,9 @@ VIRTUAL_DIMMER_PERIPHERAL_TYPE = 27  # PeripheralType.LIGHT
 
 _BOTTOM_OUT_WINDOW_S = 0.75
 _DEFAULT_SETTLE_S = 0.40
+# A later event waits at most this long for an earlier one still writing its
+# spring-back, so one wedged hosted write cannot silence the slider.
+_EMIT_ORDER_WAIT_S = 5.0
 
 _TAP_COUNT_NAMES: dict[int, str] = {
     1: "single_tap",
@@ -367,6 +370,41 @@ class _SliderClassifier:
         self._last_Tap_ts: float = 0.0
         self._last_intensity_ts = float("-inf")
         self._baseline_raw: int = state.raw_intensity
+        # Classified events publish in classification order, even when an
+        # earlier event is still waiting on its hosted spring-back write.
+        self._emit_tail: asyncio.Future[None] | None = None
+
+    def _reserve_emission(self) -> tuple[asyncio.Future[None] | None, asyncio.Future[None]]:
+        prior = self._emit_tail
+        turn: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._emit_tail = turn
+        return prior, turn
+
+    async def _publish_in_turn(
+        self,
+        prior: asyncio.Future[None] | None,
+        event: str,
+        settled: VirtualSliderState | None = None,
+    ) -> None:
+        """Publish after *prior*; without *settled*, snapshot the state then."""
+        if prior is not None and not prior.done():
+            # wait() never cancels the earlier turn if this task is cancelled.
+            await asyncio.wait((prior,), timeout=_EMIT_ORDER_WAIT_S)
+            if not prior.done():
+                logger.warning(
+                    "virtual slider %s: earlier event still writing; publishing %s",
+                    self._spec.slider_id,
+                    event,
+                )
+        self._state.last_event = event
+        self._state.event_seq += 1
+        await self._on_classified(settled if settled is not None else replace(self._state))
+
+    def _release_emission(self, turn: asyncio.Future[None]) -> None:
+        if not turn.done():
+            turn.set_result(None)
+        if self._emit_tail is turn:
+            self._emit_tail = None
 
     def _start_timer(self, timer: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         task = asyncio.create_task(timer)
@@ -476,9 +514,11 @@ class _SliderClassifier:
         if count <= 0:
             return
         ev = _TAP_COUNT_NAMES.get(min(5, count), "single_tap")
-        self._state.last_event = ev
-        self._state.event_seq += 1
-        await self._on_classified(replace(self._state))
+        prior, turn = self._reserve_emission()
+        try:
+            await self._publish_in_turn(prior, ev)
+        finally:
+            self._release_emission(turn)
 
     async def _process_intensity(self, raw_val: int, now: float) -> None:
         mode = self._state.mode
@@ -537,13 +577,17 @@ class _SliderClassifier:
         if event is not None:
             from_step = previous if st.mode is SliderMode.STEPPED else None
             settled = replace(st, last_event=event, previous_step=from_step)
-        if write_back:
-            await self._set_variable("intensity", target)
-        if settled is None:
+        if settled is None or event is None:
+            if write_back:
+                await self._set_variable("intensity", target)
             return
-        st.last_event = event
-        st.event_seq += 1
-        await self._on_classified(settled)
+        prior, turn = self._reserve_emission()
+        try:
+            if write_back:
+                await self._set_variable("intensity", target)
+            await self._publish_in_turn(prior, event, settled)
+        finally:
+            self._release_emission(turn)
 
 
 # ---------------------------------------------------------------------------
@@ -871,7 +915,9 @@ class VirtualSliderController:
             for sid, spec in self._specs.items():
                 st = self._states[sid]
 
-                st.set_position(spec, st.raw_intensity)
+                # A restored step is exact; its brightness is only 8-bit.
+                stepped = st.mode is SliderMode.STEPPED
+                st.set_position(spec, spec.step_raw(st.step) if stepped else st.raw_intensity)
 
                 async def _set_variable(name: str, value: int, _sid: str = sid) -> None:
                     if name == "intensity":
@@ -1238,7 +1284,9 @@ class VirtualSliderController:
         is_on = st.is_on
         if "state" in data:
             is_on = str(data["state"]).upper() == "ON"
-        brightness = st.brightness
+        # Without a brightness, keep the exact position: 8-bit brightness
+        # cannot address every notch of a fine stepped slider.
+        brightness: int | None = None
         if "brightness" in data:
             try:
                 brightness = max(1, min(255, round(float(data["brightness"]))))
@@ -1247,12 +1295,13 @@ class VirtualSliderController:
         await self._set_virtual_brightness(slider_id, brightness, is_on=is_on)
 
     async def _set_virtual_brightness(
-        self, slider_id: str, brightness: int, *, is_on: bool
+        self, slider_id: str, brightness: int | None, *, is_on: bool
     ) -> None:
         spec = self._specs[slider_id]
         st = self._states[slider_id]
         st.is_on = is_on
-        st.set_position(spec, spec.brightness_to_raw(brightness))
+        raw = st.raw_intensity if brightness is None else spec.brightness_to_raw(brightness)
+        st.set_position(spec, raw)
         clf = self._classifiers.get(slider_id)
         if clf is not None:
             clf.cancel_intensity(new_raw=st.raw_intensity)
