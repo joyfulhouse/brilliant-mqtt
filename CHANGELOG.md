@@ -7,19 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+### Changed
 
-- Add `tools/summarize_peer_churn.py`, a read-only summariser for an exported
-  mesh-leader bus log. It reports native forwarding failures, connects,
-  disconnects and link lifetimes per peer under aliases, never raw IDs, and
-  can emit the `peer_window` record that `tools/check_responsiveness.py`
-  accepts. Line patterns are configurable assumptions to validate
-  (Refs #225).
-- Add `tools/check_proc_start_clock.py`, a read-only, stdlib-only checker an
-  operator can pipe to a panel's Python. It confirms that `/proc` start ticks
-  divided by `SC_CLK_TCK` stay on the CLOCK_MONOTONIC timeline at process
-  start, as the bus watchdog's crash-loop origin gate assumes. The JSON
-  verdict contains no PIDs, process names or hostnames (Refs #143).
+- A failed managed update now reports the errno of the failure and the stage
+  it occurred in, for example `(errno 113 EHOSTUNREACH)` during `connect`. This
+  covers failures that are not retried and failures after the connection was
+  made. The Repairs message, the update entity (`failure_errno`) and
+  diagnostics (`update.errno`, `update.errno_name`) carry it. The panel address
+  in the operating system's message is never included (#219).
 
 ## [0.18.2] - 2026-12-18
 
