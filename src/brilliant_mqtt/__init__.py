@@ -4,4 +4,4 @@ See docs/ARCHITECTURE.md for the design and docs/reference/poc-findings.md
 for the live-verified bus facts this implementation is built on.
 """
 
-__version__ = "0.18.3"
+__version__ = "0.18.4"
