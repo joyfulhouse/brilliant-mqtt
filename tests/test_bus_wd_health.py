@@ -1265,10 +1265,11 @@ def test_unknown_clock_tick_rate_preserves_dead_writer_evidence(
 
 
 @pytest.mark.real_writer_start
-def test_oversized_writer_generation_never_raises(tmp_path: Path) -> None:
+@pytest.mark.parametrize("digits", [400, 4301], ids=["float-overflow", "int-digit-limit"])
+def test_oversized_writer_generation_never_raises(tmp_path: Path, digits: int) -> None:
     phase = tmp_path / "bus-phase"
     boot_id = heartbeat.current_boot_id()
     assert boot_id is not None
-    phase.write_text(f"v2 bus {2**31 - 1} {'9' * 400} {boot_id} 100.0 1890.0 attempt")
+    phase.write_text(f"v2 bus {2**31 - 1} {'9' * digits} {boot_id} 100.0 1890.0 attempt")
     # No float can hold that start bound; unknown keeps the earlier decision.
     assert bus_failure_age(str(phase), now=1893.0) == 1793.0
