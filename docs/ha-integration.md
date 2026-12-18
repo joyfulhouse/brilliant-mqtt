@@ -601,6 +601,41 @@ does not reset this window. Gesture mode still returns to center.
 This behavior does not force a physical relay on. Confirm load
 behavior on the actual installation before relying on continuous power.
 
+#### Report a slider event sequence
+
+To report how a slider classifies a gesture (#246), capture its Action events
+with the read-only helper from a checkout of this repository. It subscribes to
+one panel's slider event and state topics and the bridge meta topic for a
+bounded window, then disconnects. It never publishes. Broker settings come from
+the same `MQTT_*` variables the agent uses; the password is read from
+`MQTT_PASSWORD` or prompted for, never taken as an argument and never stored.
+
+```sh
+MQTT_HOST=<broker> MQTT_USERNAME=<user> \
+  uv run --frozen python -m tools.capture_slider_events --panel <panel> --seconds 60 --expect double
+```
+
+Add `MQTT_PORT=8883 MQTT_TLS_ENABLED=1` (and `MQTT_TLS_CA_FILE=<ca.pem>` for a
+private CA) for a TLS broker. `<panel>` is the slug in `brilliant/<panel>/...`.
+During the window, swipe once, then double-tap (or triple-tap with
+`--expect triple`). If the slider sets `settle_window_s` or `tap_window_s` in
+`VIRTUAL_SLIDERS_JSON`, pass them as `--settle-window` and `--tap-window`;
+otherwise the report labels the documented defaults as not read from the panel.
+
+To replay instead of connecting, pass `--from-file` with either a timestamped
+`mosquitto_sub -F '%U %t %p'` dump of the same three topics or a Home Assistant
+`/api/history/period` JSON export of the slider's Action and Slider Mode
+entities. File mode needs only the Python standard library.
+
+The report omits the panel, broker, slider and deployment IDs, diagnostics and
+wall-clock time. It lists each event with its offset in milliseconds, the agent
+and firmware versions, the mode, both windows, and evaluates whether the capture
+shows a single settled swipe followed by the intended multi-tap with no extra
+bottom tap. Events before the first swipe are listed but not evaluated. A `seq`
+gap or a mode change makes the result inconclusive. Exit status is 0 for yes,
+1 for no, 3 for inconclusive and 2 for a usage or connection error. Offsets are
+broker receive times, not measured hardware latency.
+
 ## Services
 
 All three target devices (`target: device → integration: brilliant_mqtt`) and
