@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.3] - 2026-12-18
+
+Integration and panel agent 0.18.3 use ordinal 18. Voice stays at 0.1.1
+and the separate preview client stays at 0.1.1. The v0.18.2 prerelease has
+no installable assets, so this is the first installable release with the
+0.18.2 changes below. Panel code is unchanged from 0.18.2 apart from its
+version and ordinal.
+
 ### Added
 
 - Add `tools/summarize_peer_churn.py`, a read-only summariser for an exported
@@ -25,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   packet and multicast counters over a bounded window. `neigh` summarises
   `ip -j neigh show` output on the broker host. Both print a compact
   pass/fail verdict without addresses, MACs or hostnames (Refs #173).
+
+### Fixed
+
+- The release build fetches the pinned armhf `libstdc++6` package from
+  Launchpad's permanent archive with the same SHA-256. Ubuntu's rolling
+  ports pool removed that build, so the v0.18.2 release workflow could not
+  attach any assets. A test now rejects rolling Ubuntu pool URLs.
 
 ## [0.18.2] - 2026-12-18
 
@@ -1879,7 +1894,8 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.2...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.3...HEAD
+[0.18.3]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.2...v0.18.3
 [0.18.2]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.17.2...v0.18.0
