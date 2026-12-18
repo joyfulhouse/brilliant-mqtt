@@ -131,7 +131,9 @@ DEB_OPENBLAS_SHA256="d45763bf67b70baa567247beb73c754d092dd1400b716c662e0ea92e8e0
 DEB_GFORTRAN="https://deb.debian.org/debian/pool/main/g/gcc-10/libgfortran5_10.2.1-6_armhf.deb"
 DEB_GFORTRAN_SHA256="5aeff120a11bee91544f409d35a8236bd490e513735cf58f0ceb8362da69712d"
 
-DEB_LIBSTDCXX="https://ports.ubuntu.com/ubuntu-ports/pool/main/g/gcc-12/libstdc++6_12.3.0-1ubuntu1~22.04.3_armhf.deb"
+# Launchpad keeps every published Ubuntu build; ports.ubuntu.com/pool drops a
+# superseded SRU build, which made the v0.18.2 tag unbuildable. Same SHA-256.
+DEB_LIBSTDCXX="https://launchpad.net/ubuntu/+archive/primary/+files/libstdc++6_12.3.0-1ubuntu1~22.04.3_armhf.deb"
 DEB_LIBSTDCXX_SHA256="f9901b20640ebd7f6f75c528d67d2f4e4c58c8ecfb39877a4f48cbc3db96cf2c"
 
 PKGS=(
