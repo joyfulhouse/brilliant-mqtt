@@ -78,8 +78,8 @@ def _writer_start_bound(record: PhaseRecord) -> float | None:
     counts on the boot-based clock. That clock never runs behind
     CLOCK_MONOTONIC (they differ only by time spent suspended), so the tick plus
     one, in seconds, bounds the start from above on the clock that stamps
-    ``failure_started_at``. None when the tick rate is unknown or the bound
-    does not fit a float.
+    ``failure_started_at``. None when the tick rate is unknown or the tick
+    cannot become a float bound (too many digits for ``int`` or too large).
     """
     try:
         ticks_per_second = os.sysconf("SC_CLK_TCK")
@@ -89,7 +89,7 @@ def _writer_start_bound(record: PhaseRecord) -> float | None:
         return None
     try:
         return (int(record.process_generation) + 1) / ticks_per_second
-    except OverflowError:
+    except (OverflowError, ValueError):
         return None
 
 
