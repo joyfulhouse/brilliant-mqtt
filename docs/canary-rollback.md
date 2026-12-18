@@ -77,8 +77,10 @@ After an interruption, check diagnostics before retrying. Resume a pending
 named finalization as described under Rollback inventory. If only the
 replacement remains armed without an active update, verify its name, owner,
 address and pin. Use the named rollback action for that replacement to
-restore the incumbent. This restarts the bridge. Verify health before
-explicitly finalizing the restored record. If an extra capture has no HA
+restore the incumbent. This restarts the bridge. That action connects to
+the recorded address. The changed-address action does not accept an `armed`
+record, so if the panel moved, make it reachable at the recorded address
+first. Verify health before explicitly finalizing the restored record. If an extra capture has no HA
 record, preserve both the HA records and the panel files for recovery review.
 Never delete an archive to make space.
 
