@@ -1000,12 +1000,13 @@ async def test_second_report_failure_preserves_exact_verified_stdout(
     assert durable_report["remaining_ids"] == ["ha_deleted"]
 
 
-# A hung shutdown never returns and hits the subprocess timeout. Returning
-# after the 5 s CLI close timeout would exceed the prompt-return bound. Both
-# limits leave room for interpreter start-up and imports on a loaded host:
-# the old 1 s / 0.2 s limits failed under load without any shutdown defect.
+# A hung shutdown never returns and hits the subprocess timeout. Waiting for
+# the 5 s CLI close timeout or a 2 s native close step would exceed the
+# prompt-return bound, which is measured after imports. The subprocess limit
+# leaves room for interpreter start-up on a loaded host: the old 1 s / 0.2 s
+# limits failed under load without any shutdown defect.
 _SUBPROCESS_TIMEOUT_S = 30.0
-_PROMPT_RETURN_S = 2.0
+_PROMPT_RETURN_S = 1.0
 
 
 def _run_synchronous_main_script(body: str) -> subprocess.CompletedProcess[str]:
