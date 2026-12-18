@@ -8,10 +8,10 @@ import json
 import stat
 import struct
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -200,6 +200,30 @@ async def _wait_for_publish(mqtt: FakeMqtt, topic: str, count: int = 1) -> None:
             return
         await asyncio.sleep(0.001)
     pytest.fail(f"timed out waiting for {count} publication(s) on {topic}")
+
+
+def _read_stored(path: Path) -> dict[str, Any]:
+    try:
+        return cast(dict[str, Any], json.loads(path.read_text()))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+async def _wait_for_stored(
+    path: Path, ready: Callable[[dict[str, Any]], bool], what: str
+) -> dict[str, Any]:
+    """Wait until the persisted bridge state satisfies ``ready``.
+
+    The command claim, confirmation and outbox writes run on background tasks
+    and filesystem workers, so a single event-loop yield is not enough on a
+    loaded host before reading or shutting down.
+    """
+    for _ in range(5000):
+        stored = _read_stored(path)
+        if ready(stored):
+            return stored
+        await asyncio.sleep(0.001)
+    pytest.fail(f"timed out waiting for persisted {what}")
 
 
 async def _wait_for_idle(bridge: SceneBridge) -> None:
@@ -1439,11 +1463,12 @@ async def test_undelivered_accepted_result_survives_process_restart(tmp_path: Pa
     await mqtt.inject(scene_command_topic(_PANEL), command)
     # #94: confirming execution stamped at the command baseline (_NOW_MS).
     await bus.emit(_execution("all_off", _NOW_MS))
-    await asyncio.sleep(0)
+    result_key = f"scene:{command_id}"
+    await _wait_for_stored(path, lambda state: result_key in state.get("results", {}), "result")
     await bridge.async_shutdown()
 
     stored = json.loads(path.read_text())
-    outcome = stored["results"][f"scene:{command_id}"]
+    outcome = stored["results"][result_key]
     assert outcome["delivered"] is False
     assert outcome["fingerprint"]
     assert outcome["payload"]
@@ -1488,11 +1513,13 @@ async def test_event_outbox_survives_restart_and_gates_accepted_result(tmp_path:
     await mqtt.inject(scene_command_topic(_PANEL), _command(command_id, "scene", "all_off"))
     # #94: confirming execution stamped at the command baseline (_NOW_MS).
     await bus.emit(_execution("all_off", _NOW_MS))
-    await asyncio.sleep(0)
+    await _wait_for_stored(
+        path,
+        lambda state: any(not event["delivered"] for event in state.get("events", {}).values()),
+        "undelivered event",
+    )
 
     assert _published(mqtt, scene_result_topic(command_id)) == []
-    stored = json.loads(path.read_text())
-    assert any(not event["delivered"] for event in stored["events"].values())
     await bridge.async_shutdown()
 
     restarted_bus = FakeBus(

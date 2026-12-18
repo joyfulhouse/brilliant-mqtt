@@ -1000,6 +1000,15 @@ async def test_second_report_failure_preserves_exact_verified_stdout(
     assert durable_report["remaining_ids"] == ["ha_deleted"]
 
 
+# A hung shutdown never returns and hits the subprocess timeout. Waiting for
+# the 5 s CLI close timeout or a 2 s native close step would exceed the
+# prompt-return bound, which is measured after imports. The subprocess limit
+# leaves room for interpreter start-up on a loaded host: the old 1 s / 0.2 s
+# limits failed under load without any shutdown defect.
+_SUBPROCESS_TIMEOUT_S = 30.0
+_PROMPT_RETURN_S = 1.0
+
+
 def _run_synchronous_main_script(body: str) -> subprocess.CompletedProcess[str]:
     source_root = Path(__file__).parents[1] / "src"
     environment = dict(os.environ)
@@ -1012,7 +1021,7 @@ def _run_synchronous_main_script(body: str) -> subprocess.CompletedProcess[str]:
         check=False,
         capture_output=True,
         text=True,
-        timeout=1.0,
+        timeout=_SUBPROCESS_TIMEOUT_S,
         env=environment,
     )
 
@@ -1053,7 +1062,7 @@ def test_synchronous_main_returns_after_cancellation_suppressing_client_close() 
     marker = completed.stdout.strip().splitlines()[-1]
     _, result, elapsed = marker.split(":")
     assert result == "1"
-    assert float(elapsed) < 0.2
+    assert float(elapsed) < _PROMPT_RETURN_S
 
 
 def test_synchronous_main_returns_after_native_child_shutdown_suppresses_cancel() -> None:
@@ -1097,7 +1106,7 @@ def test_synchronous_main_returns_after_native_child_shutdown_suppresses_cancel(
     marker = completed.stdout.strip().splitlines()[-1]
     _, result, elapsed = marker.split(":")
     assert result == "1"
-    assert float(elapsed) < 0.2
+    assert float(elapsed) < _PROMPT_RETURN_S
 
 
 def test_help_and_argument_errors_do_not_construct_a_live_client() -> None:

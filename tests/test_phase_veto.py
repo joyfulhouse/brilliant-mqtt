@@ -36,6 +36,14 @@ _WRITER = (
 import signal
 from brilliant_mqtt import heartbeat
 configure(heartbeat.phase_veto)
+# The fake monotonic clock starts the failure chain at 100 s. The watchdog's
+# origin gate (#351) only treats a dead writer's chain as inherited when it
+# began before the writer's /proc start tick, so pin this writer's tick far
+# after it. Otherwise a host booted less than ~100 s ago fails [crash].
+real_generation = heartbeat.process_generation
+heartbeat.process_generation = (
+    lambda pid: '1000000000' if pid == os.getpid() else real_generation(pid)
+)
 for tick in range(100, 1901, 300):
     assert heartbeat.write_phase(path, 'bus', monotonic_clock=lambda: float(tick))
 original = open(path, 'rb').read()
