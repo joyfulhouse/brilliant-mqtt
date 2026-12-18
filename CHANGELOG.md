@@ -25,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   diagnostics (`update.errno`, `update.errno_name`) carry it. The panel address
   in the operating system's message is never included (#219).
 
+### Fixed
+
+- The changed-address rollback now accepts an `armed` agent update
+  baseline that has no execution journal, such as the replacement left by
+  an interrupted newer update during a soak. It requires the same identity,
+  pin and fresh login checks as other changed-address actions. Finalize
+  still refuses `armed` baselines; roll back and finalize the restored
+  record explicitly (#353).
+
 ## [0.18.3] - 2026-12-18
 
 Integration and panel agent 0.18.3 use ordinal 18. Voice stays at 0.1.1

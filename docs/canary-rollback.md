@@ -78,9 +78,10 @@ named finalization as described under Rollback inventory. If only the
 replacement remains armed without an active update, verify its name, owner,
 address and pin. Use the named rollback action for that replacement to
 restore the incumbent. This restarts the bridge. That action connects to
-the recorded address. The changed-address action does not accept an `armed`
-record, so if the panel moved, make it reachable at the recorded address
-first. Verify health before explicitly finalizing the restored record. If an extra capture has no HA
+the recorded address. If the panel moved, use the changed-address rollback
+described under "Changing a panel's network address with a retained baseline".
+It accepts this `armed` replacement with the same identity checks. Verify
+health before explicitly finalizing the restored record. If an extra capture has no HA
 record, preserve both the HA records and the panel files for recovery review.
 Never delete an archive to make space.
 
@@ -294,6 +295,16 @@ SSH identity and authenticates using the panel subentry's current login. This
 permission applies to that action only. The integration does not move the
 baseline, change its recorded address, or automatically repeat the action on
 startup or reload.
+
+Rollback also accepts one `armed` shape: an agent update baseline left
+without an execution journal, for example after an interrupted newer update
+during a healthy soak. Its recorded phase must still be `staged`, with a
+complete capture, no recovery deployment ID and no finalization origin. The
+panel at the new address must present the same retained SSH identity and pin.
+An `armed` installation or upgrade baseline, or one with an active journal,
+recovery evidence or a finalization origin, is refused before any login.
+Finalize never accepts an `armed` baseline at a changed address. Roll back
+first, verify health, then explicitly finalize the restored record.
 
 If Finalize failed at the old address and the baseline is already `finalizing`,
 correct the panel address and explicitly choose **Finalize** again. Rollback is
