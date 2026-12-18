@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The bus watchdog no longer counts the leftover marker of a single dead
+  bridge process that started its own failure chain as crash-loop evidence.
+  This closes the #143 case where one process recovers, cannot record it and
+  dies. Crash loops still qualify from the first replacement that inherits
+  the chain, and live leased evidence is unchanged. Ship the watchdog with
+  the paired agent as usual (#143).
+
 ## [0.18.1] - 2026-12-15
 
 Integration and panel agent 0.18.1 use ordinal 16. Voice stays at 0.1.1.
