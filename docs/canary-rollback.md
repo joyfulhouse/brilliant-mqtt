@@ -574,8 +574,9 @@ retry, the panel reports the size and SHA-256 of its private staging file.
 HA compares that digest with the same number of bytes from the original
 archive. A match resumes at that byte, even if the last acknowledgment was
 lost. A complete match needs no more data. A missing, oversized or mismatched
-file starts a fresh transfer. An unsafe file or failed inspection stops the
-attempt. The panel checks the entire archive before extracting it from the
+file starts a fresh transfer. A connection drop during that check is a
+transient failure and uses the same retry budget. An unsafe file or a panel-side
+inspection failure stops the attempt. The panel checks the entire archive before extracting it from the
 same open file. A new install, including one after an HA restart, starts
 fresh after normal admission and recovery checks.
 

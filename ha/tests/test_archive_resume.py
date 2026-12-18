@@ -16,7 +16,7 @@ import pytest
 
 from custom_components.brilliant_mqtt import mutation_fence, panel_ops
 from custom_components.brilliant_mqtt.mutation_fence import MutationFence
-from custom_components.brilliant_mqtt.shell import PanelShell, _LegacyAsyncsshShell
+from custom_components.brilliant_mqtt.shell import PanelShell, RunResult, _LegacyAsyncsshShell
 from custom_components.brilliant_mqtt.update_intent import AuthorizedShell
 from tests.canary_rehearsal import RehearsalShell
 from tests.test_fenced_ssh import _HANDSHAKE
@@ -308,3 +308,64 @@ with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with pytest.raises(mutation_fence.PanelWriterError):
         await panel_ops.archive_prefix(shell, b"partial archive")
     assert path.read_bytes() == b"partial"
+
+
+@pytest.mark.parametrize("drop", ["abort", "close", "channel"])
+async def test_connection_lost_during_prefix_probe_is_retryable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop: str
+) -> None:
+    from custom_components.brilliant_mqtt.manager import _classify_transient_connect_failure
+    from tests.test_fenced_ssh import _execute
+
+    async def process(session: asyncssh.SSHServerProcess[bytes]) -> None:
+        if "BRILLIANT_ARCHIVE_CHECK" not in (session.command or ""):
+            await _execute(session)
+        elif drop == "channel":
+            session.close()
+        elif drop == "close":
+            session.channel.get_connection().close()
+        else:
+            session.channel.get_connection().abort()
+
+    monkeypatch.setattr(mutation_fence, "_PYTHON", sys.executable)
+    monkeypatch.setattr(mutation_fence, "_DIRECTORY", str(tmp_path / "lock"))
+    left, right = socket.socketpair()
+    async with asyncio.timeout(15):
+        server, client = await asyncio.gather(
+            asyncssh.run_server(
+                left,
+                server_factory=_Server,
+                server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
+                process_factory=process,
+                encoding=None,
+            ),
+            asyncssh.run_client(
+                right, host="localhost", known_hosts=None, config=None, client_keys=None
+            ),
+        )
+    async with server, client:
+        raw = _LegacyAsyncsshShell("test", "", None)
+        raw._conn = client
+        shell = AuthorizedShell(raw, Mock(data={"stage": "transfer"}), "synthetic")
+        monkeypatch.setattr(shell, "_check_replay", AsyncMock())
+        async with asyncio.timeout(15):
+            assert (await raw.run("true")).exit_status == 0
+            # AsyncSSH reports this drop as a missing exit status, not an exception.
+            error = await shell.replay_archive(b"archive")
+    assert isinstance(error, asyncssh.ConnectionLost)
+    assert _classify_transient_connect_failure(error) == "connection_lost"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        RunResult(128, "", "BRILLIANT_SUPERVISOR_STOPPED\n", True),
+        RunResult(1, "", "", False),
+        RunResult(-1, "7 ", "", True),
+        RunResult(-1, "", "Traceback\n", True),
+    ],
+)
+async def test_panel_refusal_of_prefix_probe_still_stops(result: RunResult) -> None:
+    shell = Mock(run=AsyncMock(return_value=result))
+    with pytest.raises(panel_ops.PanelOpError, match="staging_archive_invalid"):
+        await panel_ops.archive_prefix(shell, b"archive")

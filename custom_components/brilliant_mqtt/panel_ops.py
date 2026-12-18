@@ -3584,6 +3584,10 @@ BRILLIANT_ARCHIVE_CHECK"""
 async def archive_prefix(shell: PanelShell, archive: bytes) -> tuple[int | None, int]:
     """Return observed size and verified resume offset for this exact archive."""
     result = await shell.run(_archive_check(len(archive)))
+    if result.interrupted and result.exit_status < 0 and not result.stdout and not result.stderr:
+        # AsyncSSH reports a dropped connection as a missing exit status, not an
+        # exception. The probe is read-only, so let the bounded retry reconnect.
+        raise asyncssh.ConnectionLost("staging_archive_probe_interrupted")
     if result.exit_status != 0 or result.interrupted or result.stderr:
         raise PanelOpError("staging_archive_invalid")
     if result.stdout == "missing\n":
