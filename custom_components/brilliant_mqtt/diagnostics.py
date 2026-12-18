@@ -7,11 +7,14 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
+from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import label_registry as lr
+from homeassistant.loader import async_get_integration
 
 from . import BrilliantMqttConfigEntry
+from .add_panel_status import last_add_panel_failure
 from .const import (
     AVAILABILITY_OFFLINE,
     AVAILABILITY_ONLINE,
@@ -53,6 +56,7 @@ from .const import (
     DEFAULT_MAX_MIRRORED_ENTITIES,
     DOMAIN,
     ENTRY_KIND_FLEET,
+    SUBENTRY_TYPE_PANEL,
 )
 from .entry_data import EntryDataError, PanelConfig
 from .ha_control import HaControlPlane
@@ -227,6 +231,88 @@ async def _async_provisioning_diagnostics(
         return {"count": None, "phase": None}
 
 
+# The re-add condition a last refusal code points to, as of that refusal (#226).
+_FAILURE_BLOCKERS = {
+    "already_configured": "retained_panel_subentry",
+    "duplicate_panel": "retained_panel_subentry",
+    "baseline_retained_finalize_first": "retained_baseline",
+    "transaction_in_progress": "unfinished_journal",
+    "provisioning_recovery_required": "unfinished_journal",
+    "snapshot_probe_failed": "snapshot_probe_failed",
+    "service_crash_looping": "service_crash_looping",
+}
+
+
+async def _async_integration_version(hass: HomeAssistant) -> str | None:
+    try:
+        version = (await async_get_integration(hass, DOMAIN)).version
+    except Exception:
+        return None
+    return _safe_bounded_text(str(version), maximum=64) if version is not None else None
+
+
+async def _async_add_panel_blockers(
+    hass: HomeAssistant,
+    entry: BrilliantMqttConfigEntry,
+) -> dict[str, object]:
+    """State which condition blocks (re-)adding a panel, with no address or identifier.
+
+    ``blockers`` is derived from current storage only. The last refusal is kept
+    separately with the condition it pointed to then, because it can be stale.
+    Retained baselines are matched to configured panels by identity, but only the
+    boolean outcome is exported. See docs/TROUBLESHOOTING.md for each blocker.
+    """
+    configured = {
+        subentry.data.get(CONF_IDENTITY_FINGERPRINT)
+        for subentry in entry.subentries.values()
+        if subentry.subentry_type == SUBENTRY_TYPE_PANEL
+    }
+    blockers: set[str] = set()
+    unfinished: dict[str, object] | None = None
+    retained_rows: list[dict[str, object]] | None = None
+    try:
+        journal = ProvisioningJournal(hass)
+        record = await journal.async_load()
+        retained = await journal.async_retained_records()
+        summary = await journal.async_diagnostics() if record is not None else {}
+    except Exception:
+        blockers.add("journal_unreadable")
+    else:
+        if record is not None:
+            blockers.add("unfinished_journal")
+            unfinished = {
+                "phase": record.phase.value,
+                "operation": record.operation.value,
+                "last_error": summary.get("last_error"),
+            }
+        retained_rows = []
+        for item in retained:
+            panel_configured = item.record.panel_request.fingerprint in configured
+            if not panel_configured:
+                blockers.add("retained_baseline_without_panel")
+            retained_rows.append({"state": item.state, "panel_configured": panel_configured})
+    # The last refusal is history, not live state: it names the condition seen
+    # then, and never adds to ``blockers``, which only reflect current storage.
+    failure = last_add_panel_failure(hass)
+    last_failure: dict[str, object] | None = None
+    if failure is not None:
+        last_failure = {
+            **failure.as_diagnostics(),
+            "condition": _FAILURE_BLOCKERS.get(failure.code),
+        }
+    return {
+        "integration_version": await _async_integration_version(hass),
+        "home_assistant_version": HA_VERSION,
+        "panel_subentry_count": sum(
+            subentry.subentry_type == SUBENTRY_TYPE_PANEL for subentry in entry.subentries.values()
+        ),
+        "unfinished_journal": unfinished,
+        "retained_baselines": retained_rows,
+        "last_failure": last_failure,
+        "blockers": sorted(blockers),
+    }
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: BrilliantMqttConfigEntry
 ) -> dict[str, Any]:
@@ -351,12 +437,14 @@ async def async_get_config_entry_diagnostics(
     }
     broker_available = manager.broker_available
     provisioning_diagnostics = await _async_provisioning_diagnostics(hass)
+    add_panel_blockers = await _async_add_panel_blockers(hass, entry)
     return {
         "entry": _entry_diagnostics(data),
         "options": {"configured": bool(entry.options)},
         "broker_available": broker_available,
         "fleet": fleet_diagnostics,
         "provisioning": provisioning_diagnostics,
+        "add_panel_blockers": add_panel_blockers,
         "panels": panel_diagnostics,
         "ha_control": ha_control_diagnostics,
     }

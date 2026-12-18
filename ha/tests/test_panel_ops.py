@@ -3211,9 +3211,13 @@ async def test_snapshot_panel_refuses_unsettled_final_state(state: str) -> None:
         )
     )
 
-    with pytest.raises(panel_ops.PanelOpError, match="^snapshot_probe_failed$"):
+    with pytest.raises(panel_ops.PanelOpError, match="^snapshot_probe_failed$") as raised:
         await panel_ops.snapshot_panel(shell)
     assert shell.commands == [panel_ops.SNAPSHOT_LAYOUT_COMMAND]
+    # #226: the refusal names the unsettled unit and its bounded systemd state.
+    active, sub, _restarts = state.split("|")
+    assert isinstance(raised.value, panel_ops.SnapshotProbeUnsettled)
+    assert raised.value.service == panel_ops.UnsettledService(COMPONENT_WIFI_WATCHDOG, active, sub)
 
 
 def _layout_payload(**changes: object) -> RunResult:

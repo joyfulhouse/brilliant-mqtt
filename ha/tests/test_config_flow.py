@@ -1942,6 +1942,40 @@ async def test_first_panel_provision_failure_returns_to_confirm_without_secret_l
     assert entries[0].subentries == {}
 
 
+async def test_add_panel_refusal_is_recorded_for_diagnostics(
+    hass: HomeAssistant,
+) -> None:
+    """#226: the last Add-panel refusal, with its unsettled unit, reaches diagnostics."""
+    from custom_components.brilliant_mqtt.add_panel_status import (
+        AddPanelFailure,
+        last_add_panel_failure,
+    )
+    from custom_components.brilliant_mqtt.panel_ops import UnsettledService
+
+    service = UnsettledService("bridge", "activating", "auto-restart")
+    confirm = await _start_initial_confirm(hass)
+    provisioner = _FakeProvisioner(
+        _identity(),
+        error=PanelProvisioningError("snapshot_probe_failed", service_state=service),
+        gate=asyncio.Event(),
+    )
+    assert last_add_panel_failure(hass) is None
+
+    with patch.object(flow_gateway, "_get_panel_provisioner", return_value=provisioner):
+        result = cast(
+            dict[str, Any],
+            await hass.config_entries.subentries.async_configure(
+                confirm["flow_id"], {CONF_NAME: "Office"}
+            ),
+        )
+        assert provisioner.gate is not None
+        provisioner.gate.set()
+        result = await _drain_progress(hass.config_entries.subentries, confirm["flow_id"])
+
+    assert result["errors"] == {"base": "snapshot_probe_failed"}
+    assert last_add_panel_failure(hass) == AddPanelFailure("snapshot_probe_failed", service)
+
+
 @pytest.mark.parametrize("unchanged", [False, True])
 async def test_onboarding_identity_outcome_requires_explicit_override(
     hass: HomeAssistant,
