@@ -5,7 +5,9 @@ recovers its local bus, cannot record that success in the phase marker, and
 then dies. Its stale failed-attempt record then looks like native-crash
 evidence (#133). The writer now revokes that record through its lease
 descriptor or, when both descriptor writes fail, on an independent tmpfs.
-The watchdog rejects dead-writer evidence on read-only marker storage.
+The watchdog rejects dead-writer evidence on read-only marker storage, and
+from any writer that started its own failure chain: one death is not the
+crash loop #133 must recover.
 These protections cover #143 except in the cases listed under
 "Completion limits". No production fault injection, bus commands, reboot, or
 deployment was used to validate this change.
@@ -180,32 +182,97 @@ cleanup timer are involved. The phase record stays v2: old readers ignore
 this extra evidence, old writers do not publish it. Update both components
 to benefit, following the usual paired update and rollback procedure.
 
+## Crash-loop origin gate
+
+Issue #133 is about a crash loop. A replacement bridge returns to `pre_bus`,
+briefly reaches `bus`, and dies again. The bridge carries a failure chain
+into a new process only by inheriting it from an earlier generation of the
+same boot. That generation must have died with an attempt record that was
+recent and not vetoed. The chain keeps its original `failure_started_at`.
+Every record also carries its writer's `/proc` start tick
+(`process_generation`). Linux counts that tick on the boot-based clock, which
+never runs behind the CLOCK_MONOTONIC clock that stamps `failure_started_at`.
+They differ only by time spent suspended. So `(tick + 1) / SC_CLK_TCK` bounds
+the writer's start from above, and a chain stamped before that bound must
+have been inherited.
+
+A dead writer whose chain began after it started is therefore rejected as
+dead-writer evidence. It stamped the chain itself and died once. That is
+exactly the shape of a recovered-but-unrecorded generation (#143), and it is
+not a loop. If the failure continues, the successor inherits the chain and
+supplies live or dead evidence of its own. The gate needs no watchdog state.
+It applies identically after a watchdog restart, a sampling gap or a
+replaced inode, and the phase record format is unchanged.
+
+The gate only adds a rejection on the dead-writer path. Live leased evidence
+is unaffected, so the originator of a chain that is still failing counts as
+before. A genuine loop's first qualifying dead-writer sample moves from the
+originator's death to the first successor's, about one restart cycle later.
+This matters only if the chain crossed the threshold during that gap. If the
+originator failed for the full threshold while alive and leased, the live
+path qualified first. Suspend can only make an originator look inherited,
+which is the earlier permissive answer. An unknown tick rate
+(`os.sysconf` failure) also keeps the earlier decision. Neither direction can
+suppress crash-loop recovery.
+
 ## Completion limits
 
-The remaining cases are:
+A stale recovered record can still authorize the one bounded reboot only
+when **all** of the following hold:
 
-- Both descriptor operations fail and no matching veto is available. This
-  includes a missing, shared or unverified mount, denied I/O, full tmpfs,
-  a busy lock, inability to revalidate the writer or marker, incompatible
-  versions, different mount namespaces, eviction, or loss of the store.
-  Missing evidence preserves the existing decision; it cannot prove recovery.
-- The writer dies after a successful read but before invalidation or commit.
-- Sampling gaps. If no revocation was needed or possible, the watchdog's
-  sampled-release evidence is limited to one observed writer generation and
-  one watchdog lifetime. A different writer generation can inherit old failure
-  history under the existing bounded inheritance rules. Read or identity
-  failures, inode replacement, and an unobserved fresh marker can prevent
-  sampled revocation or rearming.
+1. **Marker writes all fail while storage reports writable.** Atomic
+   replacement, in-place rewrite, unlink, `ftruncate` and the one-byte
+   `pwrite` were all refused. At the dead-writer sample, and at any earlier
+   sample of that generation in this watchdog lifetime, `fstatvfs` reported
+   the marker's filesystem as writable. A mount that reports `ST_RDONLY` is
+   rejected. Plausible causes are an LSM denial, an I/O error or an immutable
+   inode with a persistent `BUS_PHASE_FILE`, or a read-only period that no
+   sample saw. In that last case the writer must also die before a later beat
+   can record success on the writable storage.
+2. **No matching veto exists.** The `/dev/shm` store was missing, shared,
+   unverified, full or busy, or the components ran in different mount
+   namespaces.
+3. **The heartbeat write also failed.** A successful read writes the
+   heartbeat before it touches the marker. A recovered bridge with a working
+   heartbeat file resets heartbeat age, which is a separate reboot gate.
+4. **The dead writer inherited its chain.** At least one earlier bridge
+   generation of the same boot died during the same failure chain, and the
+   final generation then recovered without recording it. A lone failing
+   process that recovers, cannot record it and dies is rejected by the origin
+   gate above.
+5. **Death and sampling fall in a narrow window.** The writer died within
+   `DEAD_WRITER_RETENTION_S` (300 s) of its last recorded attempt. The
+   watchdog then sampled after the death but before the successor's main
+   process started: a newer `ExecMainStartTimestampMonotonic` rejects older
+   records. With `RestartSec=5` that gap is a few seconds per death, against
+   a 60-second poll.
+6. **The remaining reboot gates pass at that sample.** These are failure and
+   heartbeat age of at least `BUS_WATCHDOG_STALE_AFTER`, a reachable gateway,
+   an active or activating bridge, and the reboot guard's cooldown and cap.
+7. **No sampled release was seen.** This watchdog lifetime did not observe
+   the same inode leased by that generation and then released while it was
+   alive.
 
-In these cases the final observable state can be exactly the same for (a) a
-failed local-bus attempt ending in a native crash and (b) a recovered bus whose
-success could not be recorded before death: identical marker bytes, no lease,
-the same boot ID, absent writer PID, and the same service metadata. Rejecting
-every such state would remove existing native-crash-loop recovery (#133).
-Closing these needs a separate recovery/revocation channel with independently
-guaranteed delivery or retention (for example, a watchdog-owned channel
-acknowledged before the writer proceeds), and a policy for signal loss and
-watchdog restarts.
+Separately, the writer can die after a successful read but before
+invalidation or commit. That window covers only the code between the read
+and the marker update, and conditions 3 to 6 still apply.
+
+One case does not depend on writer death. A successor on working storage
+inherits the stale chain and is sampled live and leased during its bus
+handshake, before its first successful read. The watchdog then counts the
+inherited age. This needs a stale heartbeat and a sample inside that
+handshake. It is the existing bounded inheritance, unchanged here.
+
+Within condition 4 the final observable state can be exactly the same for
+(a) a crash-loop generation that natively crashed during a bus attempt and
+(b) one that recovered but could not record it before death. Both leave
+identical marker bytes, no lease, the same boot ID, an absent writer PID, an
+inherited chain and the same service metadata. Rejecting every such state
+would remove native-crash-loop recovery (#133) for loops whose generations
+die between polls. Closing it needs a separate recovery/revocation channel
+with independently guaranteed delivery or retention (for example, a
+watchdog-owned channel acknowledged before the writer proceeds), and a policy
+for signal loss and watchdog restarts.
 
 ## Regression evidence
 
@@ -257,6 +324,20 @@ after death must not qualify either. Before the time gate, both sequences
 returned a failure age of 1801 seconds at 1901, enough to pass the 1800-second
 reboot threshold with the other inputs eligible. Neither requires a real
 remount or reboot.
+
+The origin gate has its own tests in `tests/test_bus_wd_health.py`. With
+real start ticks and real CLOCK_MONOTONIC, a first child process that dies
+after its own bus attempt is rejected, both with and without an observer. A
+second child that inherits the chain and dies qualifies. A crash loop seen
+only in restart gaps qualifies from its first successor, also with a fresh
+observer. The in-process #143 shape (leased attempt, unrecordable recovery,
+unsampled release, death) is rejected for an originated chain, including after
+a watchdog restart. It still qualifies for an inherited one. The real-process
+read-only test above runs in both variants. An unknown tick rate keeps the
+earlier decision. Older fixtures stamp chains on fake monotonic clocks against
+real start ticks, so `tests/conftest.py` pins every writer as an inheriting
+successor unless a test opts out with `real_writer_start` or patches the
+bound.
 
 `tests/test_heartbeat.py` covers unrecordable recovery and `pre_bus`
 transitions (not dead-writer evidence), retained failed-attempt evidence, a
