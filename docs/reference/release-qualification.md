@@ -524,7 +524,7 @@ overwrite one. Keep that file with private evidence.
 
 The line patterns are **assumptions to validate** against your own log. The
 two failure patterns default to the wording quoted in #225 and take the token
-after it as the peer ID. Override them with `--no-client` and
+after it, without trailing `.`, `:`, `!` or `?`, as the peer ID. Override them with `--no-client` and
 `--forward-failed`. Connect and disconnect lines have no default because their
 format is not documented here: without `--connect`/`--disconnect` the report
 has failures only. Every pattern needs a named `peer` group. A `link` group
@@ -536,7 +536,8 @@ sorted by time.
 
 Add `--owner <peer-id> --origin <log timestamp of trace 0 ms>
 --uncertainty-ms N` to also emit `peer_window` for that owner in the shape
-above, with owner, session and fresh link aliases numbered from 1. Owner
+above, with owner, session and fresh link aliases numbered from 1. `--origin` must use the
+log's timestamp format, and a log that mixes formats is refused. Owner
 events before `--origin` are dropped and counted in
 `owner_events_before_origin`. `coverage_ms` stays `null` unless you pass
 `--coverage-complete`, which asserts that the log is one uninterrupted native

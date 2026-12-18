@@ -41,7 +41,8 @@ from pathlib import Path
 from typing import NamedTuple, TextIO
 
 SCHEMA = "brilliant-peer-churn/1"
-_ID = r"""[\s:'"=#]*(?P<peer>[^\s,;'"()\[\]]+)"""
+# The ID never ends in sentence punctuation: "<id>." and "<id>:" are "<id>".
+_ID = r"""[\s:'"=#]*(?P<peer>[^\s,;'"()\[\]]*[^\s,;'"()\[\].:!?])"""
 DEFAULT_NO_CLIENT = r"No available client for peer" + _ID
 DEFAULT_FORWARD_FAILED = r"Could not forward request to owning device" + _ID
 MAX_LINE = 65536
@@ -60,6 +61,12 @@ def _fraction_us(digits: str | None) -> int:
 
 def parse_timestamp(line: str) -> int | None:
     """Microseconds encoded by a leading journal timestamp, or None."""
+    parsed = _timestamp(line)
+    return None if parsed is None else parsed[0]
+
+
+def _timestamp(line: str) -> tuple[int, str] | None:
+    """(microseconds, format name) of a leading journal timestamp, or None."""
     iso = _ISO.match(line)
     if iso:
         year, month, day, hour, minute, second = (int(part) for part in iso.groups()[:6])
@@ -74,11 +81,11 @@ def parse_timestamp(line: str) -> int | None:
             offset = (int(digits[:2]) * 60 + int(digits[2:])) * 60
             offset = -offset if zone[0] == "-" else offset
         seconds = int(moment.timestamp()) - offset
-        return seconds * 1_000_000 + _fraction_us(iso.group(7))
-    for pattern in (_MONOTONIC, _UNIX):
+        return seconds * 1_000_000 + _fraction_us(iso.group(7)), "iso"
+    for name, pattern in (("monotonic", _MONOTONIC), ("unix", _UNIX)):
         match = pattern.match(line)
         if match:
-            return int(match.group(1)) * 1_000_000 + _fraction_us(match.group(2))
+            return int(match.group(1)) * 1_000_000 + _fraction_us(match.group(2)), name
     return None
 
 
@@ -121,6 +128,7 @@ class Parsed(NamedTuple):
     untimed_matches: int
     out_of_order: int
     skipped_long: int
+    formats: frozenset[str]
 
 
 def scan(lines: Iterable[str], patterns: dict[str, re.Pattern[str]]) -> Parsed:
@@ -130,13 +138,17 @@ def scan(lines: Iterable[str], patterns: dict[str, re.Pattern[str]]) -> Parsed:
     first: int | None = None
     last: int | None = None
     previous: int | None = None
+    formats: set[str] = set()
     for line in lines:
         count += 1
         if len(line) > MAX_LINE:
             skipped += 1
             continue
-        stamp = parse_timestamp(line)
-        if stamp is not None:
+        timed = _timestamp(line)
+        stamp: int | None = None
+        if timed is not None:
+            stamp, style = timed
+            formats.add(style)
             if previous is not None and stamp < previous:
                 disorder += 1
             previous = stamp
@@ -153,7 +165,7 @@ def scan(lines: Iterable[str], patterns: dict[str, re.Pattern[str]]) -> Parsed:
             events.append(Event(stamp, len(events), kind, match.group("peer"), link))
             break
     events.sort()
-    return Parsed(events, count, first, last, untimed, disorder, skipped)
+    return Parsed(events, count, first, last, untimed, disorder, skipped, frozenset(formats))
 
 
 def _ms(us: int) -> int:
@@ -202,7 +214,8 @@ class _Links:
         else:  # unknown or ambiguous start: never guess by nearest timestamp
             links.clear()
             found = None
-        if found is None:
+        if found is None or found[0] is None:
+            # No provable start: a fresh alias, so no consumer can pair it.
             return self.fresh(), None
         return found[1], found[0]
 
@@ -288,6 +301,7 @@ def summarize(
         "skipped_long_lines": parsed.skipped_long,
         "untimed_matches": parsed.untimed_matches,
         "out_of_order_lines": parsed.out_of_order,
+        "timestamp_formats": sorted(parsed.formats),
         "span_ms": None
         if parsed.first_us is None or parsed.last_us is None
         else _ms(parsed.last_us - parsed.first_us),
@@ -366,10 +380,10 @@ def _run(arguments: argparse.Namespace, stream: TextIO) -> dict[str, object]:
     window_args = (arguments.owner, arguments.origin, arguments.uncertainty_ms)
     if any(value is not None for value in window_args) and None in window_args:
         raise ValueError("--owner, --origin and --uncertainty-ms go together")
-    origin_us = None
+    origin: tuple[int, str] | None = None
     if arguments.origin is not None:
-        origin_us = parse_timestamp(arguments.origin + " ")
-        if origin_us is None:
+        origin = _timestamp(arguments.origin + " ")
+        if origin is None:
             raise ValueError("unrecognised --origin timestamp")
     if arguments.alias_key is not None and arguments.alias_key.exists():
         raise ValueError("--alias-key file already exists")
@@ -389,11 +403,17 @@ def _run(arguments: argparse.Namespace, stream: TextIO) -> dict[str, object]:
         "forward_failed": arguments.forward_failed != DEFAULT_FORWARD_FAILED,
         "links": arguments.connect is not None,
     }
+    parsed = scan(stream, patterns)
+    if origin is not None:
+        if len(parsed.formats) > 1:
+            raise ValueError("log mixes timestamp formats; cannot align --origin")
+        if parsed.formats and origin[1] not in parsed.formats:
+            raise ValueError("--origin format differs from the log's timestamp format")
     report, key = summarize(
-        scan(stream, patterns),
+        parsed,
         incident_ms=arguments.incident_ms,
         owner=arguments.owner,
-        origin_us=origin_us,
+        origin_us=None if origin is None else origin[0],
         uncertainty_ms=arguments.uncertainty_ms,
         coverage_complete=arguments.coverage_complete,
         custom=custom,

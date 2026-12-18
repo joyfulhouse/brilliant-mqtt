@@ -288,3 +288,53 @@ def test_main_rejects_bad_arguments_without_echoing_ids(
     assert code == 2
     assert out == ""
     assert PEER_A not in err
+
+
+def test_ambiguous_linkless_disconnect_never_claims_a_lifetime() -> None:
+    connect = tool.compile_pattern(r"peer (?P<peer>\w+) up", "connect")
+    disconnect = tool.compile_pattern(r"peer (?P<peer>\w+) down", "disconnect")
+    lines = [
+        _line("00:00.000000", f"peer {PEER_A} up"),
+        _line("00:01.000000", f"peer {PEER_A} up"),
+        _line("00:05.000000", f"peer {PEER_A} down"),
+    ]
+    report, _ = summarize(
+        scan(lines, {"connected": connect, "disconnected": disconnect}),
+        incident_ms=1000,
+        owner=PEER_A,
+        origin_us=parse_timestamp(lines[0]),
+        uncertainty_ms=0,
+    )
+    window = report["peer_window"]
+    assert isinstance(window, dict)
+    assert window["events"] == [
+        [0, 1, 1, "connected", 1],
+        [1000, 1, 1, "connected", 2],
+        [5000, 1, 1, "disconnected", 3],
+    ]
+    _, evidence = _peer_window(window, 0, 0, 6000, "clear")
+    assert evidence["link_lifetimes_ms"] == []
+
+
+def test_default_ids_drop_trailing_punctuation() -> None:
+    lines = [
+        _line("00:00.000000", f"No available client for peer {PEER_A}."),
+        _line("00:05.000000", f"Could not forward request to owning device {PEER_A}: timeout"),
+        _line("00:09.000000", f"No available client for peer {PEER_A}"),
+    ]
+    _, key = summarize(scan(lines, _patterns(links=False)), incident_ms=1000)
+    assert key == {1: PEER_A}
+
+
+def test_timestamp_formats_are_reported() -> None:
+    lines = [*LOG, "[ 12.500000] host x\n"]
+    report, _ = summarize(scan(lines, _patterns()), incident_ms=1000)
+    assert report["timestamp_formats"] == ["iso", "monotonic"]
+
+
+def test_main_rejects_an_origin_in_another_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    argv = ["--owner", PEER_A, "--origin", "[ 12.500000]", "--uncertainty-ms", "5"]
+    code, out, err = _run(monkeypatch, argv, "".join(LOG))
+    assert code == 2
+    assert out == ""
+    assert "format" in err
