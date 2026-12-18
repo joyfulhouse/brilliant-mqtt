@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The release build fetches the pinned armhf `libstdc++6` package from
+  Launchpad's permanent archive with the same SHA-256. Ubuntu's rolling
+  ports pool removed that build, so the v0.18.2 release workflow could not
+  attach any assets. A test now rejects rolling Ubuntu pool URLs.
+
 ## [0.18.2] - 2026-12-18
 
 Integration and panel agent 0.18.2 use ordinal 17. Voice stays at 0.1.1
