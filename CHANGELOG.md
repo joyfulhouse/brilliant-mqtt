@@ -35,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binding (only after identity refusal):" label. The label and its binding
   now appear only after an identity refusal produced a binding to review
   (Refs #226).
+- The changed-address rollback now accepts an `armed` agent update
+  baseline that has no execution journal, such as the replacement left by
+  an interrupted newer update during a soak. It requires the same identity,
+  pin and fresh login checks as other changed-address actions. Finalize
+  still refuses `armed` baselines; roll back and finalize the restored
+  record explicitly (#353).
 
 ## [0.18.1] - 2026-12-15
 
