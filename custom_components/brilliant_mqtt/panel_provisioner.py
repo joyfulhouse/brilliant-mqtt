@@ -3290,7 +3290,7 @@ class PanelProvisioner:
                                 manual_action=True,
                             )
                             expected = replace(expected, state="restore_requested")
-                        elif expected.state == "soak":
+                        elif expected.state in {"soak", "armed"}:
                             # Interrupted between the manual marker and retained intent.
                             await mark("restore_requested")
                         elif expected.state == "restored":
@@ -3655,7 +3655,7 @@ def _allows_address_action(retained: RetainedRollback, operation: str, *, resumi
             return False
         if retained.state == "restored" and evidence is None:
             return False
-    if retained.state in {"soak", "restore_requested"} and evidence is not None:
+    if retained.state in {"armed", "soak", "restore_requested"} and evidence is not None:
         return False
 
     if operation == "finalize":
@@ -3665,8 +3665,10 @@ def _allows_address_action(retained: RetainedRollback, operation: str, *, resumi
             and not retained.ownerless_finalization_allowed
         )
     if operation == "rollback":
-        return retained.state == "soak" or (
-            resuming and retained.state in {"restore_requested", "restored"}
+        return (
+            retained.state == "soak"
+            or retained.armed_update_address_restore_allowed
+            or (resuming and retained.state in {"restore_requested", "restored"})
         )
     return False
 
