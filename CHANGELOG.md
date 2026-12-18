@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version, mode and windows, and checks for a single settled swipe followed by
   the intended multi-tap with no extra bottom tap. It never publishes or stores
   credentials (Refs #246).
+- Add `tools/summarize_peer_churn.py`, a read-only summariser for an exported
+  mesh-leader bus log. It reports native forwarding failures, connects,
+  disconnects and link lifetimes per peer under aliases, never raw IDs, and
+  can emit the `peer_window` record that `tools/check_responsiveness.py`
+  accepts. Line patterns are configurable assumptions to validate
+  (Refs #225).
 
 ## [0.18.2] - 2026-12-18
 
