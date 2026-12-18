@@ -24,3 +24,9 @@ ProtectHome=yes
 ReadWritePaths=/var/lib/brilliant-plugin-recovery /run/brilliant-kiosk-recovery
 InaccessiblePaths=/var/lib/brilliant-plugin-recovery/rescue-only
 ReadOnlyPaths=/var/lib/brilliant-plugin-recovery/system /var/lib/brilliant-plugin-recovery/helper-runtime /var/lib/brilliant-plugin-recovery/rescue-runtime
+# Helper reserve from component-plugins.md section 8, separate from rescue.
+# Rendering a limit is not proof that the panel enforces it.
+MemoryMax=24M
+CPUQuota=2%
+TasksMax=12
+Nice=10
