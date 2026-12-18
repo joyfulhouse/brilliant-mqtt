@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Report an `external_host` category for a mesh monitor's external slider
+  target: the leader's panel, another Control, a partner device, a Brilliant
+  virtual device or other. The category is derived from data the agent already
+  reads. It publishes no IDs and adds no controls or bus queries (#307).
+
 ## [0.18.1] - 2026-12-15
 
 Integration and panel agent 0.18.1 use ordinal 16. Voice stays at 0.1.1.
