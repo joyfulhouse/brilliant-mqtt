@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Resume interrupted bridge uploads from the verified byte offset during
   the same update. Home Assistant shows confirmed bytes, and the panel
   verifies the entire archive before extraction.
+- Add `tools/check_proc_start_clock.py`, a read-only, stdlib-only checker an
+  operator can pipe to a panel's Python. It confirms that `/proc` start ticks
+  divided by `SC_CLK_TCK` stay on the CLOCK_MONOTONIC timeline at process
+  start, as the bus watchdog's crash-loop origin gate assumes. The JSON
+  verdict contains no PIDs, process names or hostnames (Refs #143).
 
 ### Fixed
 

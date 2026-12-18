@@ -215,6 +215,40 @@ which is the earlier permissive answer. An unknown tick rate
 (`os.sysconf` failure) also keeps the earlier decision. Neither direction can
 suppress crash-loop recovery.
 
+### Live clock check (read-only)
+
+The gate's clock assumption still needs confirming on a panel's own kernel.
+[`tools/check_proc_start_clock.py`](../tools/check_proc_start_clock.py) is a
+standalone, stdlib-only Python 3.10 checker. Run it from a repository
+checkout with the source on stdin. Nothing is installed or written on the
+panel:
+
+```sh
+ssh root@<panel> '/data/switch-embedded/env/bin/python3 -ISB -' \
+  < tools/check_proc_start_clock.py > start-clock.json
+```
+
+It forks `--samples` idle children of itself (default 20, at most 200). Each
+child blocks on a pipe and exits without running anything, and the checker
+reaps it. CLOCK_MONOTONIC is read just before and just after each fork, and
+the child's `/proc/<pid>/stat` start tick is read while the child is alive.
+It then reads the start tick of every process in `/proc`. The report is JSON
+with counts, clock margins in seconds, `boottime_minus_monotonic_s` (suspend
+time, normally `0.0`), a `verdict` and `reasons`. It contains no PIDs,
+process names, hostnames or boot IDs.
+
+| Reason | Meaning |
+| --- | --- |
+| `start_tick_after_monotonic` | `tick / SC_CLK_TCK` exceeded CLOCK_MONOTONIC read after the fork. The boot-based clock runs ahead, for example after suspend, and the gate is more permissive than designed. |
+| `start_bound_before_monotonic` | `(tick + 1) / SC_CLK_TCK` fell below CLOCK_MONOTONIC read before the fork. This breaks the gate's safety assumption: a real crash loop could be rejected. |
+| `process_start_after_now` | A process's start tick lies after the current CLOCK_MONOTONIC. |
+| `clock_tick_rate_unavailable`, `no_probe_samples` | Inconclusive: the tick rate or every probe failed. |
+
+Exit status 0 means `pass`, 1 `fail`, 2 `inconclusive` or invalid
+arguments. A pass covers that panel, kernel and boot only. Run it on each
+firmware generation in the fleet and keep the reports with private evidence.
+It does not exercise the watchdog, a crash loop, or read-only storage.
+
 ## Completion limits
 
 A stale recovered record can still authorize the one bounded reboot only
