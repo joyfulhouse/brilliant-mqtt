@@ -771,27 +771,28 @@ async def test_add_panel_blockers_ignore_baseline_of_a_configured_panel(
 
 
 @pytest.mark.parametrize(
-    ("code", "service", "blockers"),
+    ("code", "service", "condition"),
     [
         (
             "snapshot_probe_failed",
             ("bridge", "activating", "auto-restart"),
-            ["snapshot_probe_failed"],
+            "snapshot_probe_failed",
         ),
-        ("snapshot_probe_failed", None, ["snapshot_probe_failed"]),
-        ("already_configured", None, ["retained_panel_subentry"]),
-        ("duplicate_panel", None, ["retained_panel_subentry"]),
-        ("baseline_retained_finalize_first", None, ["retained_baseline"]),
-        ("transaction_in_progress", None, ["unfinished_journal"]),
-        ("stage_failed", None, []),
+        ("snapshot_probe_failed", None, "snapshot_probe_failed"),
+        ("already_configured", None, "retained_panel_subentry"),
+        ("duplicate_panel", None, "retained_panel_subentry"),
+        ("baseline_retained_finalize_first", None, "retained_baseline"),
+        ("transaction_in_progress", None, "unfinished_journal"),
+        ("stage_failed", None, None),
     ],
 )
 async def test_add_panel_blockers_report_last_refusal(
     hass: HomeAssistant,
     code: str,
     service: tuple[str, str, str] | None,
-    blockers: list[str],
+    condition: str | None,
 ) -> None:
+    """A past refusal names its condition but never claims it still blocks."""
     from custom_components.brilliant_mqtt.add_panel_status import record_add_panel_failure
     from custom_components.brilliant_mqtt.panel_ops import UnsettledService
 
@@ -807,8 +808,14 @@ async def test_add_panel_blockers_report_last_refusal(
         if service is None
         else dict(zip(("component", "active_state", "sub_state"), service, strict=True))
     )
-    assert section["last_failure"] == {"code": code, "service": expected_service}
-    assert section["blockers"] == blockers
+    assert section["last_failure"] == {
+        "code": code,
+        "condition": condition,
+        "service": expected_service,
+    }
+    # The panel entry is gone and storage is empty: nothing currently blocks.
+    assert section["panel_subentry_count"] == 0
+    assert section["blockers"] == []
 
 
 async def test_add_panel_failure_record_refuses_unbounded_text(hass: HomeAssistant) -> None:

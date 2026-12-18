@@ -133,21 +133,21 @@ contains no addresses, hostnames, panel names or transaction IDs:
 | `panel_subentry_count` | How many panels the integration still has. |
 | `unfinished_journal` | `null`, or the `phase`, `operation` and allowlisted `last_error` (`stage`, `code`) of an unfinished install or update. |
 | `retained_baselines` | One row per retained rollback baseline: its `state` (`armed`, `soak`, `finalizing`, …) and `panel_configured`, whether a configured panel still owns it. `null` if the journal could not be read. |
-| `last_failure` | The last Add panel refusal since Home Assistant started: its `code`, and for `snapshot_probe_failed` caused by an unsettled unit, the `service` (`component`, systemd `active_state` and `sub_state`). Not stored across restarts. |
-| `blockers` | The conditions below that currently block adding a panel. |
+| `last_failure` | The last Add panel refusal since Home Assistant started: its `code`; the `condition` it pointed to at that time (one of the conditions below, or `null`); and, for `snapshot_probe_failed` caused by an unsettled unit, the `service` (`component`, systemd `active_state` and `sub_state`). It is history, not current state: it is cleared only by a successful Add panel or a restart, and is not stored across restarts. |
+| `blockers` | The conditions that block adding a panel right now, read from current storage: `unfinished_journal`, `journal_unreadable` or `retained_baseline_without_panel`. |
 
-| Blocker | What it means | What to do |
+| Condition | What it means | What to do |
 |---|---|---|
 | `unfinished_journal` | An install or update did not finish. Every Add panel first tries to recover it. | Let Add panel recover it, or follow [canary-rollback.md](canary-rollback.md). Do not delete the journal. |
 | `journal_unreadable` | The provisioning journal could not be read. | Repair Home Assistant storage and reload the integration. |
 | `retained_baseline_without_panel` | A retained rollback baseline belongs to a panel that is no longer configured. Re-adding that panel is refused with `baseline_retained_finalize_first` until the baseline is settled. | Re-add the panel: Add panel offers recovery or a verified discard when it can prove one is safe. Otherwise keep the baseline and ask for help. |
-| `retained_baseline` | The last refusal was `baseline_retained_finalize_first`. | As above; finalize a configured panel's baseline only after soak sign-off. |
-| `retained_panel_subentry` | The last refusal was `already_configured` or `duplicate_panel`: the panel still has an entry. | Remove or reconfigure the existing panel entry instead of adding it again. |
-| `snapshot_probe_failed` | The pre-change snapshot found a unit that had not settled, or could not be read (`service` is `null`). | Wait for the unit in `service` to settle, check connectivity, and retry. |
-| `service_crash_looping` | A unit kept restarting. | See [above](#add-or-update-fails-with-service_crash_looping). |
+| `retained_baseline` | (`last_failure` only) The refusal was `baseline_retained_finalize_first`. | As above; finalize a configured panel's baseline only after soak sign-off. |
+| `retained_panel_subentry` | (`last_failure` only) The refusal was `already_configured` or `duplicate_panel`: the panel had an entry then. | Compare with `panel_subentry_count`. Remove or reconfigure the existing panel entry instead of adding it again. |
+| `snapshot_probe_failed` | (`last_failure` only) The pre-change snapshot found a unit that had not settled, or could not be read (`service` is `null`). | Wait for the unit in `service` to settle, check connectivity, and retry. |
+| `service_crash_looping` | (`last_failure` only) A unit kept restarting. | See [above](#add-or-update-fails-with-service_crash_looping). |
 
-An empty `blockers` list with a `last_failure` means the refusal was not one of
-these conditions; share its `code`. Refs #226.
+An empty `blockers` list with a `last_failure` means nothing in storage blocks
+the add now; share the refusal's `code` and `condition`. Refs #226.
 
 ### Canary actions fail after a panel address change
 

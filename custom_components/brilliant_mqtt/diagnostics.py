@@ -231,7 +231,7 @@ async def _async_provisioning_diagnostics(
         return {"count": None, "phase": None}
 
 
-# Last refusal codes that name a persistent re-add blocker (#226).
+# The re-add condition a last refusal code points to, as of that refusal (#226).
 _FAILURE_BLOCKERS = {
     "already_configured": "retained_panel_subentry",
     "duplicate_panel": "retained_panel_subentry",
@@ -257,6 +257,8 @@ async def _async_add_panel_blockers(
 ) -> dict[str, object]:
     """State which condition blocks (re-)adding a panel, with no address or identifier.
 
+    ``blockers`` is derived from current storage only. The last refusal is kept
+    separately with the condition it pointed to then, because it can be stale.
     Retained baselines are matched to configured panels by identity, but only the
     boolean outcome is exported. See docs/TROUBLESHOOTING.md for each blocker.
     """
@@ -289,10 +291,15 @@ async def _async_add_panel_blockers(
             if not panel_configured:
                 blockers.add("retained_baseline_without_panel")
             retained_rows.append({"state": item.state, "panel_configured": panel_configured})
+    # The last refusal is history, not live state: it names the condition seen
+    # then, and never adds to ``blockers``, which only reflect current storage.
     failure = last_add_panel_failure(hass)
-    if failure is not None and (blocker := _FAILURE_BLOCKERS.get(failure.code)) is not None:
-        if blocker != "retained_baseline" or "retained_baseline_without_panel" not in blockers:
-            blockers.add(blocker)
+    last_failure: dict[str, object] | None = None
+    if failure is not None:
+        last_failure = {
+            **failure.as_diagnostics(),
+            "condition": _FAILURE_BLOCKERS.get(failure.code),
+        }
     return {
         "integration_version": await _async_integration_version(hass),
         "home_assistant_version": HA_VERSION,
@@ -301,7 +308,7 @@ async def _async_add_panel_blockers(
         ),
         "unfinished_journal": unfinished,
         "retained_baselines": retained_rows,
-        "last_failure": None if failure is None else failure.as_diagnostics(),
+        "last_failure": last_failure,
         "blockers": sorted(blockers),
     }
 
