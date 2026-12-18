@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from typing import Any
 
 from homeassistant.components.update import UpdateEntity, UpdateEntityFeature
@@ -60,6 +61,7 @@ _ACTIONS = {
     "service_crash_looping": "Check panel services and broker connectivity.",
     "snapshot_probe_failed": "Check connectivity and wait for panel services to settle.",
 }
+_ERRNO_NAME = re.compile(r"E[A-Z0-9_]{1,31}|unknown")
 _CONNECTION_ERRORS = {
     "connect_failed",
     "host_unreachable",
@@ -198,6 +200,11 @@ class AgentUpdate(BrilliantPanelEntity, UpdateEntity):
                     error if error in _CONNECTION_ERRORS or error in _ACTIONS else "update_failed"
                 )
                 message = f"Update stopped. {label}. {action}"
+                errno_name = status.get("errno_name")
+                if isinstance(errno_name, str) and _ERRNO_NAME.fullmatch(errno_name):
+                    # #219: the errno name only; the OS message can carry the address.
+                    details["failure_errno"] = errno_name
+                    message += f" Last error: {errno_name}."
             elif outcome == "cancelled":
                 message = "Update cancelled. Check the installed version and Repairs."
             elif stage == "noop":

@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unit's systemd state, plus the integration and Home Assistant versions. It
   has no addresses or IDs. See docs/TROUBLESHOOTING.md (#226).
 
+### Changed
+
+- A failed managed update now reports the errno of the failure and the stage
+  it occurred in, for example `(errno 113 EHOSTUNREACH)` during `connect`. This
+  covers failures that are not retried and failures after the connection was
+  made. The Repairs message, the update entity (`failure_errno`) and
+  diagnostics (`update.errno`, `update.errno_name`) carry it. The panel address
+  in the operating system's message is never included (#219).
+
 ## [0.18.3] - 2026-12-18
 
 Integration and panel agent 0.18.3 use ordinal 18. Voice stays at 0.1.1
