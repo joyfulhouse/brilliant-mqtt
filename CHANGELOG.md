@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The changed-address rollback now accepts an `armed` agent update
+  baseline that has no execution journal, such as the replacement left by
+  an interrupted newer update during a soak. It requires the same identity,
+  pin and fresh login checks as other changed-address actions. Finalize
+  still refuses `armed` baselines; roll back and finalize the restored
+  record explicitly (#353).
+
 ## [0.18.3] - 2026-12-18
 
 Integration and panel agent 0.18.3 use ordinal 18. Voice stays at 0.1.1
@@ -35,15 +44,6 @@ version and ordinal.
   Launchpad's permanent archive with the same SHA-256. Ubuntu's rolling
   ports pool removed that build, so the v0.18.2 release workflow could not
   attach any assets. A test now rejects rolling Ubuntu pool URLs.
-
-### Fixed
-
-- The changed-address rollback now accepts an `armed` agent update
-  baseline that has no execution journal, such as the replacement left by
-  an interrupted newer update during a soak. It requires the same identity,
-  pin and fresh login checks as other changed-address actions. Finalize
-  still refuses `armed` baselines; roll back and finalize the restored
-  record explicitly (#353).
 
 ## [0.18.2] - 2026-12-18
 
