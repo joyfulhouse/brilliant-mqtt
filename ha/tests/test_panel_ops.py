@@ -1380,11 +1380,7 @@ async def test_deploy_payload_builds_archive_off_loop_then_extracts_and_swaps(
         assert members["."].mode == 0o755
         assert members["./app/brilliant_mqtt/__main__.py"].mode == 0o755
         assert members["./vendor/dependency.py"].mode == 0o644
-    assert shell.commands[1] == (
-        "mkdir -p /var/brilliant-mqtt.staging && "
-        "tar xzf /var/brilliant-mqtt.staging.tar.gz -C /var/brilliant-mqtt.staging && "
-        "rm -f /var/brilliant-mqtt.staging.tar.gz"
-    )
+    assert shell.commands[1] == panel_ops._extract_payload_command(archive_bytes)
     assert len(shell.bridge_publications) == 1
     assert len(shell.uploads) == 1
 
@@ -1398,16 +1394,16 @@ def test_build_payload_archive_rejects_special_members(tmp_path: Path) -> None:
         panel_ops._build_payload_archive(str(payload))
 
 
-async def test_deploy_payload_failed_extraction_recovers_on_retry(tmp_path: Path) -> None:
+async def test_deploy_payload_failed_extraction_recovers_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     payload = tmp_path / "payload"
     (payload / "app").mkdir(parents=True)
     (payload / "vendor").mkdir()
     (payload / "VERSION").write_text("9.9.9")
-    extract_command = (
-        "mkdir -p /var/brilliant-mqtt.staging && "
-        "tar xzf /var/brilliant-mqtt.staging.tar.gz -C /var/brilliant-mqtt.staging && "
-        "rm -f /var/brilliant-mqtt.staging.tar.gz"
-    )
+    archive = panel_ops._build_payload_archive(str(payload))
+    monkeypatch.setattr(panel_ops, "_build_payload_archive", lambda _: archive)
+    extract_command = panel_ops._extract_payload_command(archive)
     cleanup_command = "rm -rf /var/brilliant-mqtt.staging /var/brilliant-mqtt.staging.tar.gz"
     shell = await _connected(
         FakeShell(responses={extract_command: RunResult(2, "", "invalid archive\n")})

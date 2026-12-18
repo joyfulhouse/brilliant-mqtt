@@ -217,6 +217,10 @@ _RETAINED_LEDGER_PROBLEM = (
     "check /var/brilliant-mqtt/state/owned-topics.json and panel storage"
 )
 _SAFE_PANEL_OP_DETAILS = {
+    "staging_archive_invalid": (
+        "staging_archive_invalid: could not verify or unpack the staged bridge archive; "
+        "check panel storage and recovery status"
+    ),
     "soak_retired_install_aborted": (
         "soak_retired_install_aborted: the old rollback was finalized. "
         "Check current panel health before retrying the update"
