@@ -536,6 +536,10 @@ Direct services such as `brilliant_mqtt.redeploy` keep their own behavior.
 The percentage follows the manager's reported milestones. Waiting for panel
 access, connecting, checking versions, protecting rollback, transferring,
 applying changes and checking health can take different amounts of time.
+After 15 seconds in one stage, the message shows elapsed time in 15-second
+increments (`stage_elapsed_seconds`). This includes retry waits in that
+stage. Only the active install has a stage timer. The percentage can stay
+steady while HA waits for backup verification or a fresh health report.
 With a manager that reports transfer bytes, the display also shows bytes
 sent for the current attempt. A resend can restart that count.
 A retry countdown is approximate. When

@@ -76,8 +76,8 @@ def bind_soak(
             and matches[0][1] is panel
             and dict(owner.data) == data
             and os.environ.get(PILOT_ENV) != request.fingerprint
-            and manager._healthy_soak(record.staged_version, record.transaction_id.hex)
         )
+        manager._require_healthy_soak(record.staged_version, record.transaction_id.hex)
         for entry in manager.hass.config_entries.async_entries(DOMAIN):
             for other in entry.subentries.values() or (entry,):
                 if other is (panel or owner.entry):

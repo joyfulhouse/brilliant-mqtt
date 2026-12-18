@@ -73,11 +73,21 @@ async def test_agent_update_declares_progress_feature(
 
 
 @pytest.mark.allow_lingering_timers
+@pytest.mark.parametrize(
+    ("reason", "guidance"),
+    [
+        ("baseline_retained_finalize_first", "retained rollback"),
+        ("baseline_offline", "MQTT"),
+        ("baseline_health_unconfirmed", "fresh"),
+    ],
+)
 async def test_update_progress_in_ha_state(
     hass: HomeAssistant,
     mqtt_mock: MqttMockHAClient,
     payload_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+    guidance: str,
 ) -> None:
     import asyncio
     from typing import Any
@@ -106,7 +116,7 @@ async def test_update_progress_in_ha_state(
         kwargs["progress"](50)
         panel.update_status.update(next_attempt=2, retry_in_seconds=3, error="private data")
         await finish.wait()
-        panel.update_status = {"stage": "admission", "error": "baseline_retained_finalize_first"}
+        panel.update_status = {"stage": "admission", "error": reason}
         raise HomeAssistantError("update refused")
 
     def attrs() -> dict[str, Any]:
@@ -137,6 +147,7 @@ async def test_update_progress_in_ha_state(
         assert observed["bytes_sent"] == 512 and observed["bytes_total"] == 2048
         assert "50%" in observed["release_summary"] and "Attempt 2" in observed["release_summary"]
         assert "private data" not in str(observed)
+        assert "stage_elapsed_seconds" not in observed
         with pytest.raises(HomeAssistantError, match="already in progress"):
             await hass.services.async_call(
                 "update", "install", {"entity_id": UPDATE}, blocking=True
@@ -149,12 +160,43 @@ async def test_update_progress_in_ha_state(
         assert result["in_progress"] is False
         assert result["update_percentage"] is None
         assert result["update_outcome"] == "failed"
-        assert "retained rollback" in result["release_summary"]
+        assert guidance in result["release_summary"]
         assert "retry_in_seconds" not in result
+        assert "stage_elapsed_seconds" not in result
         assert "bytes_sent" not in result and "bytes_total" not in result
-        assert result["failure_reason"] == "baseline_retained_finalize_first"
+        assert result["failure_reason"] == reason
     finally:
         unsubscribe()
         finish.set()
         await asyncio.gather(task, return_exceptions=True)
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_quiet_stage_elapsed_time(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from custom_components.brilliant_mqtt.update import AgentUpdate
+    from tests.test_repairs import _legacy_manager
+
+    entry = MockConfigEntry(domain=DOMAIN, unique_id="office", data=ENTRY_DATA)
+    entry.add_to_hass(hass)
+    panel = _legacy_manager(hass, entry)
+    entity = AgentUpdate(panel, "0.2.0")
+    write = Mock()
+    monkeypatch.setattr(entity, "async_write_ha_state", write)
+    panel.update_status = {"stage": "baseline"}
+    entity._sample(25)
+    entity._stage_started -= 32
+    entity._sample(25)
+    entity._sample(25)
+    assert write.call_count == 2
+    assert entity.update_percentage == 25
+    assert entity.extra_state_attributes
+    assert entity.extra_state_attributes["stage_elapsed_seconds"] == 30
+    assert "30 s elapsed" in (entity.release_summary or "")
+    panel.update_status = {"stage": "transfer"}
+    entity._sample(40)
+    assert "stage_elapsed_seconds" not in entity.extra_state_attributes
+    assert "elapsed" not in (entity.release_summary or "")

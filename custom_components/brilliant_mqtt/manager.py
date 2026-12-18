@@ -296,6 +296,14 @@ _SAFE_PANEL_OP_DETAILS["baseline_retained_finalize_first"] = (
     "baseline by transaction name (or roll back) before changing this panel's code; "
     "see docs/canary-rollback.md"
 )
+_SAFE_PANEL_OP_DETAILS["baseline_offline"] = (
+    "baseline_offline: check the panel connection and MQTT broker, then wait for "
+    "the panel to report online before retrying"
+)
+_SAFE_PANEL_OP_DETAILS["baseline_health_unconfirmed"] = (
+    "baseline_health_unconfirmed: check panel health and wait for fresh matching "
+    "version and deployment reports before retrying"
+)
 _SAFE_PANEL_OP_DETAILS["provisioning_recovery_required"] = (
     "provisioning_recovery_required: an interrupted provisioning transaction "
     "must be recovered first; check diagnostics and see docs/canary-rollback.md"
@@ -1930,14 +1938,14 @@ class PanelManager:
                 code = "canary_operation_failed"
             raise HomeAssistantError(f"{code}: see docs/canary-rollback.md") from None
 
-    def _healthy_soak(self, version: str, deployment: str) -> bool:
+    def _require_healthy_soak(self, version: str, deployment: str) -> None:
         # Both topics are republished at resync (default 300s). A recent retained
         # delivery is useful after HA restart only alongside live process proof.
+        if self._broker_available() is not True or self.availability != AVAILABILITY_ONLINE:
+            raise _SoakRetained("baseline_offline")
         now = time.monotonic()
-        return (
-            self._broker_available() is True
-            and self.availability == AVAILABILITY_ONLINE
-            and not self.problem
+        if not (
+            not self.problem
             and self._online_seen is not None
             and 0 <= now - self._online_seen <= 360
             and self._meta_seen is not None
@@ -1946,7 +1954,8 @@ class PanelManager:
             and self.meta.get("agent_version") == version
             and self.meta.get("deployment_id") == deployment
             and "degraded" not in self.meta
-        )
+        ):
+            raise _SoakRetained("baseline_health_unconfirmed")
 
     async def _async_require_update_slot(self, intent: UpdateIntent | None = None) -> None:
         """Protect recovery evidence before replacing an intent or enrolling a release."""

@@ -1341,13 +1341,18 @@ class PanelProvisioner:
             authorize=authorize,
         )
         row = replace(row, state="finalizing")
-        await self._operations.finalize_baseline(guarded, snapshot)
-        await self._journal.async_remove_retained(
-            row.record.transaction_id,
-            expected=row,
-            expected_active=None,
-            authorize=authorize,
-        )
+        try:
+            await self._operations.finalize_baseline(guarded, snapshot)
+            await self._journal.async_remove_retained(
+                row.record.transaction_id,
+                expected=row,
+                expected_active=None,
+                authorize=authorize,
+            )
+        except SoakRetained:
+            # Retirement has started; a health or owner refusal now leaves a
+            # finalizing record to recover, never a retryable retained soak.
+            raise PanelOpError("provisioning_recovery_required") from None
         return current
 
     @asynccontextmanager

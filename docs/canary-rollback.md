@@ -54,12 +54,18 @@ every five minutes. After an HA restart, retained messages alone cannot
 authorize retirement. The live bridge must also match the installed code,
 private release records, service process and deployment. Its bus phase marker
 must report a successful read within 30 seconds for that boot and process.
-Missing or stale evidence blocks rollover. Wait for healthy reports or use
-the existing manual procedure after review.
+Missing or stale evidence blocks rollover. If HA reports `baseline_offline`,
+check the panel connection and MQTT broker. For `baseline_health_unconfirmed`,
+check panel health and wait for fresh version and deployment reports that
+match the retained installation. Neither condition calls for deleting a
+backup. If the reports still disagree after a resync, review diagnostics
+before retrying.
 
 After admission HA verifies the exact archive and any release pin, records
 `finalizing` durably and finalizes that named baseline only. It rechecks the
 empty slot and the running installation before capturing the next baseline.
+A health or owner refusal after `finalizing` is recorded reports
+`provisioning_recovery_required` with a Repair, not `baseline_offline`.
 An interruption here can leave the original version running without a rollback
 point. Check diagnostics before retrying. Resume any pending named finalization
 as described under Rollback inventory. A restored or failed rollback always
