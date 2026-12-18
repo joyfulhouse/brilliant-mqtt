@@ -188,20 +188,20 @@ def _history_row(entity: str, state: str, when: str, **attributes: Any) -> dict[
     return {"entity_id": entity, "state": state, "attributes": attributes, "last_changed": when}
 
 
+def _fired(entity: str, fired: str, event_type: str, seq: int, lag: str = ".001") -> Any:
+    # A real fire is recorded milliseconds after the time in its state.
+    changed = fired[:19] + lag + "+00:00"
+    return _history_row(entity, fired, changed, event_type=event_type, seq=seq)
+
+
 def test_home_assistant_history_export() -> None:
     action = "event.fan_slider_action"
     history = [
         [
-            _history_row(
-                action, "2026-12-18T10:00:00.100+00:00", "x", event_type="double_tap", seq=10
-            ),
-            _history_row(
-                action, "2026-12-18T10:00:05.250+00:00", "x", event_type="swipe_up", seq=11
-            ),
-            _history_row(
-                action, "2026-12-18T10:00:06.750+00:00", "x", event_type="triple_tap", seq=12
-            ),
-            _history_row(action, "unavailable", "x"),
+            _fired(action, "2026-12-18T10:00:00.100+00:00", "double_tap", 10, ".102"),
+            _fired(action, "2026-12-18T10:00:05.250+00:00", "swipe_up", 11, ".251"),
+            _fired(action, "2026-12-18T10:00:06.750+00:00", "triple_tap", 12, ".754"),
+            _history_row(action, "unavailable", "2026-12-18T10:00:09.000+00:00"),
         ],
         [_history_row("select.fan_slider_mode", "gesture_50", "2026-12-18T09:00:00+00:00")],
     ]
@@ -210,6 +210,29 @@ def test_home_assistant_history_export() -> None:
     assert "source: Home Assistant history export" in out
     assert "+  6650 ms  triple_tap" in out and "fan_slider" not in out
     assert "(before the swipe; not evaluated)" in out
+    assert "window start" not in out
+
+
+def test_history_window_start_row_is_not_a_captured_event() -> None:
+    # /api/history/period restates each entity's state at the window start,
+    # stamped with the start time: for an event entity, an earlier fire.
+    action = "event.fan_slider_action"
+    start = "2026-12-18T10:00:00.000+00:00"
+    history = [
+        [
+            _history_row(
+                action, "2026-12-18T09:40:00.500+00:00", start, event_type="step_2", seq=40
+            ),
+            _fired(action, "2026-12-18T10:00:05.250+00:00", "step_3", 41, ".252"),
+            _fired(action, "2026-12-18T10:00:06.750+00:00", "double_tap", 42, ".753"),
+        ],
+        [_history_row("select.fan_slider_mode", "stepped", start)],
+    ]
+    code, out, _ = _run(json.dumps(history), "--expect", "double")
+    assert code == cap.EXIT_YES, out
+    assert "step_2" not in out and "seq=40" not in out
+    assert "1 window-start row(s) restating an earlier event were skipped" in out
+    assert "single settled swipe: yes (1 movement event(s))" in out
 
 
 def test_bad_arguments() -> None:
@@ -314,6 +337,8 @@ class FakePaho:
         self.calls.append(("auth", username))
 
     def tls_set(self, ca_certs: str | None = None) -> None:
+        if ca_certs == "/missing.pem":
+            raise FileNotFoundError(2, "No such file or directory", ca_certs)
         self.calls.append(("tls", ca_certs))
 
     def connect(self, host: str, port: int, keepalive: int) -> None:
@@ -380,3 +405,9 @@ def test_paho_refusal_is_reported_without_details(paho: type[FakePaho]) -> None:
         cap.capture_live(PANEL, 30, settings, sleep=lambda _: None)
     assert ("auth", "reporter") not in paho.instances[0].calls
     assert paho.instances[0].calls[-1] == ("loop_stop", None)
+
+
+def test_unreadable_ca_file_is_a_capture_error(paho: type[FakePaho]) -> None:
+    settings = BrokerSettings("broker.example", 8883, None, None, True, "/missing.pem")
+    with pytest.raises(cap.CaptureError, match=r"cannot set up TLS \(FileNotFoundError\)"):
+        cap.capture_live(PANEL, 30, settings, sleep=lambda _: None)

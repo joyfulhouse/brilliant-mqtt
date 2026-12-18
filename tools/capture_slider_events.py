@@ -44,6 +44,8 @@ MAX_SECONDS = 600
 CONNECT_TIMEOUT_S = 10.0
 MAX_MESSAGES = 20_000
 MAX_PAYLOAD = 4096
+# A real event-entity fire is recorded milliseconds after its state time.
+RESTATED_S = 1.0
 
 EXIT_YES, EXIT_NO, EXIT_ERROR, EXIT_INCONCLUSIVE = 0, 1, 2, 3
 
@@ -100,6 +102,7 @@ class Capture:
     agent_version: str | None = None
     panel_firmware: str | None = None
     sliders: dict[str, Slider] = field(default_factory=dict)
+    window_start_rows: int = 0
 
     def slider(self, key: str) -> Slider:
         return self.sliders.setdefault(key, Slider())
@@ -232,6 +235,9 @@ def parse_ha_history(text: str) -> Capture:
     ``event.*`` rows carry the Action ``event_type`` and payload fields as
     attributes; ``select.*`` rows whose state is a slider mode give the mode.
     Each entity becomes one slider, keyed by its entity ID (never printed).
+    The export restates each entity's state at the window start, stamped with
+    the start time; an event row fired well before its ``last_changed`` is that
+    restated earlier fire, not an event in the window, and is skipped.
     """
     try:
         data = json.loads(text)
@@ -250,6 +256,10 @@ def parse_ha_history(text: str) -> Capture:
             continue
         if entity_id.startswith("event."):
             fired = _iso_seconds(row.get("state"))
+            changed = _iso_seconds(row.get("last_changed"))
+            if fired is not None and changed is not None and changed - fired > RESTATED_S:
+                capture.window_start_rows += 1
+                continue
             event = _event(fired, attributes) if fired is not None else None
             if event is not None:
                 events.append((event.t, entity_id, event))
@@ -374,7 +384,10 @@ def capture_live(
     if settings.username is not None:
         client.username_pw_set(settings.username, settings.password)
     if settings.tls:
-        client.tls_set(ca_certs=settings.ca_file)
+        try:
+            client.tls_set(ca_certs=settings.ca_file)
+        except (OSError, ValueError) as exc:
+            raise CaptureError(f"cannot set up TLS ({type(exc).__name__})") from None
     client.on_connect = on_connect
     client.on_message = on_message
     try:
@@ -523,6 +536,11 @@ def report(capture: Capture, args: argparse.Namespace, out: TextIO) -> int:
     out.write(f"source: {capture.source}\n")
     out.write(f"agent_version: {args.agent_version or capture.agent_version or 'unknown'}\n")
     out.write(f"panel_firmware: {capture.panel_firmware or 'unknown'}\n")
+    if capture.window_start_rows:
+        out.write(
+            f"{capture.window_start_rows} window-start row(s) restating an earlier event"
+            " were skipped\n"
+        )
     keys = [key for key, slider in capture.sliders.items() if slider.events or slider.malformed]
     if args.slider is not None:
         keys = [key for key in keys if key == args.slider]

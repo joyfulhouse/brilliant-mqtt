@@ -625,7 +625,9 @@ otherwise the report labels the documented defaults as not read from the panel.
 To replay instead of connecting, pass `--from-file` with either a timestamped
 `mosquitto_sub -F '%U %t %p'` dump of the same three topics or a Home Assistant
 `/api/history/period` JSON export of the slider's Action and Slider Mode
-entities. File mode needs only the Python standard library.
+entities. File mode needs only the Python standard library. A history export
+restates each entity's state at the start of its window; the helper skips that
+restated earlier Action event and says so in the report.
 
 The report omits the panel, broker, slider and deployment IDs, diagnostics and
 wall-clock time. It lists each event with its offset in milliseconds, the agent
