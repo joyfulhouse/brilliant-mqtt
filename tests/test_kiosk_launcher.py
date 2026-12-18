@@ -108,6 +108,26 @@ def test_templates_are_inert_and_have_distinct_bounded_services() -> None:
         assert f"ExecStart=/var/lib/brilliant-plugin-recovery/system/{executable}" in template
 
 
+@pytest.mark.parametrize(
+    ("role", "ceilings"),
+    [
+        # docs/design/component-plugins.md section 8: independent manager reserves.
+        ("rescue", {"MemoryMax": "16M", "CPUQuota": "1%", "TasksMax": "8", "Nice": "10"}),
+        ("helper", {"MemoryMax": "24M", "CPUQuota": "2%", "TasksMax": "12", "Nice": "10"}),
+    ],
+)
+def test_templates_carry_section_8_ceilings(role: str, ceilings: dict[str, str]) -> None:
+    template = (DEPLOY / f"brilliant-kiosk-{role}.service.in").read_text()
+    service = template.split("[Service]\n", 1)[1]
+    assert "\n[" not in service, "limits must stay in the final [Service] section"
+    lines = service.splitlines()
+    for key, value in ceilings.items():
+        assigned = [line for line in lines if line.startswith(f"{key}=")]
+        assert assigned == [f"{key}={value}"]
+    # Rendering a cap is not enforcement; the template still installs nothing.
+    assert "[Install]" not in template and "WantedBy" not in template
+
+
 class SimulatedGuard:
     alive = True
     quiescent = True
