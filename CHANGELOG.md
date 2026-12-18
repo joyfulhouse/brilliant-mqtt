@@ -9,12 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Report an `external_host` category for a mesh monitor's external slider
+  target: the leader's panel, another Control, a partner device, a Brilliant
+  virtual device or other. The category is derived from data the agent already
+  reads. It publishes no IDs and adds no controls or bus queries (#307).
 - Resume interrupted bridge uploads from the verified byte offset during
   the same update. Home Assistant shows confirmed bytes, and the panel
   verifies the entire archive before extraction.
 
 ### Fixed
 
+- The bus watchdog no longer counts the leftover marker of a single dead
+  bridge process that started its own failure chain as crash-loop evidence.
+  This removes the case from #143 where one process recovers, cannot record it and
+  dies. Crash loops still qualify from the first replacement that inherits
+  the chain, and live leased evidence is unchanged. Ship the watchdog with
+  the paired agent as usual (#143).
 - A newer panel update now verifies and records the replacement backup before
   removing the previous rollback point. A failed snapshot leaves the previous
   backup available. The panel needs enough space for both during this step.

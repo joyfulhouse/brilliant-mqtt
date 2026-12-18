@@ -12,6 +12,7 @@ would be missing).
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Iterator
 
@@ -48,4 +49,22 @@ def portable_process_attribution(monkeypatch: pytest.MonkeyPatch) -> Iterator[No
     for module in (heartbeat, bus_health):
         monkeypatch.setattr(module, "current_boot_id", lambda: _STAND_IN_BOOT_ID)
         monkeypatch.setattr(module, "process_generation", _stand_in_process_generation)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def fake_clock_chains_were_inherited(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    """Treat each fake-clock failure chain as inherited from a dead predecessor.
+
+    Phase fixtures stamp chains on fake monotonic clocks (``100.0``,
+    ``1901.0``) while writer start ticks are real or constant, so the
+    watchdog's "chain began before this writer started" test (#143) would
+    depend on host uptime. Each writer is modelled as a crash-loop successor,
+    which keeps the earlier dead-writer behavior. Tests of that rule mark
+    themselves ``real_writer_start`` or patch the bound explicitly.
+    """
+    if request.node.get_closest_marker("real_writer_start") is None:
+        monkeypatch.setattr(bus_health, "_writer_start_bound", lambda record: math.inf)
     yield
