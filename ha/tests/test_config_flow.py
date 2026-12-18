@@ -382,6 +382,15 @@ def _schema_keys(result: Mapping[str, Any]) -> set[str]:
     return {str(marker) for marker in schema.schema}
 
 
+def _rendered_panel_confirm_description(result: Mapping[str, Any]) -> str:
+    """Render panel_confirm copy the way the frontend substitutes placeholders."""
+    strings_path = Path(__file__).parents[2] / "custom_components/brilliant_mqtt/strings.json"
+    strings = json.loads(strings_path.read_text(encoding="utf-8"))
+    template = strings["config_subentries"]["panel"]["step"]["panel_confirm"]["description"]
+    assert isinstance(template, str)
+    return template.format_map(dict(result["description_placeholders"]))
+
+
 def _schema_defaults(result: Mapping[str, Any]) -> dict[str, object]:
     schema = result["data_schema"]
     assert isinstance(schema, vol.Schema)
@@ -1475,7 +1484,7 @@ async def test_panel_confirm_shows_allowlisted_facts_and_only_name_is_editable(
     assert _schema_keys(result) == {CONF_NAME}
     assert _schema_defaults(result)[CONF_NAME] == "Office Panel"
     assert result["description_placeholders"] == {
-        "release_override": "",
+        "release_override_notice": "",
         "fingerprint": _FINGERPRINT,
         "hostname": "office-panel",
         "model": "Brilliant Control Development Board",
@@ -1493,6 +1502,12 @@ async def test_panel_confirm_shows_allowlisted_facts_and_only_name_is_editable(
             "docs/ha-integration.md#panel-onboarding-errors"
         ),
     }
+    # Refs #226: without an identity refusal there is no binding to show, so the
+    # copy must not end in an empty "Release override binding ...:" label.
+    rendered = _rendered_panel_confirm_description(result)
+    assert "override" not in rendered.casefold()
+    documentation_url = result["description_placeholders"]["documentation_url"]
+    assert rendered.endswith(f"[Open troubleshooting]({documentation_url})")
     assert _ROOT_PASSWORD not in repr(result)
     assert _BROKER_PASSWORD not in repr(result)
 
@@ -1955,7 +1970,11 @@ async def test_onboarding_identity_outcome_requires_explicit_override(
             assert provisioner.marked_transactions == []
         else:
             assert "release_override" in _schema_keys(result)
-            assert json.loads(result["description_placeholders"]["release_override"]) == binding
+            notice = result["description_placeholders"]["release_override_notice"]
+            label = " Release override binding (only after identity refusal): "
+            assert notice.startswith(label)
+            assert json.loads(notice.removeprefix(label)) == binding
+            assert _rendered_panel_confirm_description(result).endswith(notice)
             assert provisioner.overrides == [None]
             provisioner.error = None
             provisioner.gate.clear()
