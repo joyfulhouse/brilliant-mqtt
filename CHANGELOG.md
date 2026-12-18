@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dies. Crash loops still qualify from the first replacement that inherits
   the chain, and live leased evidence is unchanged. Ship the watchdog with
   the paired agent as usual (#143).
+- The bus watchdog no longer raises on a phase record whose writer
+  generation has more digits than Python converts to an integer. Such a
+  record keeps the earlier decision (#143).
 
 ## [0.18.1] - 2026-12-15
 
