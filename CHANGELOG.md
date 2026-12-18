@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version, mode and windows, and checks for a single settled swipe followed by
   the intended multi-tap with no extra bottom tap. It never publishes or stores
   credentials (Refs #246).
+- The panel agent logs a diagnostic-only `receipt_class` for each bus
+  set-variables response: `changed`, `same_value`, `accepted`, `failed` or
+  `unknown`. It is derived from the public schema's `modified_variables`
+  shape. It never settles or confirms a write, and the mode path's
+  conservative timeout is unchanged. docs/issue-142-mode-noop-evidence.md
+  lists the on-panel capture needed to validate it (Refs #142).
 
 ### Changed
 

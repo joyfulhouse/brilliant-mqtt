@@ -22,6 +22,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
+from enum import Enum
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
@@ -125,6 +126,53 @@ def _normalize_receipt(response: object) -> str:
     if len(text) > _RECEIPT_MAX_CHARS:
         text = text[:_RECEIPT_MAX_CHARS] + "..."
     return text
+
+
+class ReceiptClass(str, Enum):
+    """Diagnostic-only shape of one set-variables response (#142).
+
+    Derived from the PUBLIC schema (thrift_types b12fe27, message_bus.thrift):
+    ``SetVariableResponse{1: i64 timestamp, 4: list<ModifiedVariable>
+    modified_variables = []}``. What the panel returns for a same-value write
+    has never been captured, so these classes are hypotheses for logs only.
+    They never settle, confirm or reject a write, and never cross the
+    ``BusClient`` boundary. See docs/issue-142-mode-noop-evidence.md.
+    """
+
+    # Schema-shaped, but the reported modifications do not cover the request.
+    ACCEPTED = "accepted"
+    # Every requested variable is reported modified to the requested value.
+    CHANGED = "changed"
+    # Schema-shaped with no reported modifications (unvalidated hypothesis).
+    SAME_VALUE = "same_value"
+    # The RPC raised.
+    FAILED = "failed"
+    # Not the public schema's shape.
+    UNKNOWN = "unknown"
+
+
+def classify_receipt(response: object, requested: Mapping[str, str]) -> ReceiptClass:
+    """Classify a response by its public-schema shape; never raises."""
+    try:
+        timestamp = getattr(response, "timestamp", None)
+        modified = getattr(response, "modified_variables", None)
+        if type(timestamp) is not int or not isinstance(modified, list):
+            return ReceiptClass.UNKNOWN
+        reported: dict[str, str | None] = {}
+        for item in modified:
+            name = getattr(item, "variable_name", None)
+            if not isinstance(name, str):
+                return ReceiptClass.UNKNOWN
+            variable = getattr(item, "variable", None)
+            value = None if variable is None else getattr(variable, "value", None)
+            reported[name] = value if isinstance(value, str) else None
+        if not reported:
+            return ReceiptClass.SAME_VALUE
+        if requested and all(reported.get(key) == value for key, value in requested.items()):
+            return ReceiptClass.CHANGED
+        return ReceiptClass.ACCEPTED
+    except Exception:
+        return ReceiptClass.UNKNOWN
 
 
 @dataclass
@@ -1820,6 +1868,7 @@ class RpcBusAdapter:
                 native_returned_at = self._clock()
                 accepted_at = self._next_capture_provenance(native_returned_at)
                 receipt = _normalize_receipt(response)
+                receipt_class = classify_receipt(response, admission.values)
                 # Publish acceptance synchronously before a queued notification
                 # can drain; its capture fence belongs to the native return.
                 try:
@@ -1830,6 +1879,9 @@ class RpcBusAdapter:
                 logger.info("set_variables(%s) cancelled at session teardown", record.label)
                 raise
             except Exception:
+                logger.debug(
+                    "set_variables(%s) receipt_class=%s", record.label, ReceiptClass.FAILED.value
+                )
                 if record.detached:
                     logger.warning(
                         "detached set_variables(%s) failed after %.1fs (queue wait %.3fs)",
@@ -1843,17 +1895,20 @@ class RpcBusAdapter:
                 cap.cancel()
         if record.detached:
             logger.warning(
-                "detached set_variables(%s) completed after %.1fs (queue wait %.3fs); receipt: %s",
+                "detached set_variables(%s) completed after %.1fs (queue wait %.3fs); "
+                "receipt: %s receipt_class=%s",
                 record.label,
                 native_returned_at - record.started_at,
                 self._queue_wait(record),
                 receipt,
+                receipt_class.value,
             )
         else:
             logger.debug(
-                "set_variables(%s) receipt: %s (rpc %.3fs, queue wait %.3fs)",
+                "set_variables(%s) receipt: %s receipt_class=%s (rpc %.3fs, queue wait %.3fs)",
                 record.label,
                 receipt,
+                receipt_class.value,
                 native_returned_at - record.started_at,
                 self._queue_wait(record),
             )
