@@ -11,10 +11,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Integration diagnostics gain an `add_panel_blockers` section that states
   which condition blocks adding a panel again: an unfinished install journal,
-  a retained baseline whose panel is no longer configured, an existing panel
-  entry, or a `snapshot_probe_failed` refusal with the unsettled unit's systemd
-  state. It also shows the integration and Home Assistant versions, and has no
-  addresses or IDs. See docs/TROUBLESHOOTING.md (#226).
+  or a retained baseline whose panel is no longer configured. It also reports
+  the last Add panel refusal with the condition it pointed to, such as an
+  existing panel entry or a `snapshot_probe_failed` refusal with the unsettled
+  unit's systemd state, plus the integration and Home Assistant versions. It
+  has no addresses or IDs. See docs/TROUBLESHOOTING.md (#226).
+
+## [0.18.3] - 2026-12-18
+
+Integration and panel agent 0.18.3 use ordinal 18. Voice stays at 0.1.1
+and the separate preview client stays at 0.1.1. The v0.18.2 prerelease has
+no installable assets, so this is the first installable release with the
+0.18.2 changes below. Panel code is unchanged from 0.18.2 apart from its
+version and ordinal.
+
+### Added
+
+- Add `tools/summarize_peer_churn.py`, a read-only summariser for an exported
+  mesh-leader bus log. It reports native forwarding failures, connects,
+  disconnects and link lifetimes per peer under aliases, never raw IDs, and
+  can emit the `peer_window` record that `tools/check_responsiveness.py`
+  accepts. Line patterns are configurable assumptions to validate
+  (Refs #225).
+- Add `tools/check_proc_start_clock.py`, a read-only, stdlib-only checker an
+  operator can pipe to a panel's Python. It confirms that `/proc` start ticks
+  divided by `SC_CLK_TCK` stay on the CLOCK_MONOTONIC timeline at process
+  start, as the bus watchdog's crash-loop origin gate assumes. The JSON
+  verdict contains no PIDs, process names or hostnames (Refs #143).
+
+### Fixed
+
+- The release build fetches the pinned armhf `libstdc++6` package from
+  Launchpad's permanent archive with the same SHA-256. Ubuntu's rolling
+  ports pool removed that build, so the v0.18.2 release workflow could not
+  attach any assets. A test now rejects rolling Ubuntu pool URLs.
 
 ## [0.18.2] - 2026-12-18
 
@@ -1869,7 +1899,8 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.2...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.3...HEAD
+[0.18.3]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.2...v0.18.3
 [0.18.2]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.17.2...v0.18.0
