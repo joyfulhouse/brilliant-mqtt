@@ -403,6 +403,25 @@ async def test_uncertain_handoff_preserves_both_archives(
     assert await run.journal.async_load() is None
 
 
+async def test_rollover_layout_timing_retry_keeps_rollover_intent(
+    run: _Run, soak: list[str]
+) -> None:
+    import asyncio
+
+    first = await run.journal.async_retained_records()
+    run.panel.faults.add("layout")
+    async with asyncio.timeout(30):
+        await run.manager.async_update_agent(requested_version="0.12.0")
+    assert ("baseline", 5.0) in run.waits
+    assert "layout" not in run.panel.faults
+    assert soak.count("capture") == 1 and soak.count("finalize") == 1
+    assert "cleanup" not in soak
+    (row,) = await run.journal.async_retained_records()
+    assert row.state == "soak" and row.record.staged_version == "0.12.0"
+    assert row not in first
+    assert await run.journal.async_load() is None
+
+
 async def test_stalled_replacement_cleanup_is_bounded(
     run: _Run, soak: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
