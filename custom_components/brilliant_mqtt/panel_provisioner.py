@@ -64,6 +64,8 @@ from .panel_ops import (
     ReleaseAdmission,
     ReleaseIdentityBlocked,
     ServiceSnapshot,
+    SnapshotProbeUnsettled,
+    UnsettledService,
     check_rollback_slot,
 )
 from .panel_ops import (
@@ -310,6 +312,7 @@ class PanelProvisioningError(RuntimeError):
         "code",
         "detail",
         "release_override",
+        "service_state",
         "storage_reason",
     )
 
@@ -322,6 +325,7 @@ class PanelProvisioningError(RuntimeError):
         capability: str | None = None,
         release_override: Mapping[str, object] | None = None,
         storage_reason: str | None = None,
+        service_state: UnsettledService | None = None,
     ) -> None:
         valid_toolchain_capability = (
             isinstance(capability, str) and capability in PANEL_TOOLCHAIN_CAPABILITIES
@@ -338,6 +342,8 @@ class PanelProvisioningError(RuntimeError):
             or (code == "unsupported_panel_toolchain" and not valid_toolchain_capability)
             or code != "unsupported_panel_toolchain"
             and capability is not None
+            or service_state is not None
+            and (code != "snapshot_probe_failed" or not isinstance(service_state, UnsettledService))
         ):
             raise ValueError("invalid_panel_provisioning_error_code")
         self.release_override = release_override
@@ -346,6 +352,7 @@ class PanelProvisioningError(RuntimeError):
         self.cleanup_code = cleanup_code
         self.capability = capability
         self.storage_reason = storage_reason if isinstance(storage_reason, str) else None
+        self.service_state = service_state
         super().__init__(code)
         self.__suppress_context__ = True
 
@@ -357,6 +364,8 @@ class PanelProvisioningError(RuntimeError):
             fields.append(f"cleanup_code={self.cleanup_code!r}")
         if self.storage_reason is not None:
             fields.append(f"storage_reason={self.storage_reason!r}")
+        if self.service_state is not None:
+            fields.append(f"service_state={self.service_state!r}")
         return f"PanelProvisioningError({', '.join(fields)})"
 
 
@@ -1209,11 +1218,14 @@ class PanelProvisioner:
                 primary = error
             except PanelOpError as error:
                 code = str(error).partition(":")[0]
+                actionable = code in _ACTIONABLE_SNAPSHOT_CODES
+                if state.failure_code != "snapshot_failed" or not actionable:
+                    code = state.failure_code
                 primary = PanelProvisioningError(
-                    code
-                    if state.failure_code == "snapshot_failed"
-                    and code in _ACTIONABLE_SNAPSHOT_CODES
-                    else state.failure_code
+                    code,
+                    service_state=error.service
+                    if isinstance(error, SnapshotProbeUnsettled) and code == "snapshot_probe_failed"
+                    else None,
                 )
             except OperationError as error:
                 if (
@@ -1268,6 +1280,7 @@ class PanelProvisioner:
                         detail=primary.detail,
                         cleanup_code="cleanup_failed",
                         capability=primary.capability,
+                        service_state=primary.service_state,
                     )
 
             shell_outcome = await _settle_close(

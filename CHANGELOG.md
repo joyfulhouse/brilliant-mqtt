@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Integration diagnostics gain an `add_panel_blockers` section that states
+  which condition blocks adding a panel again: an unfinished install journal,
+  a retained baseline whose panel is no longer configured, an existing panel
+  entry, or a `snapshot_probe_failed` refusal with the unsettled unit's systemd
+  state. It also shows the integration and Home Assistant versions, and has no
+  addresses or IDs. See docs/TROUBLESHOOTING.md (#226).
+
 - Report an `external_host` category for a mesh monitor's external slider
   target: the leader's panel, another Control, a partner device, a Brilliant
   virtual device or other. The category is derived from data the agent already

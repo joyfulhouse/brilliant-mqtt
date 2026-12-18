@@ -94,11 +94,12 @@ verification uses the same sampler.
 The screenshot in issue #226 proves `snapshot_probe_failed`. A crash loop is an
 inferred explanation for that report, not a confirmed hardware RCA. This change
 has off-device regression coverage; reporter/pilot validation remains needed.
-For a repeat failure, record the integration and HA versions, the exact error
-code, whether a panel subentry still exists, and whether Add panel offered
-journal recovery or a separate verified baseline discard. Include only
-redacted logs and diagnostics. Do not delete a retained baseline or an entry
-to get past the probe. Refs #226.
+For a repeat failure, share the `add_panel_blockers` section of the
+integration diagnostics (see
+[Add panel refuses to re-add a panel](#add-panel-refuses-to-re-add-a-panel)),
+and say whether Add panel offered journal recovery or a separate verified
+baseline discard. Do not delete a retained baseline or an entry to get past
+the probe. Refs #226.
 
 Preserve the incumbent installation. Inspect service status and recent bridge
 or watchdog logs using read-only diagnostics, redacting credentials before
@@ -118,6 +119,35 @@ sign-off. Turn off both watchdog switches, then use the supported
 `brilliant_mqtt.uninstall` action. That path restores virtual slider state before
 removing agent files. If there is no HA panel owner, collect redacted diagnostics
 and seek maintainer assistance; preserve files, pins and recovery artifacts.
+
+### Add panel refuses to re-add a panel
+
+Download the integration diagnostics (**Settings → Devices & services →
+Brilliant MQTT → ⋮ → Download diagnostics**) right after the refusal, without
+restarting Home Assistant, and share only its `add_panel_blockers` section. It
+contains no addresses, hostnames, panel names or transaction IDs:
+
+| Field | Meaning |
+|---|---|
+| `integration_version`, `home_assistant_version` | The running versions. |
+| `panel_subentry_count` | How many panels the integration still has. |
+| `unfinished_journal` | `null`, or the `phase`, `operation` and allowlisted `last_error` (`stage`, `code`) of an unfinished install or update. |
+| `retained_baselines` | One row per retained rollback baseline: its `state` (`armed`, `soak`, `finalizing`, …) and `panel_configured`, whether a configured panel still owns it. `null` if the journal could not be read. |
+| `last_failure` | The last Add panel refusal since Home Assistant started: its `code`, and for `snapshot_probe_failed` caused by an unsettled unit, the `service` (`component`, systemd `active_state` and `sub_state`). Not stored across restarts. |
+| `blockers` | The conditions below that currently block adding a panel. |
+
+| Blocker | What it means | What to do |
+|---|---|---|
+| `unfinished_journal` | An install or update did not finish. Every Add panel first tries to recover it. | Let Add panel recover it, or follow [canary-rollback.md](canary-rollback.md). Do not delete the journal. |
+| `journal_unreadable` | The provisioning journal could not be read. | Repair Home Assistant storage and reload the integration. |
+| `retained_baseline_without_panel` | A retained rollback baseline belongs to a panel that is no longer configured. Re-adding that panel is refused with `baseline_retained_finalize_first` until the baseline is settled. | Re-add the panel: Add panel offers recovery or a verified discard when it can prove one is safe. Otherwise keep the baseline and ask for help. |
+| `retained_baseline` | The last refusal was `baseline_retained_finalize_first`. | As above; finalize a configured panel's baseline only after soak sign-off. |
+| `retained_panel_subentry` | The last refusal was `already_configured` or `duplicate_panel`: the panel still has an entry. | Remove or reconfigure the existing panel entry instead of adding it again. |
+| `snapshot_probe_failed` | The pre-change snapshot found a unit that had not settled, or could not be read (`service` is `null`). | Wait for the unit in `service` to settle, check connectivity, and retry. |
+| `service_crash_looping` | A unit kept restarting. | See [above](#add-or-update-fails-with-service_crash_looping). |
+
+An empty `blockers` list with a `last_failure` means the refusal was not one of
+these conditions; share its `code`. Refs #226.
 
 ### Canary actions fail after a panel address change
 

@@ -3091,6 +3091,33 @@ async def test_snapshot_probe_failure_is_safe_and_actionable(
     assert harness.journal.record is None
 
 
+@pytest.mark.parametrize("with_service", [True, False])
+async def test_snapshot_probe_refusal_keeps_only_bounded_service_state(
+    monkeypatch: pytest.MonkeyPatch, with_service: bool
+) -> None:
+    """#226: the unsettled unit and systemd state survive; command failures carry none."""
+    harness = _Harness()
+    service = panel_ops.UnsettledService("bridge", "activating", "auto-restart")
+
+    async def failed(_shell: PanelShell) -> panel_ops.PanelSnapshot:
+        if with_service:
+            raise panel_ops.SnapshotProbeUnsettled(service)
+        raise panel_ops.PanelOpError("snapshot_probe_failed: SECRET remote output")
+
+    monkeypatch.setattr(harness.operations, "snapshot_panel", failed)
+    with pytest.raises(PanelProvisioningError) as raised:
+        await harness.provisioner().async_install(_request(), _fleet(), harness.progress)
+    assert raised.value.code == "snapshot_probe_failed"
+    assert raised.value.service_state == (service if with_service else None)
+    assert "SECRET" not in repr(raised.value)
+
+
+def test_service_state_is_only_valid_for_a_snapshot_probe_refusal() -> None:
+    service = panel_ops.UnsettledService("bridge", "activating", "auto-restart")
+    with pytest.raises(ValueError, match="invalid_panel_provisioning_error_code"):
+        PanelProvisioningError("snapshot_failed", service_state=service)
+
+
 async def test_cancelling_install_waiter_preserves_shared_lock_owner() -> None:
     harness = _Harness()
     lock = asyncio.Lock()

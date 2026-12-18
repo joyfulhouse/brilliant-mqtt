@@ -18,6 +18,7 @@ from homeassistant.data_entry_flow import FlowResultType, UnknownFlow
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 
+from ..add_panel_status import clear_add_panel_failure, record_add_panel_failure
 from ..const import (
     CONF_HOST,
     CONF_MESH_PRIORITY,
@@ -292,6 +293,7 @@ class _PanelOnboardingMixin:
 
     def _abort_onboarding(self, abort: _OnboardingAbort) -> _OnboardingResult:
         flow = cast(_FlowSurface, self)
+        record_add_panel_failure(flow.hass, abort.reason)
         cast(dict[str, Any], flow.context).pop(
             CONF_PROVISIONING_TRANSACTION_ID,
             None,
@@ -351,6 +353,7 @@ class _PanelOnboardingMixin:
     ) -> _OnboardingResult:
         """Rollback an installed-but-uncommitted panel before aborting its flow."""
         flow = cast(_FlowSurface, self)
+        record_add_panel_failure(flow.hass, abort.reason)
         cast(dict[str, Any], flow.context).pop(
             CONF_PROVISIONING_TRANSACTION_ID,
             None,
@@ -1000,6 +1003,7 @@ class _PanelOnboardingMixin:
         except asyncio.CancelledError:
             raise
         except PanelProvisioningError as error:
+            record_add_panel_failure(flow.hass, error.code, error.service_state)
             if error.code in {"journal_failed", "baseline_retained_finalize_first"}:
                 # Reconnecting re-runs retained/journal lookup before another capture.
                 next_step = "panel_connect"
@@ -1010,6 +1014,7 @@ class _PanelOnboardingMixin:
             context.pop(CONF_PROVISIONING_TRANSACTION_ID, None)
             context.pop(PROVISIONING_STARTED_CONTEXT, None)
         except Exception:
+            record_add_panel_failure(flow.hass, "provisioning_failed")
             self._panel_failure = _panel_failure(
                 "provisioning_failed",
                 stage="provisioning",
@@ -1036,4 +1041,5 @@ class _PanelOnboardingMixin:
         result = self._finish_panel_onboarding(self._provisioned)
         if result["type"] is FlowResultType.CREATE_ENTRY:
             self._onboarding_committed = True
+            clear_add_panel_failure(cast(_FlowSurface, self).hass)
         return result
