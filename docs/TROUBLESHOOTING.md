@@ -225,6 +225,50 @@ needs actual results, coverage gaps and any recurrence recorded. Retained
 durable recovery. Keep software identity, responsiveness and release soak
 qualification separate.
 
+**Recurrence check for #173.** Two read-only, stdlib-only checks in
+[`tools/check_group_rx.py`](../tools/check_group_rx.py) give one interval's
+evidence as a compact, redacted verdict. Run them from a repository checkout.
+On each affected panel and a control (an affected panel may not answer hosts
+on its own VLAN; use your usual access path):
+
+```sh
+ssh root@<panel> '/data/switch-embedded/env/bin/python3 -ISB - rx --iface wlan0 --window 25' \
+  < tools/check_group_rx.py
+```
+
+`rx` reads the interface's `rx_packets` and `multicast` counters from
+`/sys/class/net/<iface>/statistics` (or `/proc/net/dev`) twice, `--window`
+seconds apart (1–600, default 20), and never reads a device address. Each
+interface gets `received` (at least `--min-frames` group-addressed frames,
+default 1), `none` (unicast arrived but no group frames: the #173 signature),
+`idle` (nothing arrived), `reset` or `missing`. The verdict is `fail` if any
+interface is `none` and `pass` only when at least one received and the rest
+were idle. Without `--iface` it checks every `up` interface except loopback.
+
+On the broker host (or Home Assistant host), summarise the kernel's neighbour
+states for the panels without printing them:
+
+```sh
+ip -j neigh show | python3 tools/check_group_rx.py neigh --target <panel-ip> --target <control-ip>
+```
+
+`neigh` also accepts `--file` and `--dev <vlan-iface>`. Targets appear as
+`target1..n` in the order given. `REACHABLE`, `STALE`, `DELAY`, `PROBE`,
+`PERMANENT` and `NOARP` are usable, `INCOMPLETE` or `FAILED` fail, and a
+target with no entry is inconclusive. Without targets, any unresolved entry
+in scope fails. Both commands exit 0 for `pass`, 1 for `fail` and 2 for
+`inconclusive` or invalid input. Output holds counts, states, short interface
+names (others become `if1..n`) and verdicts, never addresses, MACs or
+hostnames.
+
+The `multicast` counter is driver-maintained. Whether a driver updates it,
+and whether it includes broadcasts, varies. Confirm that a healthy control of
+the same model reports `received` before you treat `none` as a fault, and
+fall back to the bounded captures above if it does not. A `pass` covers one
+window only. For the 48-hour watch, record each 30-minute interval per panel
+and control, including gaps, and keep fresh panel-to-broker MQTT sessions and
+command delivery as separate evidence.
+
 **Rule out the other causes:**
 
 - **Firewall / conntrack:** check that no rule or full conntrack table drops the
