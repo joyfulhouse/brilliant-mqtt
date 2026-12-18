@@ -64,6 +64,8 @@ before retrying.
 After admission HA verifies the exact archive and any release pin, records
 `finalizing` durably and finalizes that named baseline only. It rechecks the
 empty slot and the running installation before capturing the next baseline.
+A health or owner refusal after `finalizing` is recorded reports
+`provisioning_recovery_required` with a Repair, not `baseline_offline`.
 An interruption here can leave the original version running without a rollback
 point. Check diagnostics before retrying. Resume any pending named finalization
 as described under Rollback inventory. A restored or failed rollback always
