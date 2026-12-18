@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Integration diagnostics gain an `add_panel_blockers` section that states
+  which condition blocks adding a panel again: an unfinished install journal,
+  a retained baseline whose panel is no longer configured, an existing panel
+  entry, or a `snapshot_probe_failed` refusal with the unsettled unit's systemd
+  state. It also shows the integration and Home Assistant versions, and has no
+  addresses or IDs. See docs/TROUBLESHOOTING.md (#226).
+
 ## [0.18.2] - 2026-12-18
 
 Integration and panel agent 0.18.2 use ordinal 17. Voice stays at 0.1.1
@@ -18,13 +27,6 @@ Thanks to @jeffreywalton-gmail for re-checking the mesh switch report on
 (#246) and @zendick for the re-add report and screenshot (#226).
 
 ### Added
-
-- Integration diagnostics gain an `add_panel_blockers` section that states
-  which condition blocks adding a panel again: an unfinished install journal,
-  a retained baseline whose panel is no longer configured, an existing panel
-  entry, or a `snapshot_probe_failed` refusal with the unsettled unit's systemd
-  state. It also shows the integration and Home Assistant versions, and has no
-  addresses or IDs. See docs/TROUBLESHOOTING.md (#226).
 
 - Report an `external_host` category for a mesh monitor's external slider
   target: the leader's panel, another Control, a partner device, a Brilliant
