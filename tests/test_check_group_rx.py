@@ -99,6 +99,21 @@ def test_below_min_frames_with_traffic_fails(tmp_path: Path) -> None:
         ["wlan0"], 5, 10, sys_root=tmp_path, sleep=lambda _: _bump(tmp_path, "wlan0", 50, 3)
     )
     assert report["verdict"] == "fail"
+    rows = report["interfaces"]
+    assert isinstance(rows, list)
+    assert rows[0]["result"] == "below_minimum"
+
+
+def test_counter_zero_since_boot_is_inconclusive(tmp_path: Path) -> None:
+    # A driver that never maintains the multicast counter must not read as a fault.
+    _iface(tmp_path, "eth0", rx=100, group=0)
+    report = measure(
+        ["eth0"], 5, 1, sys_root=tmp_path, sleep=lambda _: _bump(tmp_path, "eth0", 400, 0)
+    )
+    assert report["verdict"] == "inconclusive"
+    rows = report["interfaces"]
+    assert isinstance(rows, list)
+    assert rows[0]["result"] == "counter_zero_since_boot"
 
 
 def test_idle_interface_is_inconclusive_alone(tmp_path: Path) -> None:
@@ -178,12 +193,14 @@ def test_neigh_missing_target_is_inconclusive() -> None:
     assert report["verdict"] == "inconclusive"
 
 
-def test_neigh_without_targets_judges_the_device_scope() -> None:
-    assert summarize_neigh(_neigh(), dev="vlan30")["verdict"] == "fail"
-    report = summarize_neigh(_neigh(), dev="eth0")
-    assert report["verdict"] == "pass"
-    assert report["entries"] == 2
-    assert summarize_neigh([], dev="eth0")["verdict"] == "inconclusive"
+def test_neigh_without_targets_is_a_summary_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    report = summarize_neigh(_neigh(), dev="vlan30")
+    assert report["verdict"] is None
+    assert report["unresolved_entries"] == 1
+    assert summarize_neigh(_neigh(), dev="eth0")["entries"] == 2
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(_neigh())))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    assert checker.main(["neigh"]) == 0
 
 
 def test_neigh_normalises_addresses() -> None:

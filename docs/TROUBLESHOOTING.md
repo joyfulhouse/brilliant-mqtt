@@ -232,18 +232,26 @@ On each affected panel and a control (an affected panel may not answer hosts
 on its own VLAN; use your usual access path):
 
 ```sh
-ssh root@<panel> '/data/switch-embedded/env/bin/python3 -ISB - rx --iface wlan0 --window 25' \
+ssh root@<panel> '/data/switch-embedded/env/bin/python3 -ISB - rx --iface wlan0' \
   < tools/check_group_rx.py
 ```
 
 `rx` reads the interface's `rx_packets` and `multicast` counters from
 `/sys/class/net/<iface>/statistics` (or `/proc/net/dev`) twice, `--window`
-seconds apart (1–600, default 20), and never reads a device address. Each
-interface gets `received` (at least `--min-frames` group-addressed frames,
-default 1), `none` (unicast arrived but no group frames: the #173 signature),
-`idle` (nothing arrived), `reset` or `missing`. The verdict is `fail` if any
-interface is `none` and `pass` only when at least one received and the rest
-were idle. Without `--iface` it checks every `up` interface except loopback.
+seconds apart (1–600, default 60), and never reads a device address. Each
+interface gets one result:
+
+- `received`: at least `--min-frames` group-addressed frames (default 1).
+- `none`: unicast arrived but no group frames. This is the #173 signature.
+- `below_minimum`: some group frames, but fewer than `--min-frames`.
+- `counter_zero_since_boot`: packets arrived but the counter has never
+  counted a group frame. The driver may not maintain it, so this is
+  inconclusive, not a fault.
+- `idle` (nothing arrived), `reset` or `missing`.
+
+The verdict is `fail` if any interface is `none` or `below_minimum`, and
+`pass` only when at least one interface received and the rest were idle.
+Without `--iface` it checks every `up` interface except loopback.
 
 On the broker host (or Home Assistant host), summarise the kernel's neighbour
 states for the panels without printing them:
@@ -255,8 +263,9 @@ ip -j neigh show | python3 tools/check_group_rx.py neigh --target <panel-ip> --t
 `neigh` also accepts `--file` and `--dev <vlan-iface>`. Targets appear as
 `target1..n` in the order given. `REACHABLE`, `STALE`, `DELAY`, `PROBE`,
 `PERMANENT` and `NOARP` are usable, `INCOMPLETE` or `FAILED` fail, and a
-target with no entry is inconclusive. Without targets, any unresolved entry
-in scope fails. Both commands exit 0 for `pass`, 1 for `fail` and 2 for
+target with no entry is inconclusive. Without targets it only summarises
+state counts (`verdict` is `null`, exit 0): stale entries for departed hosts
+are normal. Otherwise both commands exit 0 for `pass`, 1 for `fail` and 2 for
 `inconclusive` or invalid input. Output holds counts, states, short interface
 names (others become `if1..n`) and verdicts, never addresses, MACs or
 hostnames.

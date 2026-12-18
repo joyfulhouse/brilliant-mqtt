@@ -24,7 +24,8 @@ The multicast counter is maintained by the network driver. Whether it is
 maintained at all, and whether it includes broadcast frames, is driver-specific.
 Validate it on a healthy control of the same model before trusting a ``none``.
 
-Exit status: 0 ``pass``, 1 ``fail``, 2 ``inconclusive`` or invalid input.
+Exit status: 0 ``pass`` (or a ``neigh`` summary without targets, verdict
+``null``), 1 ``fail``, 2 ``inconclusive`` or invalid input.
 """
 
 from __future__ import annotations
@@ -151,12 +152,18 @@ def compare_rx(
                 result = "received"
             elif packets == 0:
                 result = "idle"
+            elif last.group_rx == 0:
+                # Never counted a group frame since boot: the driver may not
+                # maintain this counter at all, so silence proves nothing.
+                result = "counter_zero_since_boot"
+            elif group:
+                result = "below_minimum"
             else:
                 result = "none"
         row["result"] = result
         results.append(result)
         rows.append(row)
-    if "none" in results:
+    if "none" in results or "below_minimum" in results:
         verdict = "fail"
     elif "received" in results and set(results) <= {"received", "idle"}:
         verdict = "pass"
@@ -251,7 +258,7 @@ def summarize_neigh(
         else:
             verdict = "inconclusive"
     else:
-        verdict = "fail" if unresolved_entries else "pass" if entries else "inconclusive"
+        verdict = None  # a summary only: stale entries for departed hosts are normal
     return {
         "schema": NEIGH_SCHEMA,
         "entries": len(entries),
@@ -281,7 +288,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True)
     rx = commands.add_parser("rx", help="panel: group-addressed RX counter deltas")
-    rx.add_argument("--window", type=_bounded(1, MAX_WINDOW_S), default=20, help="seconds")
+    rx.add_argument("--window", type=_bounded(1, MAX_WINDOW_S), default=60, help="seconds")
     rx.add_argument("--iface", action="append", help="interface (repeatable; default: all up)")
     rx.add_argument("--min-frames", type=_bounded(1, 1_000_000), default=1)
     neigh = commands.add_parser("neigh", help="host: summarise `ip -j neigh show` output")
@@ -316,7 +323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Invalid input: {reason}", file=sys.stderr)
             return 2
     print(json.dumps(report, indent=2))
-    return {"pass": 0, "fail": 1}.get(str(report["verdict"]), 2)
+    verdict = report["verdict"]
+    return 0 if verdict in ("pass", None) else 1 if verdict == "fail" else 2
 
 
 if __name__ == "__main__":
