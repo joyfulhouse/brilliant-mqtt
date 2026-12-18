@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -300,5 +301,43 @@ async def test_only_rollover_accepts_exact_pair(tmp_path: Path) -> None:
         await panel_ops.check_rollback_slot(shell, first, replacement=second)
     extra.rmdir()
     await panel_ops.finalize_baseline(shell, prior)
+    await panel_ops.check_rollback_slot(shell, second)
+    await panel_ops.verify_baseline(shell, successor)
+
+
+async def test_rollover_pair_requires_each_release_pin(tmp_path: Path) -> None:
+    shell = RehearsalShell(tmp_path)
+    old_release = shell.install(release=True)
+    prior = await panel_ops.capture_baseline(shell, await panel_ops.snapshot_panel(shell))
+    new_release = shell.panel / "releases/0.10.2--bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb"
+    shutil.copytree(old_release, new_release, ignore=shutil.ignore_patterns(".rollback-retained"))
+    (shell.panel / "current").unlink()
+    (shell.panel / "current").symlink_to(new_release)
+    successor = await panel_ops.capture_baseline(shell, await panel_ops.snapshot_panel(shell))
+    first, second = prior.baseline, successor.baseline
+    assert first and second and first.identifier != second.identifier
+    assert (old_release / ".rollback-retained").read_text() == first.identifier
+    assert (new_release / ".rollback-retained").read_text() == second.identifier
+    await panel_ops.check_rollback_slot(shell, first, replacement=second)
+    await panel_ops.check_rollback_slot(shell, second, replacement=first)
+    for pin, value in (
+        (new_release / ".rollback-retained", first.identifier),
+        (old_release / ".rollback-retained", second.identifier),
+    ):
+        original = pin.read_text()
+        pin.write_text(value)
+        with pytest.raises(panel_ops.PanelOpError, match="baseline_inventory_ambiguous"):
+            await panel_ops.check_rollback_slot(shell, first, replacement=second)
+        pin.write_text(original)
+    stray = shell.panel / "releases/0.10.2--cccccccccccc4ccc8ccccccccccccccc"
+    stray.mkdir()
+    (stray / ".rollback-retained").write_text(second.identifier)
+    (stray / ".rollback-retained").chmod(0o600)
+    with pytest.raises(panel_ops.PanelOpError, match="baseline_inventory_ambiguous"):
+        await panel_ops.check_rollback_slot(shell, first, replacement=second)
+    shutil.rmtree(stray)
+    await panel_ops.check_rollback_slot(shell, first, replacement=second)
+    await panel_ops.finalize_baseline(shell, prior)
+    assert not (old_release / ".rollback-retained").exists()
     await panel_ops.check_rollback_slot(shell, second)
     await panel_ops.verify_baseline(shell, successor)
