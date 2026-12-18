@@ -2315,7 +2315,7 @@ async def test_agent_update_step_failure_escalates_and_raises(
             # asyncio's real message: the address must never reach the log.
             OSError(113, "Connect call failed ('192.168.1.10', 22)"),
             "OSError 113 EHOSTUNREACH",
-            "agent update could not connect to the panel after 5 attempts",
+            "agent update could not connect to the panel after 5 attempts (errno 113 EHOSTUNREACH)",
         ),
         (
             asyncssh.KeyExchangeFailed("key exchange failed"),
