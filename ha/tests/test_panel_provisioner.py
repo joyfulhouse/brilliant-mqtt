@@ -530,6 +530,15 @@ class _FakeJournal:
     fail_remove_retained: bool = False
     retained: dict[UUID, RetainedRollback] = field(default_factory=dict)
 
+    async def async_begin_rollover(
+        self,
+        expected: RetainedRollback,
+        successor: ProvisioningRecord,
+        authorize: Callable[[], None],
+        before_save: Callable[[], None],
+    ) -> None:
+        raise AssertionError("rollover requires the durable journal")
+
     async def async_begin_ownerless_finalize(self, expected: RetainedRollback) -> RetainedRollback:
         raise RuntimeError("ownerless_finalization_requires_real_journal")
 
@@ -803,7 +812,11 @@ class _FakeOperations:
         yield panel_ops.ReleaseAdmission(shell, {}, {}, {"bridge": True}, "c" * 32)
 
     async def capture_baseline(
-        self, shell: PanelShell, snapshot: panel_ops.PanelSnapshot
+        self,
+        shell: PanelShell,
+        snapshot: panel_ops.PanelSnapshot,
+        *,
+        replacement_id: UUID | None = None,
     ) -> panel_ops.PanelSnapshot:
         return snapshot
 

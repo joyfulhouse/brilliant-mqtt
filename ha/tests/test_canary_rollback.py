@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -122,7 +122,13 @@ async def test_capture_fails_closed_before_mutation(tmp_path: Path, problem: str
     if problem == "watchdog_missing":
         (shell.units / "brilliant-wifi-watchdog.service").write_text("missing prior watchdog\n")
     snapshot = await panel_ops.snapshot_panel(shell)
-    limits: dict[str, int] = {}
+
+    class Limits(TypedDict, total=False):
+        maximum_bytes: int
+        maximum_entries: int
+        free_reserve: int
+
+    limits: Limits = {}
     if problem == "missing":
         shutil.rmtree(code / "app")
     elif problem == "unsupported":
@@ -1526,7 +1532,9 @@ async def test_reaper_cannot_delete_an_inactive_pinned_baseline(tmp_path: Path) 
     assert (release / "vendor/original.py").read_text() == "original = True\n"
 
 
-@pytest.mark.parametrize("crash_point", ["intent", "restore", "evidence", "finalize"])
+@pytest.mark.parametrize(
+    "crash_point", ["intent", "restore", "evidence", "finalize", "armed_update"]
+)
 async def test_crash_recovery_replays_real_restore_and_finalize(
     hass: HomeAssistant,
     tmp_path: Path,
@@ -1540,15 +1548,18 @@ async def test_crash_recovery_replays_real_restore_and_finalize(
     baseline = await panel_ops.capture_baseline(shell, await panel_ops.snapshot_panel(shell))
     record = replace(
         _record(),
-        operation=ProvisioningOperation.UPGRADE,
+        operation=ProvisioningOperation.UPDATE
+        if crash_point == "armed_update"
+        else ProvisioningOperation.UPGRADE,
         panel_request=replace(_record().panel_request, selected_components=("bridge",)),
         prior_snapshot=stored_snapshot_from_panel(baseline),
     )
     shell._pinned = record.panel_request.public_key
     journal = ProvisioningJournal(hass)
     await journal.async_arm(record)
-    await journal.async_retained_state(record.transaction_id, "soak")
-    (code / "vendor/original.py").write_text("candidate = True\n")
+    if crash_point != "armed_update":
+        await journal.async_retained_state(record.transaction_id, "soak")
+        (code / "vendor/original.py").write_text("candidate = True\n")
     harness = _Harness()
     provisioner = harness.provisioner()
     provisioner._journal = journal
@@ -1565,7 +1576,7 @@ async def test_crash_recovery_replays_real_restore_and_finalize(
         raise RuntimeError("simulated process loss")
 
     with monkeypatch.context() as fault:
-        if crash_point == "intent":
+        if crash_point in {"intent", "armed_update"}:
             fault.setattr(ProvisioningJournal, "async_begin_restore", crash)
         elif crash_point == "restore":
             original_source = panel_ops._identity_source
@@ -3180,3 +3191,49 @@ async def test_interrupted_archive_recovery(
         assert manager.update_status == {"stage": "complete", "attempt": attempts}
     finally:
         await manager.async_shutdown()
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_restart_settles_only_old_rollover_archive(
+    hass: HomeAssistant,
+    tmp_path: Path,
+    deleted: bool,
+) -> None:
+    from custom_components.brilliant_mqtt.provisioning_journal import RetainedRollback
+
+    shell = RehearsalShell(tmp_path)
+    shell.install(release=False)
+    current = await panel_ops.snapshot_panel(shell)
+    old = await panel_ops.capture_baseline(shell, current)
+    new = await panel_ops.capture_baseline(shell, current)
+    original = replace(
+        _record(),
+        operation=ProvisioningOperation.UPDATE,
+        panel_request=replace(_record().panel_request, selected_components=("bridge",)),
+        prior_snapshot=stored_snapshot_from_panel(old),
+    )
+    shell._pinned = original.panel_request.public_key
+    replacement = replace(
+        original, transaction_id=uuid4(), prior_snapshot=stored_snapshot_from_panel(new)
+    )
+    journal = ProvisioningJournal(hass)
+    await journal.async_arm(original)
+    await journal.async_retained_state(original.transaction_id, "soak")
+    await journal.async_begin_rollover(
+        RetainedRollback(original, "soak"),
+        replacement,
+        lambda: None,
+        lambda: None,
+    )
+    if deleted:
+        await panel_ops.finalize_baseline(shell, old)
+
+    provisioner = _Harness().provisioner()
+    provisioner._journal = ProvisioningJournal(hass)
+    provisioner._operations = panel_ops
+    provisioner._shell_factory = lambda *_args: shell
+    provisioner._credential_resolver = AsyncMock(return_value="synthetic")
+    await provisioner.async_recover()
+    assert await journal.async_retained_records() == (RetainedRollback(replacement),)
+    await panel_ops.check_rollback_slot(shell, new.baseline)
+    await panel_ops.verify_baseline(shell, new)

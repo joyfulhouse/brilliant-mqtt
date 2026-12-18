@@ -2015,7 +2015,8 @@ class PanelManager:
         async def verify() -> None:
             await intent.verify_checkpoint()
             await intent.check_candidate(str(_payload_dir()))
-            await self._async_require_update_slot()
+            # Keep this update's bound rollover (and its health refusals) on retry.
+            await self._async_require_update_slot(intent)
             if (
                 not admission.active
                 or shell.pinned_host_key() != pin

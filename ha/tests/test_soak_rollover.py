@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
 from dataclasses import replace
 
@@ -59,32 +60,62 @@ async def soak(run: _Run, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[list
     start = panel.start
     execute = panel.run
 
+    replacement = "pending"
+
     async def observe(command: str) -> PanelProcess:
+        nonlocal replacement
         if "BRILLIANT_BASELINE_INVENTORY" in command:
             expected = "'identifier': 'dddddddddddddddddddddddddddddddd'" in command
-            actions.append("named" if expected else "empty")
+            successor = f"'identifier': '{replacement}'" in command
+            actions.append(
+                "pair" if expected and successor else "named" if expected else "replacement"
+            )
+            assert expected or successor
             if "inventory" in panel.faults:
                 return FakePanelProcess(RunResult(0, "ambiguous\n", ""))
-            assert expected == panel.baseline_retained
+            assert panel.baseline_retained
             return FakePanelProcess(RunResult(0, "ready\n", ""))
         if "BRILLIANT_BASELINE_ACTION" in command:
             if "'finalize')" in command:
+                if repr(replacement) in command:
+                    actions.append("cleanup")
+                    if "cleanup_hang" in panel.faults:
+                        # A stalled SSH channel never settles until terminated.
+                        return FakePanelProcess(RunResult(0, "", ""), settled=False)
+                    return FakePanelProcess(RunResult(0, "", ""))
                 assert "'dddddddddddddddddddddddddddddddd'" in command
                 row = await run.journal.async_retained(first.record.transaction_id)
                 assert row == replace(first, state="finalizing")
                 actions.append("finalize")
                 if "finalize" in panel.faults:
                     return FakePanelProcess(RunResult(1, "", ""))
-                panel.baseline_retained = False
+                owners = await run.journal.async_retained_records()
+                assert {item.state for item in owners} == {"finalizing", "armed"}
                 if "mqtt_after_finalize" in panel.faults:
-                    # The archive is gone before HA records the retirement.
+                    # The old archive is gone before HA records its retirement.
                     monkeypatch.setattr(manager, "_broker_available", lambda: False)
             if "'verify')" in command:
                 actions.append("verify")
+                if "replacement_verify" in panel.faults and "capture" in actions:
+                    return FakePanelProcess(RunResult(1, "", ""))
                 if "verify" in panel.faults:
                     return FakePanelProcess(RunResult(1, "", ""))
         if "BRILLIANT_BASELINE_CAPTURE" in command:
             actions.append("capture")
+            if "capture" in panel.faults:
+                return FakePanelProcess(RunResult(1, "", ""))
+            panel.captures += 1
+            assert first.record.prior_snapshot.baseline
+            baseline = first.record.prior_snapshot.baseline.as_dict()
+            match = re.search(r"capture_baseline\(Path\([^)]+\), '([0-9a-f]{32})'", command)
+            assert match
+            replacement = match[1]
+            baseline.update(
+                identifier=replacement, digest="b" * 64, identities=panel.release_identities
+            )
+            if "different_code" in panel.faults:
+                baseline["identities"] = {}
+            return FakePanelProcess(RunResult(0, json.dumps(baseline), ""))
         return await start(command)
 
     async def probe(command: str) -> RunResult:
@@ -101,8 +132,10 @@ async def soak(run: _Run, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[list
                     return RunResult(0, "a" * 36 + ":234:567\n", "")
                 if "candidate_changed" in panel.faults:
                     (run.payload / "VERSION").write_text("0.13.0")
-            if "post_proof" in panel.faults and "empty" in actions:
+            if "post_proof" in panel.faults and "replacement" in actions:
                 return RunResult(1, "", "")
+            if "mqtt_lost" in panel.faults and "pair" in actions:
+                monkeypatch.setattr(manager, "_broker_available", lambda: False)
             return RunResult(0, "" if "process" in panel.faults else "a" * 36 + ":123:456\n", "")
         return await execute(command)
 
@@ -134,13 +167,17 @@ async def test_rollover_after_ha_restart(
         await entity.async_install(version=None, backup=False)
     finally:
         entry.mock_state(run.hass, ConfigEntryState.NOT_LOADED)
-    assert soak.count("proof") == 3
+    assert soak.count("proof") == 4
     assert soak[soak.index("finalize") - 1] == "proof"
     assert soak.count("finalize") == 1
     assert (
-        soak.index("verify") < soak.index("finalize") < soak.index("empty") < soak.index("capture")
+        soak.index("verify")
+        < soak.index("capture")
+        < soak.index("pair")
+        < soak.index("finalize")
+        < soak.index("replacement")
     )
-    assert "proof" in soak[soak.index("empty") : soak.index("capture")]
+    assert "proof" in soak[soak.index("replacement") :]
     (row,) = await run.journal.async_retained_records()
     assert row.state == "soak" and row.record.staged_version == "0.12.0"
     assert row.record.transaction_id == run.panel.transactions[1]
@@ -269,14 +306,15 @@ async def test_mqtt_loss_after_finalizing_requires_recovery(run: _Run, soak: lis
     run.panel.faults.add("mqtt_after_finalize")
     with pytest.raises(HomeAssistantError):
         await run.manager.async_update_agent(requested_version="0.12.0")
-    assert soak.count("finalize") == 1 and "capture" not in soak
-    assert not run.panel.baseline_retained
+    assert soak.count("finalize") == 1 and soak.count("capture") == 1
+    assert "cleanup" not in soak
     assert run.manager.update_status["error"] == "provisioning_recovery_required"
     # Retirement already started, so this must not read as a retryable offline panel.
     assert ir.async_get(run.hass).async_get_issue("brilliant_mqtt", run.manager._issue_id)
     assert run.manager.problem
-    (row,) = await run.journal.async_retained_records()
-    assert row.state == "finalizing"
+    rows = await run.journal.async_retained_records()
+    assert sorted(row.state for row in rows) == ["armed", "finalizing"]
+    assert await run.journal.async_load() is None
 
 
 @pytest.mark.parametrize("fault", ["finalize", "post_proof"])
@@ -286,6 +324,145 @@ async def test_stop_after_retirement_decision(run: _Run, soak: list[str], fault:
     run.panel.faults.add(fault)
     with pytest.raises(HomeAssistantError):
         await run.manager.async_update_agent(requested_version="0.12.0")
-    assert soak.count("finalize") == 1 and "capture" not in soak
+    assert soak.count("finalize") == 1 and soak.count("capture") == 1
+    assert run.manager.update_status["error"] == "provisioning_recovery_required"
     rows = await run.journal.async_retained_records()
-    assert [row.state for row in rows] == (["finalizing"] if fault == "finalize" else [])
+    assert sorted(row.state for row in rows) == (
+        ["armed", "finalizing"] if fault == "finalize" else ["armed"]
+    )
+    assert await run.journal.async_load() is None
+
+
+@pytest.mark.parametrize(
+    "fault", ["capture", "snapshot", "different_code", "replacement_verify", "mqtt_lost"]
+)
+async def test_replacement_failure_keeps_previous_backup(
+    run: _Run,
+    soak: list[str],
+    fault: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.brilliant_mqtt import panel_ops
+
+    previous = await run.journal.async_retained_records()
+    panel = run.panel
+    if fault == "capture":
+        panel.faults.add("capture")
+    elif fault != "snapshot":
+        panel.faults.add(fault)
+    else:
+        execute = panel.run
+
+        async def fail_snapshot(command: str) -> RunResult:
+            if "capture" in soak and command == panel_ops.SNAPSHOT_LAYOUT_COMMAND:
+                return RunResult(1, "", "")
+            return await execute(command)
+
+        monkeypatch.setattr(panel, "run", fail_snapshot)
+    with pytest.raises(HomeAssistantError):
+        await run.manager.async_update_agent(requested_version="0.12.0")
+    assert "capture" in soak and "finalize" not in soak
+    assert ("cleanup" in soak) == (fault != "capture")
+    assert await run.journal.async_retained_records() == previous
+    assert await run.journal.async_load() is None
+
+
+@pytest.mark.parametrize("saved", [False, True])
+async def test_uncertain_handoff_preserves_both_archives(
+    run: _Run, soak: list[str], saved: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.brilliant_mqtt.provisioning_journal import (
+        ProvisioningJournal,
+        ProvisioningJournalError,
+        RetainedRollback,
+    )
+
+    persist = ProvisioningJournal._async_retained_save
+
+    async def lose_ack(
+        journal: ProvisioningJournal,
+        records: dict[str, RetainedRollback],
+        *,
+        secrets: tuple[str, ...] = (),
+    ) -> None:
+        assert {row.state for row in records.values()} == {"armed", "finalizing"}
+        if saved:
+            await persist(journal, records, secrets=secrets)
+        raise ProvisioningJournalError("journal_save_failed")
+
+    monkeypatch.setattr(ProvisioningJournal, "_async_retained_save", lose_ack)
+    with pytest.raises(HomeAssistantError):
+        await run.manager.async_update_agent(requested_version="0.12.0")
+    assert "pair" in soak and "cleanup" not in soak and "finalize" not in soak
+    rows = await run.journal.async_retained_records()
+    assert {row.state for row in rows} == ({"armed", "finalizing"} if saved else {"soak"})
+    assert await run.journal.async_load() is None
+
+
+async def test_rollover_layout_timing_retry_keeps_rollover_intent(
+    run: _Run, soak: list[str]
+) -> None:
+    import asyncio
+
+    first = await run.journal.async_retained_records()
+    run.panel.faults.add("layout")
+    async with asyncio.timeout(30):
+        await run.manager.async_update_agent(requested_version="0.12.0")
+    assert ("baseline", 5.0) in run.waits
+    assert "layout" not in run.panel.faults
+    assert soak.count("capture") == 1 and soak.count("finalize") == 1
+    assert "cleanup" not in soak
+    (row,) = await run.journal.async_retained_records()
+    assert row.state == "soak" and row.record.staged_version == "0.12.0"
+    assert row not in first
+    assert await run.journal.async_load() is None
+
+
+async def test_stalled_replacement_cleanup_is_bounded(
+    run: _Run, soak: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.brilliant_mqtt import panel_ops
+
+    monkeypatch.setattr(panel_ops, "_BASELINE_FINALIZE_SECONDS", 0.2)
+    previous = await run.journal.async_retained_records()
+    run.panel.faults.update({"replacement_verify", "cleanup_hang"})
+    async with asyncio.timeout(30):
+        with pytest.raises(HomeAssistantError):
+            await run.manager.async_update_agent(requested_version="0.12.0")
+    assert "cleanup" in soak and "finalize" not in soak
+    assert run.manager.update_status["error"] == "baseline_capture_interrupted"
+    assert not run.manager._repairing
+    assert await run.journal.async_retained_records() == previous
+    assert await run.journal.async_load() is None
+
+
+async def test_rejection_before_save_cleans_only_replacement(
+    run: _Run,
+    soak: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.brilliant_mqtt.provisioning_journal import (
+        ProvisioningJournal,
+        ProvisioningJournalError,
+    )
+
+    previous = await run.journal.async_retained_records()
+
+    async def reject(*args: object) -> None:
+        raise ProvisioningJournalError("invalid_journal_transition")
+
+    monkeypatch.setattr(ProvisioningJournal, "async_begin_rollover", reject)
+    with pytest.raises(HomeAssistantError):
+        await run.manager.async_update_agent(requested_version="0.12.0")
+    assert "pair" in soak and "cleanup" in soak and "finalize" not in soak
+    assert await run.journal.async_retained_records() == previous
