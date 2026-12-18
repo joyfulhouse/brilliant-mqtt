@@ -64,20 +64,20 @@ def _read_start(path: Path) -> int:
     return parse_start_ticks(data.decode("ascii", "replace"))
 
 
-def scan(root: Path, limit: int = SCAN_LIMIT) -> tuple[list[int], int]:
-    """Start ticks of up to *limit* processes, and how many could not be read."""
+def scan(root: Path, limit: int = SCAN_LIMIT) -> tuple[list[int], int, int]:
+    """Start ticks of up to *limit* processes, how many were unreadable, how many skipped."""
     starts: list[int] = []
     unreadable = 0
     try:
         names = [entry.name for entry in os.scandir(root) if entry.name.isdigit()]
     except OSError:
-        return starts, unreadable
+        return starts, unreadable, 0
     for name in names[:limit]:
         try:
             starts.append(_read_start(root / name / "stat"))
         except (OSError, ValueError):
             unreadable += 1  # exited mid-scan or unreadable
-    return starts, unreadable
+    return starts, unreadable, max(0, len(names) - limit)
 
 
 def probe(samples: int) -> tuple[list[Probe], int]:
@@ -85,7 +85,11 @@ def probe(samples: int) -> tuple[list[Probe], int]:
     probes: list[Probe] = []
     errors = 0
     for _ in range(samples):
-        read_end, write_end = os.pipe()
+        try:
+            read_end, write_end = os.pipe()
+        except OSError:
+            errors += 1
+            continue
         try:
             before = time.clock_gettime(time.CLOCK_MONOTONIC)
             pid = os.fork()
@@ -146,6 +150,7 @@ def evaluate(
     probe_errors: int,
     scan_starts: Sequence[int],
     scan_unreadable: int,
+    scan_skipped: int = 0,
     now_s: float,
     boot_offset_s: float | None,
 ) -> dict[str, object]:
@@ -155,6 +160,7 @@ def evaluate(
     worst_ahead: float | None = None
     worst_bound: float | None = None
     worst_scan: float | None = None
+    fork_window = max((sample.after_s - sample.before_s for sample in probes), default=None)
     if hz is not None:
         for sample in probes:
             over = sample.ticks / hz - sample.after_s
@@ -181,6 +187,13 @@ def evaluate(
     elif not probes:
         verdict = "inconclusive"
         reasons.append("no_probe_samples")
+    elif probe_errors or scan_skipped:
+        # A partial run cannot vouch for the samples it never took.
+        verdict = "inconclusive"
+        if probe_errors:
+            reasons.append("probe_errors")
+        if scan_skipped:
+            reasons.append("scan_truncated")
     else:
         verdict = "pass"
     return {
@@ -194,10 +207,12 @@ def evaluate(
             "max_start_minus_after_s": _round(worst_ahead),
             "bound_before_start": behind,
             "min_bound_minus_before_s": _round(worst_bound),
+            "max_fork_window_s": _round(fork_window),
         },
         "scan": {
             "processes": len(scan_starts),
             "unreadable": scan_unreadable,
+            "skipped": scan_skipped,
             "start_after_now": future,
             "max_start_minus_now_s": _round(worst_scan),
         },
@@ -224,7 +239,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     hz = _tick_rate()
     probes, errors = probe(arguments.samples)
-    starts, unreadable = scan(PROC)
+    starts, unreadable, skipped = scan(PROC)
     now, offset = _clocks()
     report = evaluate(
         hz=hz,
@@ -232,6 +247,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         probe_errors=errors,
         scan_starts=starts,
         scan_unreadable=unreadable,
+        scan_skipped=skipped,
         now_s=now,
         boot_offset_s=offset,
     )

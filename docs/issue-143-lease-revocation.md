@@ -243,7 +243,10 @@ process names, hostnames or boot IDs.
 | `start_bound_before_monotonic` | `(tick + 1) / SC_CLK_TCK` fell below CLOCK_MONOTONIC read before the fork. This breaks the gate's safety assumption: a real crash loop could be rejected. |
 | `process_start_after_now` | A process's start tick lies after the current CLOCK_MONOTONIC. |
 | `clock_tick_rate_unavailable`, `no_probe_samples` | Inconclusive: the tick rate or every probe failed. |
+| `probe_errors`, `scan_truncated` | Inconclusive: some probes failed, or more than 8192 processes were present and the rest were not scanned (`scan.skipped`). A violation in the samples taken still fails. |
 
+The safety check compares against the reading taken before the fork, so a
+`pass` cannot exclude a violation smaller than `probe.max_fork_window_s`.
 Exit status 0 means `pass`, 1 `fail`, 2 `inconclusive` or invalid
 arguments. A pass covers that panel, kernel and boot only. Run it on each
 firmware generation in the fleet and keep the reports with private evidence.

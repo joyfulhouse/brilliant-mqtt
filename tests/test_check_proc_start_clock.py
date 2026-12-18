@@ -64,16 +64,18 @@ def test_scan_counts_numeric_entries_only_and_tolerates_races(tmp_path: Path) ->
         },
     )
     (root / "400").mkdir()  # exited between listing and reading: no stat file
-    starts, unreadable = scan(root, limit=100)
+    starts, unreadable, skipped = scan(root, limit=100)
     assert sorted(starts) == [10, 900]
     assert unreadable == 2
+    assert skipped == 0
 
 
 def test_scan_honours_limit(tmp_path: Path) -> None:
     root = _tree(tmp_path, {str(pid): _stat(pid, "p", pid) for pid in range(1, 11)})
-    starts, unreadable = scan(root, limit=4)
+    starts, unreadable, skipped = scan(root, limit=4)
     assert len(starts) == 4
     assert unreadable == 0
+    assert skipped == 6
 
 
 def _report(
@@ -82,6 +84,7 @@ def _report(
     probes: list[Probe] | None = None,
     probe_errors: int = 0,
     scan_starts: list[int] | None = None,
+    scan_skipped: int = 0,
 ) -> dict[str, object]:
     return evaluate(
         hz=hz,
@@ -89,6 +92,7 @@ def _report(
         probe_errors=probe_errors,
         scan_starts=[100, 4999] if scan_starts is None else scan_starts,
         scan_unreadable=0,
+        scan_skipped=scan_skipped,
         now_s=50.01,
         boot_offset_s=0.0,
     )
@@ -104,6 +108,30 @@ def test_consistent_clocks_pass() -> None:
     assert probe["bound_before_start"] == 0
     assert probe["max_start_minus_after_s"] == pytest.approx(-0.012)
     assert probe["min_bound_minus_before_s"] == pytest.approx(0.0)
+    assert probe["max_fork_window_s"] == pytest.approx(0.002)
+
+
+def test_partial_runs_cannot_pass() -> None:
+    report = _report(probe_errors=1)
+    assert report["verdict"] == "inconclusive"
+    assert report["reasons"] == ["probe_errors"]
+    report = _report(scan_skipped=3)
+    assert report["verdict"] == "inconclusive"
+    assert report["reasons"] == ["scan_truncated"]
+    scanned = report["scan"]
+    assert isinstance(scanned, dict)
+    assert scanned["skipped"] == 3
+    # A violation still fails a partial run.
+    report = _report(probes=[Probe(50.0, 50.002, 5500)], probe_errors=1)
+    assert report["verdict"] == "fail"
+
+
+def test_probe_counts_pipe_exhaustion_as_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_descriptors() -> tuple[int, int]:
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(os, "pipe", no_descriptors)
+    assert checker.probe(2) == ([], 2)
 
 
 def test_start_tick_ahead_of_monotonic_fails() -> None:
