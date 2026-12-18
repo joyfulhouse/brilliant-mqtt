@@ -71,6 +71,43 @@ def _marker_storage_writable(fd: int) -> bool:
     return not flags & os.ST_RDONLY
 
 
+def _writer_start_bound(record: PhaseRecord) -> float | None:
+    """Latest CLOCK_MONOTONIC second at which *record*'s writer can have started.
+
+    ``process_generation`` is the writer's own ``/proc`` start tick, which Linux
+    counts on the boot-based clock. That clock never runs behind
+    CLOCK_MONOTONIC (they differ only by time spent suspended), so the tick plus
+    one, in seconds, bounds the start from above on the clock that stamps
+    ``failure_started_at``. None when the tick rate is unknown or the bound
+    does not fit a float.
+    """
+    try:
+        ticks_per_second = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError):
+        return None
+    if ticks_per_second <= 0:
+        return None
+    try:
+        return (int(record.process_generation) + 1) / ticks_per_second
+    except OverflowError:
+        return None
+
+
+def _chain_survived_a_death(record: PhaseRecord, failure_started_at: float) -> bool:
+    """Whether a dead writer's failure chain began before that writer started.
+
+    The bridge only carries a chain into a new process by inheriting it from an
+    earlier generation that died with a recent bus attempt. A writer that
+    stamped its own chain and then died is one death, not the crash loop #133
+    must recover; it is also the shape of an unrecordable recovery (#143). Its
+    successor inherits the chain and supplies evidence if failure continues.
+    Suspend can only make an originator look inherited, and an unknown tick
+    rate keeps the earlier decision: neither can suppress crash-loop recovery.
+    """
+    started_by = _writer_start_bound(record)
+    return started_by is None or failure_started_at < started_by
+
+
 def bus_failure_age(
     path: str,
     *,
@@ -133,14 +170,19 @@ def bus_failure_age(
         if live_generation != record.process_generation or not leased:
             return None
     # Without a live release sample, recovered-then-dead and native-crash
-    # attempts still have identical observables. Preserve bounded #133 recovery.
+    # attempts of an inherited chain still have identical observables.
+    # Preserve bounded #133 recovery for them; a lone originator is rejected.
     elif not process_is_absent(record.pid) or (
         leased
         or record.bus_read_succeeded
         or sampled_at > record.bus_updated_at + DEAD_WRITER_RETENTION_S
     ):
         return None
-    elif not writable or inode is None:
+    elif (
+        not writable
+        or inode is None
+        or not _chain_survived_a_death(record, record.failure_started_at)
+    ):
         return None
     else:
         attempt = phase_veto.token(path, record)
