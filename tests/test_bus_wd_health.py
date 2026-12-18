@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import functools
+import math
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -597,15 +600,21 @@ def test_first_unleased_observation_does_not_prove_a_lease_release(
 @pytest.mark.parametrize("revocation", ["truncate", "overwrite", "refused"])
 @pytest.mark.parametrize("recovered", [False, True])
 @pytest.mark.parametrize("sample_release", [True, False], ids=["sampled", "unsampled"])
+@pytest.mark.parametrize("chain", ["inherited", "originated"])
 def test_readonly_writer_release_sample_distinguishes_recovery_from_crashloop(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     recovered: bool,
     revocation: str,
     sample_release: bool,
+    chain: str,
 ) -> None:
     phase = tmp_path / "bus-phase"
     observer = health_mod.BusFailureObserver()
+    if chain == "originated":
+        # The writer started (at 50) before its own chain (at 100): no
+        # earlier generation died during this failure.
+        monkeypatch.setattr(health_mod, "_writer_start_bound", lambda record: 50.0)
     writer = """
 import sys
 from brilliant_mqtt import heartbeat
@@ -673,9 +682,10 @@ input()
                 assert bus_failure_age(str(phase), now=1902.0, observer=saw_read_only) is None
             assert bus_failure_age(str(phase), now=1903.0, observer=saw_read_only) is None
 
-            # On writable storage, without either form of revocation the
-            # recovered writer leaves exactly the evidence required by #133.
-            rejected = revoked or (sample_release and recovered)
+            # On writable storage, without either form of revocation, an
+            # inherited chain leaves exactly the evidence required by #133.
+            # A writer that originated its chain died once: not a crash loop.
+            rejected = chain == "originated" or revoked or (sample_release and recovered)
             age = bus_failure_age(
                 str(phase), now=1903.0, service_started_at=90.0, observer=observer
             )
@@ -690,10 +700,11 @@ input()
                 )
                 is not rejected
             )
-            # A restart after the remount loses both in-memory observations.
+            # A restart after the remount loses both in-memory observations;
+            # the originated-chain rejection needs no memory.
             assert bus_failure_age(
                 str(phase), now=1903.0, observer=health_mod.BusFailureObserver()
-            ) == (None if revoked else 1803.0)
+            ) == (None if revoked or chain == "originated" else 1803.0)
             assert (
                 bus_failure_age(
                     str(phase), now=1900.0 + DEAD_WRITER_RETENTION_S + 1.0, observer=observer
@@ -1126,3 +1137,138 @@ def test_observed_live_writable_writer_still_qualifies_after_genuine_crash(tmp_p
         process.wait(timeout=10)
         assert process.stdout is not None
         process.stdout.close()
+
+
+# --- #143: dead-writer evidence must come from a crash loop ------------------
+
+_REAL_CLOCK_ATTEMPT_WRITER = """
+import sys
+from brilliant_mqtt.heartbeat import write_phase
+
+path = sys.argv[1]
+assert write_phase(path, "pre_bus")
+assert write_phase(path, "bus")
+"""
+
+
+def _writers_started_at_their_generation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fake-clock records: read each writer generation as its start second."""
+    monkeypatch.setattr(
+        health_mod, "_writer_start_bound", lambda record: float(record.process_generation)
+    )
+
+
+@_requires_linux_proc
+@pytest.mark.real_writer_start
+def test_dead_writer_qualifies_only_after_inheriting_its_failure_chain(tmp_path: Path) -> None:
+    """Real start ticks and CLOCK_MONOTONIC: one death is not a loop; two are."""
+    phase = tmp_path / "bus-phase"
+    subprocess.run([sys.executable, "-c", _REAL_CLOCK_ATTEMPT_WRITER, str(phase)], check=True)
+    originated = heartbeat.read_phase_record(str(phase))
+    assert originated is not None
+    assert originated.failure_started_at is not None
+    now = time.monotonic()
+    assert bus_failure_age(str(phase), now=now) is None
+    assert bus_failure_age(str(phase), now=now, observer=health_mod.BusFailureObserver()) is None
+
+    subprocess.run([sys.executable, "-c", _REAL_CLOCK_ATTEMPT_WRITER, str(phase)], check=True)
+    inherited = heartbeat.read_phase_record(str(phase))
+    assert inherited is not None
+    assert (inherited.pid, inherited.process_generation) != (
+        originated.pid,
+        originated.process_generation,
+    )
+    assert inherited.failure_started_at == originated.failure_started_at
+    now = time.monotonic()
+    expected = now - originated.failure_started_at
+    assert bus_failure_age(str(phase), now=now) == pytest.approx(expected)
+    assert bus_failure_age(
+        str(phase), now=now, observer=health_mod.BusFailureObserver()
+    ) == pytest.approx(expected)
+
+
+def test_crash_loop_seen_only_in_restart_gaps_still_qualifies(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    phase = tmp_path / "bus-phase"
+    boot_id = heartbeat.current_boot_id()
+    assert boot_id is not None
+    _writers_started_at_their_generation(monkeypatch)
+    observer = health_mod.BusFailureObserver()
+
+    # The chain's originator started at 50, failed from 100 and died at 1890.
+    phase.write_text(f"v2 bus {2**31 - 1} 50 {boot_id} 100.0 1890.0 attempt")
+    age = bus_failure_age(str(phase), now=1893.0, service_started_at=40.0, observer=observer)
+    assert age is None
+    assert not should_reboot(
+        age=1893.0, bridge_active=True, gateway_up=True, bus_failure_age=age, stale_after=1800.0
+    )
+
+    # Its successor started at 1895, inside the chain, so it inherited the
+    # chain; it died during its own bus attempt. That is the #133 loop.
+    phase.write_text(f"v2 bus {2**31 - 2} 1895 {boot_id} 100.0 1898.0 attempt")
+    for sample_observer in (observer, health_mod.BusFailureObserver(), None):
+        age = bus_failure_age(
+            str(phase), now=1901.0, service_started_at=1895.0, observer=sample_observer
+        )
+        assert age == 1801.0
+    assert should_reboot(
+        age=1901.0, bridge_active=True, gateway_up=True, bus_failure_age=age, stale_after=1800.0
+    )
+
+
+@pytest.mark.parametrize(
+    ("chain", "writer_started_at"),
+    [("originated", 50.0), ("inherited", math.inf)],
+)
+def test_unsampled_recovered_writer_rejected_only_when_it_originated_the_chain(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, chain: str, writer_started_at: float
+) -> None:
+    """The #143 shape: leased attempt, unrecorded recovery, unsampled release, death."""
+    phase = tmp_path / "bus-phase"
+    monkeypatch.setattr(health_mod, "_writer_start_bound", lambda record: writer_started_at)
+    observer = health_mod.BusFailureObserver()
+    for attempt_at in (100.0, 400.0, 700.0, 1000.0, 1300.0, 1600.0, 1898.0):
+        assert write_phase(str(phase), "bus", monotonic_clock=functools.partial(float, attempt_at))
+    # A live leased writer counts whichever generation started its chain.
+    assert bus_failure_age(str(phase), now=1900.0, observer=observer) == 1800.0
+    # Recovery could not rewrite, unlink, truncate, overwrite or veto the marker.
+    heartbeat._release_phase_lease(str(phase))
+    monkeypatch.setattr(health_mod, "process_generation", lambda pid: None)
+    monkeypatch.setattr(health_mod, "process_is_absent", lambda pid: True)
+    age = bus_failure_age(str(phase), now=1901.0, observer=observer)
+    restarted = bus_failure_age(str(phase), now=1901.0, observer=health_mod.BusFailureObserver())
+    expected = None if chain == "originated" else 1801.0
+    assert (age, restarted) == (expected, expected)
+    assert should_reboot(
+        age=1901.0, bridge_active=True, gateway_up=True, bus_failure_age=age, stale_after=1800.0
+    ) is (chain == "inherited")
+
+
+@pytest.mark.real_writer_start
+def test_unknown_clock_tick_rate_preserves_dead_writer_evidence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    phase = tmp_path / "bus-phase"
+    boot_id = heartbeat.current_boot_id()
+    assert boot_id is not None
+    # Start tick 1 is a writer that started at boot, long before its chain.
+    phase.write_text(f"v2 bus {2**31 - 1} 1 {boot_id} 100.0 1890.0 attempt")
+    assert bus_failure_age(str(phase), now=1893.0) is None
+
+    def no_tick_rate(name: str | int) -> int:
+        raise ValueError(name)
+
+    monkeypatch.setattr(os, "sysconf", no_tick_rate)
+    # Unknown cannot prove a single death; the pre-narrowing decision stands.
+    assert bus_failure_age(str(phase), now=1893.0) == 1793.0
+
+
+@pytest.mark.real_writer_start
+def test_oversized_writer_generation_never_raises(tmp_path: Path) -> None:
+    phase = tmp_path / "bus-phase"
+    boot_id = heartbeat.current_boot_id()
+    assert boot_id is not None
+    phase.write_text(f"v2 bus {2**31 - 1} {'9' * 400} {boot_id} 100.0 1890.0 attempt")
+    # No float can hold that start bound; unknown keeps the earlier decision.
+    assert bus_failure_age(str(phase), now=1893.0) == 1793.0
