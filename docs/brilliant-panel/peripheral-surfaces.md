@@ -153,6 +153,30 @@ not be matched in that read, for example when it belongs to a different panel.
 The agent makes no additional bus queries. Older agents such as 0.17.2 omit
 this field entirely.
 
+The native slider resolves its primary device and peripheral IDs against the
+whole-home graph. That graph includes partner devices and Brilliant virtual
+devices as well as Controls. Captured panel slider configurations in this
+repository target a Hue group on the `hue_bridge` device. A shared read
+contains only the leader's own panel and the mesh. On a single-panel home, a
+null `external_target` therefore means a partner device, a Brilliant virtual
+device, or a stale reference.
+
+Newer agents add `external_host` beside `external_target` to say where the
+target lives. They derive it from the slider target's device ID and the
+devices present in that read. The ID itself is never published.
+
+| `external_host` | Meaning |
+| --- | --- |
+| `this_panel` | The leader's own panel, which is in the read. A null `external_target` means that panel lacks the exact peripheral. |
+| `other_control` | A 32-hex Control ID not in the read: another panel, or a stale reference to a removed or replaced one. |
+| `third_party` | A known partner device such as Hue, LIFX, TP-Link, Wemo or SmartThings. |
+| `brilliant_virtual` | A Brilliant virtual device (`brilliant_virtual_device` or `configuration_virtual_device`). |
+| `other` | Any other ID. |
+| `null` | No accepted read has classified this pairing yet. |
+
+The agent does not read partner devices. It never routes a mesh command to a
+target on any of these hosts.
+
 Even `writable` describes only the advertised variable. Neither that flag nor
 a gang's power reading establishes which load responds to wall use, whether
 the slider controls a group, or whether writes succeed. Wired ALWAYS_ON gangs

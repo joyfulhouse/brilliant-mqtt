@@ -7,11 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Report an `external_host` category for a mesh monitor's external slider
+  target: the leader's panel, another Control, a partner device, a Brilliant
+  virtual device or other. The category is derived from data the agent already
+  reads. It publishes no IDs and adds no controls or bus queries (#307).
+
 ### Fixed
 
 - The bus watchdog no longer counts the leftover marker of a single dead
   bridge process that started its own failure chain as crash-loop evidence.
-  This closes the #143 case where one process recovers, cannot record it and
+  This removes the case from #143 where one process recovers, cannot record it and
   dies. Crash loops still qualify from the first replacement that inherits
   the chain, and live leased evidence is unchanged. Ship the watchdog with
   the paired agent as usual (#143).
