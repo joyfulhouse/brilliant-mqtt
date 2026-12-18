@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `tools/capture_slider_events.py`, a read-only helper for slider field
+  reports. It subscribes to one panel's slider topics for a bounded window, or
+  replays a timestamped `mosquitto_sub` dump or Home Assistant history export.
+  It prints a redacted event sequence with millisecond offsets, the agent
+  version, mode and windows, and checks for a single settled swipe followed by
+  the intended multi-tap with no extra bottom tap. It never publishes or stores
+  credentials (Refs #246).
+
 ## [0.18.2] - 2026-12-18
 
 Integration and panel agent 0.18.2 use ordinal 17. Voice stays at 0.1.1
@@ -31,13 +41,6 @@ Thanks to @jeffreywalton-gmail for re-checking the mesh switch report on
 - Resume interrupted bridge uploads from the verified byte offset during
   the same update. Home Assistant shows confirmed bytes, and the panel
   verifies the entire archive before extraction.
-- Add `tools/capture_slider_events.py`, a read-only helper for slider field
-  reports. It subscribes to one panel's slider topics for a bounded window, or
-  replays a timestamped `mosquitto_sub` dump or Home Assistant history export.
-  It prints a redacted event sequence with millisecond offsets, the agent
-  version, mode and windows, and checks for a single settled swipe followed by
-  the intended multi-tap with no extra bottom tap. It never publishes or stores
-  credentials (Refs #246).
 
 ### Changed
 
