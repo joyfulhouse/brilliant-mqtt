@@ -540,8 +540,12 @@ After 15 seconds in one stage, the message shows elapsed time in 15-second
 increments (`stage_elapsed_seconds`). This includes retry waits in that
 stage. Only the active install has a stage timer. The percentage can stay
 steady while HA waits for backup verification or a fresh health report.
-With a manager that reports transfer bytes, the display also shows bytes
-sent for the current attempt. A resend can restart that count.
+
+The transfer count includes bytes already verified on the panel. After
+a connection drop during a bridge upload, HA can resume the same update
+at the first missing byte. For example, a verified 90% upload needs only
+the last 10%. If the partial file is missing or its contents differ, the
+count restarts at zero. The panel checks the full SHA-256 before extraction.
 A retry countdown is approximate. When
 it reaches zero the next attempt may still be waiting for panel access.
 

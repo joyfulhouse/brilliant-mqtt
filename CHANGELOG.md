@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   target: the leader's panel, another Control, a partner device, a Brilliant
   virtual device or other. The category is derived from data the agent already
   reads. It publishes no IDs and adds no controls or bus queries (#307).
+- Resume interrupted bridge uploads from the verified byte offset during
+  the same update. Home Assistant shows confirmed bytes, and the panel
+  verifies the entire archive before extraction.
 
 ### Fixed
 

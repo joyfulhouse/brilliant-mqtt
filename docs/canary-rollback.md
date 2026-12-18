@@ -558,16 +558,27 @@ transient failures before authentication or during that probe can back off.
 Admission, baseline rehearsal and the original upload all count toward the
 300 seconds. For example, 120 seconds of preparation followed by a 120-second
 upload timeout leaves 60 seconds for backoff, reconnect, verification and
-up to two resends of the bridge staging archive. The deadline limits retries only. It
+up to two retries of the bridge staging archive. The deadline limits retries only. It
 does not interrupt normal deployment or rollback. The retry requires the same pinned writer,
 armed baseline, active journal, incumbent identities and exact candidate.
-It resends the same archive before the swap. It never repeats admission,
+It never repeats admission,
 activation or a companion upload. An authentication failure, pin change, expired deadline,
 unload, cancellation or changed candidate ends the attempt. HA rechecks the owner,
 credential, component selection and pin, compares the requested version, ordinal
 and digests, and compares the read-only probe to admission. MQTT availability
 cannot commit a deployment. The observer requires matching panel, version and
 fresh deployment ID, and a generation check must still succeed before commit.
+
+During the same update, HA keeps the original archive in memory. On a permitted
+retry, the panel reports the size and SHA-256 of its private staging file.
+HA compares that digest with the same number of bytes from the original
+archive. A match resumes at that byte, even if the last acknowledgment was
+lost. A complete match needs no more data. A missing, oversized or mismatched
+file starts a fresh transfer. A connection drop during that check is a
+transient failure and uses the same retry budget. An unsafe file or a panel-side
+inspection failure stops the attempt. The panel checks the entire archive before extracting it from the
+same open file. A new install, including one after an HA restart, starts
+fresh after normal admission and recovery checks.
 
 Before rehearsal or capture, the initial read-only layout sampler can start
 one fresh window on the same connection if a systemd call times out or the

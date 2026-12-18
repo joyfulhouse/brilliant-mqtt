@@ -29,7 +29,18 @@ async def _execute(session: asyncssh.SSHServerProcess[bytes]) -> None:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    await session.redirect(stdin=child.stdin, stdout=child.stdout, stderr=child.stderr)
+    await session.redirect(stdin=child.stdin)
+
+    async def forward(source: asyncio.StreamReader, target: asyncssh.SSHWriter[bytes]) -> None:
+        while chunk := await source.read(32768):
+            target.write(chunk)
+            await target.drain()
+
+    # The process can exit while the last generation or digest is still in a pipe.
+    assert child.stdout and child.stderr
+    await asyncio.gather(
+        forward(child.stdout, session.stdout), forward(child.stderr, session.stderr)
+    )
     session.exit(await child.wait())
     await session.wait_closed()
 

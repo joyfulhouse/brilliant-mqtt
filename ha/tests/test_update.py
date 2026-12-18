@@ -79,6 +79,7 @@ async def test_agent_update_declares_progress_feature(
         ("baseline_retained_finalize_first", "retained rollback"),
         ("baseline_offline", "MQTT"),
         ("baseline_health_unconfirmed", "fresh"),
+        ("staging_archive_invalid", "staged bridge archive"),
     ],
 )
 async def test_update_progress_in_ha_state(
@@ -143,7 +144,7 @@ async def test_update_progress_in_ha_state(
         assert observed["update_percentage"] == 50
         assert observed["update_stage"] == "transfer"
         assert observed["next_attempt"] == 2
-        assert "512 of 2,048 bytes sent" in observed["release_summary"]
+        assert "512 of 2,048 bytes confirmed" in observed["release_summary"]
         assert observed["bytes_sent"] == 512 and observed["bytes_total"] == 2048
         assert "50%" in observed["release_summary"] and "Attempt 2" in observed["release_summary"]
         assert "private data" not in str(observed)

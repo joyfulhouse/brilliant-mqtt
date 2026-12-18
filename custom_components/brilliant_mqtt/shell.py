@@ -29,6 +29,8 @@ _OPERATION_TIMEOUT = 120
 
 
 _UPLOAD_CHUNK_BYTES = 64 * 1024
+_ARCHIVE_CHUNK_BYTES = 32 * 1024
+_ARCHIVE_WINDOW = 8
 _MAX_UPLOAD_ENTRIES = 16384
 _MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 
@@ -734,10 +736,10 @@ class _ShellOperations:
                     raise PanelWriterError("panel_writer_unsettled")
 
     async def put_bytes(self, data: bytes, remote_path: str, mode: int) -> None:
+        if mode == 0o600 and self._progress and self._progress[0] == remote_path:
+            await self.put_archive(data, remote_path, None, 0)
+            return
         conn = self._require_conn()
-        report = self._progress[1] if self._progress and self._progress[0] == remote_path else None
-        if report is not None:
-            report(0, len(data))
         async with asyncio.timeout(_OPERATION_TIMEOUT):
             async with await self._fence.open_sftp(conn) as sftp:
                 # The secret must never sit with wrong permissions: attrs sets the
@@ -753,20 +755,51 @@ class _ShellOperations:
                     await self._admit_upload()
                     await f.chmod(mode)  # converge pre-existing files; no-op on fresh creates
                     await self._admit_upload()
-                    if report is None:
-                        await f.write(data)
-                        return
-                    # Keep AsyncSSH's pipelining within each batch. Count only
-                    # completed writes, never bytes merely queued for dispatch.
-                    sent = 0
-                    while sent < len(data):
-                        if sent:
-                            await self._admit_upload()
-                        batch = data[sent : sent + 256 * 1024]
-                        if await f.write(batch) != len(batch):
+                    await f.write(data)
+
+    async def put_archive(self, data: bytes, path: str, observed: int | None, offset: int) -> None:
+        """Write only the suffix of the verified staging archive under the same fence."""
+        if offset and (offset != observed or not 0 < offset <= len(data)):
+            raise PanelWriterError("staging_archive_invalid")
+        report = self._progress[1] if self._progress and self._progress[0] == path else None
+        await self._admit_upload()
+        if offset == len(data):
+            if report is not None:
+                report(offset, len(data))
+            return
+        async with asyncio.timeout(_OPERATION_TIMEOUT):
+            async with await self._fence.open_sftp(self._require_conn()) as sftp:
+                await self._admit_upload()
+                if observed is not None:
+                    attrs = await sftp.lstat(path)
+                    if attrs.size != observed or attrs.permissions != (stat.S_IFREG | 0o600):
+                        raise PanelWriterError("staging_archive_changed")
+                    await self._admit_upload()
+                    if not offset:
+                        await sftp.remove(path)
+                        await self._admit_upload()
+                async with await sftp.open(
+                    path,
+                    "r+b" if offset else "xb",
+                    attrs=SFTPAttrs(permissions=0o600),
+                    block_size=_ARCHIVE_CHUNK_BYTES,
+                    max_requests=_ARCHIVE_WINDOW,
+                ) as remote:
+                    if offset and (await remote.stat()).size != offset:
+                        raise PanelWriterError("staging_archive_changed")
+                    if report is not None:
+                        report(offset, len(data))
+                    # AsyncSSH pipelines the 32 KiB requests within each window.
+                    # Revalidate ownership and count acknowledgements per window.
+                    window = _ARCHIVE_WINDOW * _ARCHIVE_CHUNK_BYTES
+                    while offset < len(data):
+                        await self._admit_upload()
+                        batch = data[offset : offset + window]
+                        if await remote.write(batch, offset) != len(batch):
                             raise OSError("short staging write")
-                        sent += len(batch)
-                        report(sent, len(data))
+                        offset += len(batch)
+                        if report is not None:
+                            report(offset, len(data))
 
     async def _async_upload_file(
         self,
