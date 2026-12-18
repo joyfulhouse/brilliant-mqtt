@@ -79,6 +79,9 @@ async def soak(run: _Run, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[list
             if "'finalize')" in command:
                 if repr(replacement) in command:
                     actions.append("cleanup")
+                    if "cleanup_hang" in panel.faults:
+                        # A stalled SSH channel never settles until terminated.
+                        return FakePanelProcess(RunResult(0, "", ""), settled=False)
                     return FakePanelProcess(RunResult(0, "", ""))
                 assert "'dddddddddddddddddddddddddddddddd'" in command
                 row = await run.journal.async_retained(first.record.transaction_id)
@@ -397,6 +400,28 @@ async def test_uncertain_handoff_preserves_both_archives(
     assert "pair" in soak and "cleanup" not in soak and "finalize" not in soak
     rows = await run.journal.async_retained_records()
     assert {row.state for row in rows} == ({"armed", "finalizing"} if saved else {"soak"})
+    assert await run.journal.async_load() is None
+
+
+async def test_stalled_replacement_cleanup_is_bounded(
+    run: _Run, soak: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.brilliant_mqtt import panel_ops
+
+    monkeypatch.setattr(panel_ops, "_BASELINE_FINALIZE_SECONDS", 0.2)
+    previous = await run.journal.async_retained_records()
+    run.panel.faults.update({"replacement_verify", "cleanup_hang"})
+    async with asyncio.timeout(30):
+        with pytest.raises(HomeAssistantError):
+            await run.manager.async_update_agent(requested_version="0.12.0")
+    assert "cleanup" in soak and "finalize" not in soak
+    assert run.manager.update_status["error"] == "baseline_capture_interrupted"
+    assert not run.manager._repairing
+    assert await run.journal.async_retained_records() == previous
     assert await run.journal.async_load() is None
 
 

@@ -19,6 +19,7 @@ from uuid import RFC_4122, UUID, uuid4
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
 
+from . import panel_ops as _panel_ops
 from .broker import BrokerProfile
 from .broker_host import format_broker_endpoint
 from .broker_validation import BrokerValidationResult
@@ -1386,8 +1387,15 @@ class PanelProvisioner:
                 if isinstance(error, asyncio.CancelledError):
                     raise
                 raise PanelOpError("provisioning_recovery_required") from None
-            # Never clean up after attempting to persist the successor.
-            outcome = await _settle(self._operations.finalize_baseline(unused, captured))
+            # Never clean up after attempting to persist the successor. Bound the
+            # cleanup: past the limit the remote child is terminated and the shell
+            # fenced, so a stalled channel cannot hold the panel and fleet locks.
+            outcome = await _settle(
+                asyncio.wait_for(
+                    self._operations.finalize_baseline(unused, captured),
+                    _panel_ops._BASELINE_FINALIZE_SECONDS,
+                )
+            )
             if isinstance(error, asyncio.CancelledError):
                 raise
             if outcome.cancellation is not None:
