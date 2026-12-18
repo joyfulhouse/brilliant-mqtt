@@ -570,7 +570,7 @@ first faceplate slider can start with this configuration.
 | Mode | Behavior |
 | --- | --- |
 | `virtual_dimmer` | Continuous brightness from 1 to 255 with existing brightness, step and swipe events. Configuration and commands still accept `virtual`. Update automations that read the published mode to match `virtual_dimmer`. |
-| `stepped` | Snaps to the nearest of `num_steps` positions (default 5, range 1–255). Emits `step_1` through `step_N` on a change. Small reversals near a boundary keep the current step. |
+| `stepped` | Snaps to the nearest of `num_steps` positions (default 5, range 1–255). Emits `step_1` through `step_N` on a change. The MQTT event also includes `previous_step` and a signed `step_delta` (for example `-2` from step 5 to step 3) for controls that only accept up/down presses. Small reversals near a boundary keep the current step. |
 | `gesture_50` | Returns to half of `max_raw` (normally 500). The Action event is `swipe_up` above center or `swipe_down` below. The MQTT event includes `step_delta` of 1 or 2 respectively for cycle controls. |
 | `passthrough` | Restores the saved original slider assignment, which may be a local load or another device. |
 
