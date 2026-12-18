@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Resume interrupted bridge uploads from the verified byte offset during
   the same update. Home Assistant shows confirmed bytes, and the panel
   verifies the entire archive before extraction.
+- Add `tools/summarize_peer_churn.py`, a read-only summariser for an exported
+  mesh-leader bus log. It reports native forwarding failures, connects,
+  disconnects and link lifetimes per peer under aliases, never raw IDs, and
+  can emit the `peer_window` record that `tools/check_responsiveness.py`
+  accepts. Line patterns are configurable assumptions to validate
+  (Refs #225).
 
 ### Changed
 
