@@ -1171,6 +1171,8 @@ async def test_timeout_is_exactly_fifteen_seconds_and_shutdown_cancels_remaining
     bridge, bus, mqtt, clock, _ = await _started(tmp_path)
     command_id = "22222222-2222-4222-8222-222222222222"
     await mqtt.inject(scene_command_topic(_PANEL), _command(command_id, "scene", "all_off"))
+    # The deadline is armed once the in-flight command is durable and dispatched.
+    await _wait_for_bus_commands(bus, 1)
 
     await clock.advance_ms(14_999)
     assert _published(mqtt, scene_result_topic(command_id)) == []
@@ -1270,6 +1272,8 @@ async def test_malformed_execution_degrades_status_without_breaking_fanout(tmp_p
     assert status["available"] is False
     assert status["reason"] == "malformed_data"
     await bus.emit(_execution("all_off", 500))
+    # The valid event is delivered by the background outbox after its durable write.
+    await _wait_for_publish(mqtt, scene_event_topic(_PANEL))
     assert len(_published(mqtt, scene_event_topic(_PANEL))) == 1
     await bridge.async_shutdown()
 
@@ -1362,7 +1366,9 @@ async def test_failed_terminal_result_publish_retries_until_delivered(tmp_path: 
     await mqtt.inject(scene_command_topic(_PANEL), _command(command_id, "scene", "all_off"))
     # #94: confirming execution stamped at the command baseline (_NOW_MS).
     await bus.emit(_execution("all_off", _NOW_MS))
-    for _ in range(200):
+    # The first delivery attempt follows background persistence; same bound as
+    # the other _wait_for_* helpers.
+    for _ in range(5000):
         if mqtt.failed:
             break
         await asyncio.sleep(0.001)
@@ -1591,7 +1597,7 @@ async def test_event_publish_without_puback_replays_same_key_at_qos1(tmp_path: P
     await mqtt.inject(scene_command_topic(_PANEL), _command(command_id, "scene", "all_off"))
     # #94: confirming execution stamped at the command baseline (_NOW_MS).
     await bus.emit(_execution("all_off", _NOW_MS))
-    for _ in range(200):
+    for _ in range(5000):
         if mqtt.event_attempts >= 1:
             break
         await asyncio.sleep(0.001)
@@ -1646,7 +1652,7 @@ async def test_result_publish_without_puback_replays_same_command_id_at_qos1(
     # #94: confirming execution stamped at the command baseline (_NOW_MS).
     await bus.emit(_execution("all_off", _NOW_MS))
     await _wait_for_publish(mqtt, scene_event_topic(_PANEL))
-    for _ in range(200):
+    for _ in range(5000):
         if mqtt.result_attempts >= 1:
             break
         await asyncio.sleep(0.001)
@@ -1689,7 +1695,15 @@ async def test_undelivered_event_and_result_replay_identically_at_qos1_after_res
     await mqtt.inject(scene_command_topic(_PANEL), _command(command_id, "scene", "all_off"))
     # #94: confirming execution stamped at the command baseline (_NOW_MS).
     await bus.emit(_execution("all_off", _NOW_MS))
-    await asyncio.sleep(0)
+    # Both frames are persisted by background work; shutdown cancels anything
+    # not yet written, so wait for the durable outbox before stopping.
+    await _wait_for_stored(
+        path,
+        lambda stored: (
+            bool(stored.get("events")) and f"scene:{command_id}" in stored.get("results", {})
+        ),
+        "undelivered event and result",
+    )
     await bridge.async_shutdown()
 
     stored = json.loads(path.read_text())
@@ -1778,7 +1792,7 @@ async def test_lost_puback_after_broker_receipt_republishes_identical_duplicate_
     # #94: confirming execution stamped at the command baseline (_NOW_MS).
     await bus.emit(_execution("all_off", _NOW_MS))
     await _wait_for_publish(mqtt, scene_result_topic(command_id))
-    for _ in range(200):
+    for _ in range(5000):
         if mqtt.result_attempts >= 1:
             break
         await asyncio.sleep(0.001)
@@ -2197,6 +2211,12 @@ async def test_result_capacity_never_discards_undelivered_outcome(
     await _wait_for_bus_commands(bus, 1)
     # #94: confirming execution stamped at the command baseline (_NOW_MS).
     await bus.emit(_execution("all_off", _NOW_MS))
+    # The undelivered outcome reaches disk via background persistence.
+    await _wait_for_stored(
+        tmp_path / "state.json",
+        lambda stored: f"scene:{first_id}" in stored.get("results", {}),
+        "undelivered result",
+    )
     await mqtt.inject(scene_command_topic(_PANEL), _command(second_id, "scene", "all_off"))
 
     assert len(bus.commands) == 1
@@ -2254,8 +2274,10 @@ async def test_event_capacity_never_discards_undelivered_event(
     await bus.emit(_execution("all_off", 500))
     await bus.emit(_execution("all_on", 600))
 
-    stored = json.loads(path.read_text())
-    assert len(stored["events"]) == 1
+    # The retained event reaches disk via background persistence.
+    stored = await _wait_for_stored(
+        path, lambda stored: len(stored.get("events", {})) == 1, "undelivered event"
+    )
     assert "all_on" not in stored["watermarks"][_PANEL]
     status = _payload(_published(mqtt, transport_status_topic("scene", _PANEL))[-1])
     assert status["reason"] == "state_capacity"
@@ -2522,7 +2544,7 @@ async def test_cancelled_persistence_keeps_snapshot_writes_serial_and_newest_win
     finally:
         release_first_write.set()
 
-    for _ in range(200):
+    for _ in range(5000):
         try:
             persisted = json.loads(path.read_text())
             if persisted["watermarks"][_PANEL]["all_off"]["executed_at_ms"] == 200:
@@ -2914,7 +2936,7 @@ async def test_shutdown_abandons_cancellation_resistant_unsubscribe_tasks(
         assert len(bridge._abandoned_cleanup_tasks) == 2
     finally:
         mqtt.release.set()
-    for _ in range(200):
+    for _ in range(5000):
         if not bridge._abandoned_cleanup_tasks:
             break
         await asyncio.sleep(0.001)
@@ -2941,7 +2963,7 @@ async def test_restart_is_fail_closed_until_abandoned_unsubscribe_finishes(
         assert mqtt.subscriptions == []
     finally:
         mqtt.release.set()
-    for _ in range(200):
+    for _ in range(5000):
         if not bridge._abandoned_cleanup_tasks:
             break
         await asyncio.sleep(0.001)
