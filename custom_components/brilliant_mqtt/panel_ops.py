@@ -1511,6 +1511,7 @@ async def capture_baseline(
     shell: PanelShell,
     snapshot: PanelSnapshot,
     *,
+    replacement_id: UUID | None = None,
     maximum_bytes: int = 32 * 1024 * 1024,
     maximum_entries: int = 4096,
     capture_seconds: int = 120,
@@ -1528,7 +1529,8 @@ async def capture_baseline(
         await _identity_source(),
         "import signal\n"
         f"signal.alarm({capture_seconds})\n"
-        f"print(json.dumps(capture_baseline(Path({PANEL_VAR_DIR!r}), {uuid4().hex!r}, "
+        f"print(json.dumps(capture_baseline(Path({PANEL_VAR_DIR!r}), "
+        f"{(replacement_id or uuid4()).hex!r}, "
         f"maximum_bytes={maximum_bytes}, maximum_entries={maximum_entries}, "
         f"capture_seconds={capture_seconds}, free_reserve={free_reserve})))",
         "BRILLIANT_BASELINE_CAPTURE",
@@ -1540,6 +1542,8 @@ async def capture_baseline(
         baseline = RollbackBaseline.from_dict(json.loads(result.stdout))
     except (ValueError, TypeError):
         raise PanelOpError("baseline_capture_invalid") from None
+    if replacement_id is not None and baseline.identifier != replacement_id.hex:
+        raise PanelOpError("baseline_capture_invalid")
     captured = replace(snapshot, baseline=baseline)
     failure: Exception | asyncio.CancelledError | None = None
     try:
@@ -1767,14 +1771,21 @@ async def probe_broker_reachability(
     return interpret_broker_reachability(result.stdout)
 
 
-async def check_rollback_slot(shell: PanelShell, expected: RollbackBaseline | None = None) -> None:
-    """Prove an empty update slot or a single, exact capture before retirement."""
+async def check_rollback_slot(
+    shell: PanelShell,
+    expected: RollbackBaseline | None = None,
+    *,
+    replacement: RollbackBaseline | None = None,
+) -> None:
+    """Only rollover may admit a pair of exact, independently checked captures."""
     try:
         source = await asyncio.to_thread(Path(rollback_inventory.__file__).read_text)
         reference = expected.as_dict() if expected is not None else None
+        second = f", {replacement.as_dict()!r}" if replacement else ""
         command = _identity_command(
             source,
-            f"import signal\nsignal.alarm(60)\nprint(inventory({PANEL_VAR_DIR!r}, {reference!r}))",
+            "import signal\nsignal.alarm(60)\n"
+            f"print(inventory({PANEL_VAR_DIR!r}, {reference!r}{second}))",
             "BRILLIANT_BASELINE_INVENTORY",
         )
         async with asyncio.timeout(75):

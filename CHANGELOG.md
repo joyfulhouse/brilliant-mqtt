@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The bus watchdog no longer raises on a phase record whose writer
   generation has more digits than Python converts to an integer. Such a
   record keeps the earlier decision (#143).
+- A newer panel update now verifies and records the replacement backup before
+  removing the previous rollback point. A failed snapshot leaves the previous
+  backup available. The panel needs enough space for both during this step.
 - Add panel's confirm step no longer ends with an empty "Release override
   binding (only after identity refusal):" label. The label and its binding
   now appear only after an identity refusal produced a binding to review

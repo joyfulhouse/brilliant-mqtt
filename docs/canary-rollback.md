@@ -61,15 +61,28 @@ match the retained installation. Neither condition calls for deleting a
 backup. If the reports still disagree after a resync, review diagnostics
 before retrying.
 
-After admission HA verifies the exact archive and any release pin, records
-`finalizing` durably and finalizes that named baseline only. It rechecks the
-empty slot and the running installation before capturing the next baseline.
-A health or owner refusal after `finalizing` is recorded reports
+HA first verifies the existing archive and its release pin, if present. It
+captures and verifies the running installation while retaining that archive.
+Both must fit on the panel at once. If space runs out or a release already
+has a conflicting pin, the old rollback point stays in place.
+
+Only this operation can admit the exact pair of verified archives. HA saves
+the replacement as `armed` and the old record as `finalizing` in one retained
+journal write before removing the old archive. Transfer waits for a fresh
+check of the running process and the single remaining backup.
+A health or owner refusal after that write reports
 `provisioning_recovery_required` with a Repair, not `baseline_offline`.
-An interruption here can leave the original version running without a rollback
-point. Check diagnostics before retrying. Resume any pending named finalization
-as described under Rollback inventory. A restored or failed rollback always
-requires separate review.
+
+After an interruption, check diagnostics before retrying. Resume a pending
+named finalization as described under Rollback inventory. If only the
+replacement remains armed without an active update, verify its name, owner,
+address and pin. Use the named rollback action for that replacement to
+restore the incumbent. This restarts the bridge. That action connects to
+the recorded address. The changed-address action does not accept an `armed`
+record, so if the panel moved, make it reachable at the recorded address
+first. Verify health before explicitly finalizing the restored record. If an extra capture has no HA
+record, preserve both the HA records and the panel files for recovery review.
+Never delete an archive to make space.
 
 ## Incumbent restart pilot (off by default)
 

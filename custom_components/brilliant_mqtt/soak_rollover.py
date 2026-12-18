@@ -34,7 +34,7 @@ def _require(condition: bool) -> None:
 
 def bind_soak(
     manager: PanelManager, retained: RetainedRollback, intent: UpdateIntent
-) -> Callable[[], None]:
+) -> tuple[Callable[[], None], Callable[[], None]]:
     from .canary_actions import _candidates
     from .panel_provisioner import normalized_panel_host
 
@@ -67,7 +67,7 @@ def bind_soak(
     panel = owner.subentry if isinstance(owner, FleetPanelStore) else None
     data = dict(owner.data)
 
-    def authorize() -> None:
+    def owner_check() -> None:
         intent.authorize()
         matches = _candidates(manager.hass, record)
         _require(
@@ -77,7 +77,6 @@ def bind_soak(
             and dict(owner.data) == data
             and os.environ.get(PILOT_ENV) != request.fingerprint
         )
-        manager._require_healthy_soak(record.staged_version, record.transaction_id.hex)
         for entry in manager.hass.config_entries.async_entries(DOMAIN):
             for other in entry.subentries.values() or (entry,):
                 if other is (panel or owner.entry):
@@ -91,8 +90,12 @@ def bind_soak(
                     and other.data.get(CONF_MANAGEMENT_ID) != owner.management_id
                 )
 
+    def authorize() -> None:
+        owner_check()
+        manager._require_healthy_soak(record.staged_version, record.transaction_id.hex)
+
     authorize()
-    return authorize
+    return authorize, owner_check
 
 
 def _proof_command(retained: RetainedRollback, expected: dict[str, ReleaseIdentity]) -> str:
@@ -159,6 +162,8 @@ class SoakRollover:
     authorize: Callable[[], None]
     validate: Callable[[], Awaitable[None]]
     command: str
+    expected: dict[str, ReleaseIdentity]
+    owner_check: Callable[[], None]
     process: str | None = None
 
     @classmethod
@@ -170,7 +175,7 @@ class SoakRollover:
         retained: RetainedRollback,
         validate: Callable[[], Awaitable[None]],
     ) -> SoakRollover:
-        authorize = bind_soak(manager, retained, intent)
+        authorize, owner_check = bind_soak(manager, retained, intent)
         record = retained.record
         request = record.panel_request
         _require(shell.pinned_host_key() == request.public_key)
@@ -194,7 +199,7 @@ class SoakRollover:
             _proof_command(retained, expected),
             "BRILLIANT_SOAK_PROOF",
         )
-        rollover = cls(retained, authorize, validate, command)
+        rollover = cls(retained, authorize, validate, command, expected, owner_check)
         # Check the private records before ordinary admission can enroll anything.
         await rollover.check(shell)
         return rollover
