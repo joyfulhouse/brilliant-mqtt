@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `tools/check_group_rx.py`, read-only, stdlib-only checks for the #173
+  broadcast-reception recurrence watch. `rx` compares a panel's received
+  packet and multicast counters over a bounded window. `neigh` summarises
+  `ip -j neigh show` output on the broker host. Both print a compact
+  pass/fail verdict without addresses, MACs or hostnames (Refs #173).
+
 ## [0.18.2] - 2026-12-18
 
 Integration and panel agent 0.18.2 use ordinal 17. Voice stays at 0.1.1
@@ -31,11 +39,6 @@ Thanks to @jeffreywalton-gmail for re-checking the mesh switch report on
 - Resume interrupted bridge uploads from the verified byte offset during
   the same update. Home Assistant shows confirmed bytes, and the panel
   verifies the entire archive before extraction.
-- Add `tools/check_group_rx.py`, read-only, stdlib-only checks for the #173
-  broadcast-reception recurrence watch. `rx` compares a panel's received
-  packet and multicast counters over a bounded window. `neigh` summarises
-  `ip -j neigh show` output on the broker host. Both print a compact
-  pass/fail verdict without addresses, MACs or hostnames (Refs #173).
 
 ### Changed
 
