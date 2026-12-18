@@ -7,18 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-18
+
+Integration and panel agent 0.18.2 use ordinal 17. Voice stays at 0.1.1
+and the separate preview client stays at 0.1.1. The bridge and the bus
+watchdog both change, so an update replaces and restarts both.
+
+Thanks to @jeffreywalton-gmail for re-checking the mesh switch report on
+0.18.1 (#307), @rpmccormick for the stepped and gesture slider requests
+(#246) and @zendick for the re-add report and screenshot (#226).
+
 ### Added
 
 - Report an `external_host` category for a mesh monitor's external slider
   target: the leader's panel, another Control, a partner device, a Brilliant
   virtual device or other. The category is derived from data the agent already
   reads. It publishes no IDs and adds no controls or bus queries (#307).
+- Stepped slider events now also report `previous_step` and a signed
+  `step_delta`, so an automation can send the exact number of up or down
+  presses. Slider events publish in input order even when a spring-back
+  write is slow, and fine-grained stepped positions survive restarts
+  (Refs #246).
 - Resume interrupted bridge uploads from the verified byte offset during
   the same update. Home Assistant shows confirmed bytes, and the panel
   verifies the entire archive before extraction.
 
 ### Fixed
 
+- An interrupted update no longer tells you to finalize a retained rollback
+  when the panel or MQTT is only briefly unavailable. Health checks before
+  a newer update report `baseline_offline` or `baseline_health_unconfirmed`
+  and keep the backup. The update entity shows the code, the action to take
+  and the elapsed time of a long stage (`stage_elapsed_seconds`).
 - The bus watchdog no longer counts the leftover marker of a single dead
   bridge process that started its own failure chain as crash-loop evidence.
   This removes the case from #143 where one process recovers, cannot record it and
@@ -1832,7 +1852,8 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.1...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.2...HEAD
+[0.18.2]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.17.2...v0.18.0
 [0.13.1]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.13.0...v0.13.1

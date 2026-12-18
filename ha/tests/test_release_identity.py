@@ -424,17 +424,18 @@ async def test_pre_ordinal_admission_applies_to_each_changed_component(payload_d
         ("0.17.1", 13),
         ("0.17.2", 14),
         ("0.18.0", 15),
+        ("0.18.1", 16),
     ],
 )
-async def test_known_incumbent_uses_normal_ordering_for_release_0_18_1(
+async def test_known_incumbent_uses_normal_ordering_for_release_0_18_2(
     payload_dir: Path,
     incumbent: str,
     order: int,
 ) -> None:
     version = (PACKAGED_PAYLOAD_DIR / "VERSION").read_text()
     ordinal = (PACKAGED_PAYLOAD_DIR / "RELEASE_ORDINAL").read_text()
-    assert version.strip() == "0.18.1"
-    assert ordinal.strip() == "16"
+    assert version.strip() == "0.18.2"
+    assert ordinal.strip() == "17"
     (payload_dir / "VERSION").write_text(version)
     (payload_dir / "RELEASE_ORDINAL").write_text(ordinal)
     shell = IdentityShell({**_identity(digest="5" * 64, ordinal=order), "version": incumbent})
