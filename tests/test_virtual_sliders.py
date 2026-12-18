@@ -1870,6 +1870,46 @@ async def test_stepped_snap_hysteresis_and_dynamic_discovery(tmp_path: Path) -> 
     await ctrl.shutdown()
 
 
+async def test_stepped_events_report_previous_step_and_signed_delta(tmp_path: Path) -> None:
+    # Up/down-only loads (RF fan speeds, stepped dimmers) need the move, not
+    # just the destination: HA cannot recover the prior step from the event.
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("stepped")
+    for raw in (260, 1000):
+        await rig.host.simulate_bus_write("intensity", raw)
+        await rig.sleep.release_all()
+    await rig.host.simulate_bus_write("intensity", 820)
+    await rig.host.simulate_bus_write("on", 0)
+    await rig.sleep.release_all()
+    assert [(e["event_type"], e["previous_step"], e["step_delta"]) for e in rig.events()] == [
+        ("step_2", 6, -4),
+        ("step_6", 2, 4),
+        ("step_1", 6, -5),
+    ]
+    await ctrl.shutdown()
+
+    # The persisted step is the reference after a restart.
+    rig.mqtt.published.clear()
+    ctrl = await rig.start()
+    await rig.host.simulate_bus_write("intensity", 640)
+    await rig.sleep.release_all()
+    assert [(e["event_type"], e["previous_step"], e["step_delta"]) for e in rig.events()] == [
+        ("step_4", 1, 3)
+    ]
+    await ctrl.shutdown()
+
+
+async def test_dimmer_step_events_do_not_claim_a_stepped_delta(tmp_path: Path) -> None:
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("virtual_dimmer")
+    await rig.host.simulate_bus_write("intensity", 900)
+    await rig.host.simulate_bus_write("intensity", 950)
+    events = rig.events()
+    assert events
+    assert all("previous_step" not in e and "step_delta" not in e for e in events)
+    await ctrl.shutdown()
+
+
 async def test_bottom_out_and_return_are_not_taps_and_real_taps_still_toggle(
     tmp_path: Path,
 ) -> None:

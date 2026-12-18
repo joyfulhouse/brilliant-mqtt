@@ -307,6 +307,8 @@ class VirtualSliderState:
     original_slider_config: str | None = None
     binding_ready: bool = False
     mesh_deferred: bool = False
+    # Set only on stepped event snapshots: the step reported before the move.
+    previous_step: int | None = None
 
     def set_position(self, spec: VirtualSliderSpec, raw: int, *, dragging: bool = False) -> None:
         if self.mode is SliderMode.STEPPED:
@@ -531,7 +533,10 @@ class _SliderClassifier:
             elif abs(delta) >= self._spec.step_delta_threshold:
                 event = f"step_{st.step}"
                 self._baseline_raw = raw_val
-        settled = replace(st, last_event=event) if event is not None else None
+        settled = None
+        if event is not None:
+            from_step = previous if st.mode is SliderMode.STEPPED else None
+            settled = replace(st, last_event=event, previous_step=from_step)
         if write_back:
             await self._set_variable("intensity", target)
         if settled is None:
@@ -1441,6 +1446,9 @@ class VirtualSliderController:
                 "swipe_down",
             ):
                 event_payload["step_delta"] = 1 if event.last_event == "swipe_up" else 2
+            elif event.previous_step is not None:
+                event_payload["previous_step"] = event.previous_step
+                event_payload["step_delta"] = event.step - event.previous_step
             await self._mqtt.publish(
                 self._event_topic(slider_id),
                 json.dumps(event_payload, sort_keys=True),
