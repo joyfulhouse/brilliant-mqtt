@@ -122,13 +122,17 @@ fi
 PY_TAG="20260610"
 PY_ASSET="cpython-3.11.15+20260610-armv7-unknown-linux-gnueabihf-install_only_stripped.tar.gz"
 PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${PY_TAG}/${PY_ASSET}"
+# Matches the digest GitHub publishes for this release asset.
+PY_SHA256="ee55abe207c7f12047d013dba381ccf026da1b82d5eb4e83ffeb7ec1a7098a0f"
 
 LVA_REF="$(cat "${ROOT}/deploy/voice/LVA_REF")"
 
-DEB_OPENBLAS="https://deb.debian.org/debian/pool/main/o/openblas/libopenblas0-pthread_0.3.13+ds-3+deb11u1_armhf.deb"
+# Dated snapshot.debian.org URLs stay valid after bullseye leaves the live
+# deb.debian.org pool. Same files and SHA-256 pins as before.
+DEB_OPENBLAS="https://snapshot.debian.org/archive/debian/20230806T091912Z/pool/main/o/openblas/libopenblas0-pthread_0.3.13+ds-3+deb11u1_armhf.deb"
 DEB_OPENBLAS_SHA256="d45763bf67b70baa567247beb73c754d092dd1400b716c662e0ea92e8e0b6371"
 
-DEB_GFORTRAN="https://deb.debian.org/debian/pool/main/g/gcc-10/libgfortran5_10.2.1-6_armhf.deb"
+DEB_GFORTRAN="https://snapshot.debian.org/archive/debian/20210111T084914Z/pool/main/g/gcc-10/libgfortran5_10.2.1-6_armhf.deb"
 DEB_GFORTRAN_SHA256="5aeff120a11bee91544f409d35a8236bd490e513735cf58f0ceb8362da69712d"
 
 # Launchpad keeps every published Ubuntu build; ports.ubuntu.com/pool drops a
@@ -175,7 +179,15 @@ mkdir -p \
 
 # ── 1. Python 3.11 stripped interpreter ──────────────────────────────────────
 echo "==> [1/6] Fetching Python 3.11 (armv7hf stripped)…"
-curl -fsSL "${PY_URL}" | tar -xz -C "$TMP"
+curl -fsSL "${PY_URL}" -o "$TMP/${PY_ASSET}"
+PY_ACTUAL_SHA256="$(sha256sum "$TMP/${PY_ASSET}" | cut -d' ' -f1)"
+if [ "$PY_ACTUAL_SHA256" != "${PY_SHA256}" ]; then
+  echo "ERROR: sha256 mismatch for ${PY_ASSET}" >&2
+  echo "  expected: ${PY_SHA256}" >&2
+  echo "  actual:   ${PY_ACTUAL_SHA256}" >&2
+  exit 1
+fi
+tar -xzf "$TMP/${PY_ASSET}" -C "$TMP"
 # tarball extracts to a python/ dir; place it as $DEST/python
 cp -R "$TMP/python/." "$DEST/python/"
 

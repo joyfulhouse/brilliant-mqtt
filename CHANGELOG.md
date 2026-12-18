@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The release build now verifies the downloaded Python 3.11 interpreter
+  against a pinned SHA-256 before extracting it, instead of streaming it
+  into `tar`. The two Debian bullseye packages come from dated
+  snapshot.debian.org URLs with the same SHA-256 pins, so the build keeps
+  working after bullseye leaves the live Debian pool.
+
 ## [0.18.4] - 2026-12-18
 
 Integration and panel agent 0.18.4 use ordinal 19. Voice stays at 0.1.1
