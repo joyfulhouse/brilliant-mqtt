@@ -173,6 +173,44 @@ async def test_update_progress_in_ha_state(
         assert await hass.config_entries.async_unload(entry.entry_id)
 
 
+async def test_failed_update_shows_stage_and_errno_name(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#219: the entity names the failing stage and errno, never the address."""
+    from unittest.mock import Mock
+
+    from custom_components.brilliant_mqtt.update import AgentUpdate
+    from tests.test_repairs import _legacy_manager
+
+    entry = MockConfigEntry(domain=DOMAIN, unique_id="office", data=ENTRY_DATA)
+    entry.add_to_hass(hass)
+    panel = _legacy_manager(hass, entry)
+    entity = AgentUpdate(panel, "0.2.0")
+    monkeypatch.setattr(entity, "async_write_ha_state", Mock())
+    panel.update_status = {
+        "stage": "connect",
+        "attempt": 5,
+        "error": "host_unreachable",
+        "errno": 113,
+        "errno_name": "EHOSTUNREACH",
+    }
+
+    entity._sample(10, "failed")
+
+    attributes = entity.extra_state_attributes
+    assert attributes is not None
+    assert attributes["update_stage"] == "connect"
+    assert attributes["failure_reason"] == "host_unreachable"
+    assert attributes["failure_errno"] == "EHOSTUNREACH"
+    assert "EHOSTUNREACH" in (entity.release_summary or "")
+
+    panel.update_status = {"stage": "transfer", "error": "update_failed", "errno_name": "bad name"}
+    entity._sample(10, "failed")
+    attributes = entity.extra_state_attributes
+    assert attributes is not None
+    assert "failure_errno" not in attributes
+
+
 async def test_quiet_stage_elapsed_time(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
