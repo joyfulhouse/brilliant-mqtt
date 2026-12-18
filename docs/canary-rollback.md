@@ -70,13 +70,17 @@ Only this operation can admit the exact pair of verified archives. HA saves
 the replacement as `armed` and the old record as `finalizing` in one retained
 journal write before removing the old archive. Transfer waits for a fresh
 check of the running process and the single remaining backup.
+A health or owner refusal after that write reports
+`provisioning_recovery_required` with a Repair, not `baseline_offline`.
 
 After an interruption, check diagnostics before retrying. Resume a pending
 named finalization as described under Rollback inventory. If only the
 replacement remains armed without an active update, verify its name, owner,
 address and pin. Use the named rollback action for that replacement to
-restore the incumbent. This restarts the bridge. Verify health before
-explicitly finalizing the restored record. If an extra capture has no HA
+restore the incumbent. This restarts the bridge. That action connects to
+the recorded address. The changed-address action does not accept an `armed`
+record, so if the panel moved, make it reachable at the recorded address
+first. Verify health before explicitly finalizing the restored record. If an extra capture has no HA
 record, preserve both the HA records and the panel files for recovery review.
 Never delete an archive to make space.
 
