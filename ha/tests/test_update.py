@@ -79,6 +79,7 @@ async def test_agent_update_declares_progress_feature(
         ("baseline_retained_finalize_first", "retained rollback"),
         ("baseline_offline", "MQTT"),
         ("baseline_health_unconfirmed", "fresh"),
+        ("staging_archive_invalid", "staged bridge archive"),
     ],
 )
 async def test_update_progress_in_ha_state(

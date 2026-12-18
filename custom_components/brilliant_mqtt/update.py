@@ -42,6 +42,10 @@ _ACTIONS = {
     "baseline_health_unconfirmed": (
         "Check panel health and wait for fresh matching version and deployment reports."
     ),
+    "staging_archive_invalid": (
+        "The staged bridge archive could not be verified or unpacked. "
+        "Check panel storage and recovery status."
+    ),
     "baseline_retained_finalize_first": "Review the retained rollback before another update.",
     "baseline_admission_occupied": "Preserve the existing backup and review rollback recovery.",
     "baseline_inventory_ambiguous": "Preserve all backups and review rollback recovery.",
