@@ -639,3 +639,212 @@ async def test_diagnostics_use_one_panel_snapshot_across_journal_await(
     assert set(diag["panels"]) == {"initial"}
     assert diag["fleet"]["unknown_panel_count"] == 1
     assert diag["panels"]["initial"]["availability"] is None
+
+
+_OFFICE_FINGERPRINT = "SHA256:JfCon51dCgE/yWGkyroh3Ne+ONLMm6QmHMQnEoPSLx0"
+_KITCHEN_FINGERPRINT = "SHA256:8mIRtm2GlHfcML0pUZInHQk3nT+hlkTq4k2FGR/Y0KM"
+_RETAINED_FIXTURE = Path(__file__).parent / "fixtures/onboarding_armed_v0_12_2_retained.json"
+
+
+def _blocker_entry(hass: HomeAssistant, *fingerprints: str) -> MockConfigEntry:
+    """A fleet entry whose panel subentries carry only the given identities."""
+    subentries = [
+        ConfigSubentry(
+            data=MappingProxyType(
+                {
+                    CONF_IDENTITY_FINGERPRINT: fingerprint,
+                    CONF_HOST: f"panel-{index}.private.example",
+                    CONF_PANEL: f"panel{index}",
+                }
+            ),
+            subentry_id=f"subentry-{index}",
+            subentry_type=SUBENTRY_TYPE_PANEL,
+            title=f"Panel {index}",
+            unique_id=fingerprint,
+        ).as_dict()
+        for index, fingerprint in enumerate(fingerprints)
+    ]
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=CONFIG_ENTRY_VERSION,
+        data={CONF_ENTRY_KIND: ENTRY_KIND_FLEET},
+        subentries_data=subentries,
+    )
+    entry.add_to_hass(hass)
+    entry.runtime_data = type("FleetManager", (), {"broker_available": None, "panels": {}})()
+    return entry
+
+
+async def _seed_retained(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    staged_journal: bool,
+) -> None:
+    """Persist a real v0.12.2 armed baseline (and optionally its unfinished journal)."""
+    from shutil import copyfile
+
+    from custom_components.brilliant_mqtt.provisioning_journal import JOURNAL_STORAGE_KEY
+    from tests.test_provisioning_journal import _install_real_store
+
+    _install_real_store(hass, monkeypatch, tmp_path)
+    retained_path = tmp_path / ".storage" / (JOURNAL_STORAGE_KEY + ".retained")
+
+    def seed() -> None:
+        retained_path.parent.mkdir(parents=True, exist_ok=True)
+        copyfile(_RETAINED_FIXTURE, retained_path)
+
+    await hass.async_add_executor_job(seed)
+    if staged_journal:
+        journal = ProvisioningJournal(hass)
+        (retained,) = await journal.async_retained_records()
+        await journal.async_create(retained.record)
+
+
+async def _versions(hass: HomeAssistant) -> dict[str, str]:
+    from homeassistant.const import __version__ as ha_version
+    from homeassistant.loader import async_get_integration
+
+    integration = await async_get_integration(hass, DOMAIN)
+    return {
+        "integration_version": str(integration.version),
+        "home_assistant_version": ha_version,
+    }
+
+
+def _assert_no_identifiers(section: object) -> None:
+    text = repr(section)
+    for private in (
+        "office.iot.example",
+        "mqtt.iot.example",
+        "private.example",
+        "12345678-1234-4abc-8def-1234567890ab",
+        "87654321-4321-4abc-8def-abcdef012345",
+        "cccccccccccccccc",
+        _OFFICE_FINGERPRINT,
+        _KITCHEN_FINGERPRINT,
+        "subentry-",
+        "'office'",
+        "panel0",
+    ):
+        assert private not in text
+
+
+async def test_add_panel_blockers_name_orphaned_baseline_and_unfinished_journal(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """#226: a removed panel's retained baseline and journal are named, without IDs."""
+    await _seed_retained(hass, monkeypatch, tmp_path, staged_journal=True)
+    entry = _blocker_entry(hass, _KITCHEN_FINGERPRINT)
+
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+
+    assert diag["add_panel_blockers"] == {
+        **await _versions(hass),
+        "panel_subentry_count": 1,
+        "unfinished_journal": {"phase": "staged", "operation": "install", "last_error": None},
+        "retained_baselines": [{"state": "armed", "panel_configured": False}],
+        "last_failure": None,
+        "blockers": ["retained_baseline_without_panel", "unfinished_journal"],
+    }
+    _assert_no_identifiers(diag["add_panel_blockers"])
+
+
+async def test_add_panel_blockers_ignore_baseline_of_a_configured_panel(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    await _seed_retained(hass, monkeypatch, tmp_path, staged_journal=False)
+    entry = _blocker_entry(hass, _OFFICE_FINGERPRINT, _KITCHEN_FINGERPRINT)
+
+    section = (await async_get_config_entry_diagnostics(hass, entry))["add_panel_blockers"]
+
+    assert section["panel_subentry_count"] == 2
+    assert section["unfinished_journal"] is None
+    assert section["retained_baselines"] == [{"state": "armed", "panel_configured": True}]
+    assert section["blockers"] == []
+    _assert_no_identifiers(section)
+
+
+@pytest.mark.parametrize(
+    ("code", "service", "condition"),
+    [
+        (
+            "snapshot_probe_failed",
+            ("bridge", "activating", "auto-restart"),
+            "snapshot_probe_failed",
+        ),
+        ("snapshot_probe_failed", None, "snapshot_probe_failed"),
+        ("already_configured", None, "retained_panel_subentry"),
+        ("duplicate_panel", None, "retained_panel_subentry"),
+        ("baseline_retained_finalize_first", None, "retained_baseline"),
+        ("transaction_in_progress", None, "unfinished_journal"),
+        ("stage_failed", None, None),
+    ],
+)
+async def test_add_panel_blockers_report_last_refusal(
+    hass: HomeAssistant,
+    code: str,
+    service: tuple[str, str, str] | None,
+    condition: str | None,
+) -> None:
+    """A past refusal names its condition but never claims it still blocks."""
+    from custom_components.brilliant_mqtt.add_panel_status import record_add_panel_failure
+    from custom_components.brilliant_mqtt.panel_ops import UnsettledService
+
+    entry = _blocker_entry(hass)
+    record_add_panel_failure(
+        hass, code, UnsettledService(*service) if service is not None else None
+    )
+
+    section = (await async_get_config_entry_diagnostics(hass, entry))["add_panel_blockers"]
+
+    expected_service = (
+        None
+        if service is None
+        else dict(zip(("component", "active_state", "sub_state"), service, strict=True))
+    )
+    assert section["last_failure"] == {
+        "code": code,
+        "condition": condition,
+        "service": expected_service,
+    }
+    # The panel entry is gone and storage is empty: nothing currently blocks.
+    assert section["panel_subentry_count"] == 0
+    assert section["blockers"] == []
+
+
+async def test_add_panel_failure_record_refuses_unbounded_text(hass: HomeAssistant) -> None:
+    from custom_components.brilliant_mqtt.add_panel_status import (
+        AddPanelFailure,
+        last_add_panel_failure,
+        record_add_panel_failure,
+    )
+
+    record_add_panel_failure(hass, "stage_failed")
+    record_add_panel_failure(hass, "connect failed for 192.0.2.10")
+
+    # A newer refusal replaces the older one even when its text cannot be exported.
+    assert last_add_panel_failure(hass) == AddPanelFailure("unknown")
+
+
+async def test_add_panel_blockers_survive_unreadable_journal(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry = _blocker_entry(hass)
+
+    async def fail_closed(_journal: ProvisioningJournal) -> None:
+        raise ProvisioningJournalError("journal_load_failed")
+
+    monkeypatch.setattr(ProvisioningJournal, "async_load", fail_closed)
+
+    section = (await async_get_config_entry_diagnostics(hass, entry))["add_panel_blockers"]
+
+    assert section["unfinished_journal"] is None
+    assert section["retained_baselines"] is None
+    assert section["blockers"] == ["journal_unreadable"]

@@ -721,6 +721,38 @@ class ServiceSample:
         return cls(match["active"], match["sub"], None if restarts is None else int(restarts))
 
 
+_SUB_STATE = re.compile(_SUB_STATE_PATTERN)
+
+
+@dataclass(frozen=True, slots=True)
+class UnsettledService:
+    """The core unit whose final sampled state refused a snapshot (#226).
+
+    Only bounded systemd vocabulary is kept, so it can be shown in diagnostics.
+    """
+
+    component: str
+    active_state: str
+    sub_state: str
+
+    def __post_init__(self) -> None:
+        if (
+            self.component not in _CORE_COMPONENT_ORDER
+            or self.active_state not in _KNOWN_ACTIVE_STATES
+            or not isinstance(self.sub_state, str)
+            or _SUB_STATE.fullmatch(self.sub_state) is None
+        ):
+            raise ValueError("invalid_unsettled_service")
+
+
+class SnapshotProbeUnsettled(PanelOpError):
+    """``snapshot_probe_failed`` because one core unit had not settled."""
+
+    def __init__(self, service: UnsettledService) -> None:
+        super().__init__("snapshot_probe_failed")
+        self.service = service
+
+
 def _crash_looping(samples: Sequence[ServiceSample]) -> bool:
     if any(sample.sub_state in _CRASH_LOOP_SUB_STATES for sample in samples):
         return True
@@ -1433,10 +1465,17 @@ async def snapshot_panel(shell: PanelShell) -> PanelSnapshot:
     # Crash evidence outranks an unsettled final state on any other unit.
     if any(_crash_looping(samples[component_id]) for component_id in _CORE_COMPONENT_ORDER):
         raise PanelOpError("service_crash_looping")
-    activities = {
-        component_id: classify_service_samples(samples[component_id])
-        for component_id in _CORE_COMPONENT_ORDER
-    }
+    activities: dict[str, ServiceActivity] = {}
+    for component_id in _CORE_COMPONENT_ORDER:
+        try:
+            activities[component_id] = classify_service_samples(samples[component_id])
+        except PanelOpError as error:
+            if str(error) != "snapshot_probe_failed":
+                raise
+            final = samples[component_id][-1]
+            raise SnapshotProbeUnsettled(
+                UnsettledService(component_id, final.active_state, final.sub_state)
+            ) from None
     states = {
         component_id: (
             enabled[component_id],

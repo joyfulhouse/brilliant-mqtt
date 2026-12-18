@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `tools/capture_slider_events.py`, a read-only helper for slider field
+  reports. It subscribes to one panel's slider topics for a bounded window, or
+  replays a timestamped `mosquitto_sub` dump or Home Assistant history export.
+  It prints a redacted event sequence with millisecond offsets, the agent
+  version, mode and windows, and checks for a single settled swipe followed by
+  the intended multi-tap with no extra bottom tap. It never publishes or stores
+  credentials (Refs #246).
+- Integration diagnostics gain an `add_panel_blockers` section that states
+  which condition blocks adding a panel again: an unfinished install journal,
+  or a retained baseline whose panel is no longer configured. It also reports
+  the last Add panel refusal with the condition it pointed to, such as an
+  existing panel entry or a `snapshot_probe_failed` refusal with the unsettled
+  unit's systemd state, plus the integration and Home Assistant versions. It
+  has no addresses or IDs. See docs/TROUBLESHOOTING.md (#226).
 - The panel agent logs a diagnostic-only `receipt_class` for each bus
   set-variables response: `changed`, `same_value`, `accepted`, `failed` or
   `unknown`. It is derived from the public schema's `modified_variables`
@@ -29,6 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   made. The Repairs message, the update entity (`failure_errno`) and
   diagnostics (`update.errno`, `update.errno_name`) carry it. The panel address
   in the operating system's message is never included (#219).
+
+### Fixed
+
+- The changed-address rollback now accepts an `armed` agent update
+  baseline that has no execution journal, such as the replacement left by
+  an interrupted newer update during a soak. It requires the same identity,
+  pin and fresh login checks as other changed-address actions. Finalize
+  still refuses `armed` baselines; roll back and finalize the restored
+  record explicitly (#353).
 
 ## [0.18.3] - 2026-12-18
 

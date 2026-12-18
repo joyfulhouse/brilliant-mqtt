@@ -1159,6 +1159,21 @@ class RetainedRollback:
         return self.state == "finalizing" and self.finalization_origin == "ownerless_unactivated"
 
     @property
+    def armed_update_address_restore_allowed(self) -> bool:
+        """An armed agent-update baseline left without journal evidence (#353).
+
+        Only explicit changed-address rollback may start from it; the caller
+        separately proves no foreign active journal, owner and pinned identity.
+        """
+        return (
+            self.state == "armed"
+            and self.record.operation is ProvisioningOperation.UPDATE
+            and self.record.phase is ProvisioningPhase.STAGED
+            and self.recovery_deployment_id is None
+            and self.finalization_origin is None
+        )
+
+    @property
     def ownerless_finalization_allowed(self) -> bool:
         return (
             self.record.operation in {ProvisioningOperation.INSTALL, ProvisioningOperation.UPGRADE}
@@ -1189,7 +1204,10 @@ class RetainedRollback:
         """Match all persisted provenance without granting use of the old login."""
         pending = self.manual_restore_record(active.panel_request.root_password)
         if active == pending:
-            return self.state in {"soak", "restore_requested", "restored"}
+            return (
+                self.state in {"soak", "restore_requested", "restored"}
+                or self.armed_update_address_restore_allowed
+            )
         return (
             self.state == "restored"
             and self.record.prior_snapshot.layout is not StoredPanelLayout.ABSENT
@@ -1650,12 +1668,13 @@ class ProvisioningJournal:
     ) -> ProvisioningRecord:
         async with self._coordinator.lock:
             retained = (await self._async_retained_load()).get(str(_uuid4(transaction_id)))
-            initial_state = "soak" if manual_action else "restore_requested"
-            if (
-                retained is None
-                or retained.state != initial_state
-                or (manual_action and (expected is None or authorize is None))
-            ):
+            if retained is None:
+                raise ProvisioningJournalError("invalid_journal_transition")
+            if manual_action:
+                admitted = retained.state == "soak" or retained.armed_update_address_restore_allowed
+            else:
+                admitted = retained.state == "restore_requested"
+            if not admitted or (manual_action and (expected is None or authorize is None)):
                 raise ProvisioningJournalError("invalid_journal_transition")
             await self._async_reload()
             if expected is not None:
