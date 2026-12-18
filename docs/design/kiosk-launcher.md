@@ -275,6 +275,13 @@ on-site repair. The helper must not be started on such an installation.
 
 The two `.service.in` files are inert review templates, not installation
 instructions. They lack an install target and grant no physical device access.
+Each carries its independent section 8 reserve from the
+[component design](component-plugins.md#8-runtime-limits-and-net-resource-qualification):
+rescue `MemoryMax=16M`, `CPUQuota=1%`, `TasksMax=8`; helper `MemoryMax=24M`,
+`CPUQuota=2%`, `TasksMax=12`; both `Nice=10`. A template test pins these values.
+Rendered limits are not enforcement: the panel's systemd and cgroup support for
+them, and whether rescue meets its deadline under maximum plugin load, remain
+hardware checks.
 One test holds a real exclusive lock in a disposable Python child and checks
 transfer after its exit. The tests otherwise simulate time, liveness, denial,
 termination, readiness and on-site indication. No system service or real

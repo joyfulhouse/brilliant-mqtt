@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same update. Home Assistant shows confirmed bytes, and the panel
   verifies the entire archive before extraction.
 
+### Changed
+
+- The inert kiosk helper and rescue unit templates now carry the design's
+  section 8 resource ceilings: rescue 16 MiB, 1% CPU, 8 tasks; helper
+  24 MiB, 2% CPU, 12 tasks; both `Nice=10`. The templates still have no
+  install section and nothing enables them. Enforcement on a panel is
+  unverified (Refs #283, #239).
+
 ### Fixed
 
 - The bus watchdog no longer counts the leftover marker of a single dead
