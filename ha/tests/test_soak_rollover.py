@@ -88,6 +88,9 @@ async def soak(run: _Run, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[list
                     return FakePanelProcess(RunResult(1, "", ""))
                 owners = await run.journal.async_retained_records()
                 assert {item.state for item in owners} == {"finalizing", "armed"}
+                if "mqtt_after_finalize" in panel.faults:
+                    # The old archive is gone before HA records its retirement.
+                    monkeypatch.setattr(manager, "_broker_available", lambda: False)
             if "'verify')" in command:
                 actions.append("verify")
                 if "replacement_verify" in panel.faults and "capture" in actions:
@@ -291,6 +294,24 @@ async def test_lost_mqtt_during_connect_backoff_preserves_rollback(
     assert (await asyncio.to_thread(run.checkpoint))["attempt"] == 1
     assert await run.journal.async_retained_records() == retained
     assert not soak and run.panel.baseline_retained and run.panel.captures == 1
+
+
+async def test_mqtt_loss_after_finalizing_requires_recovery(run: _Run, soak: list[str]) -> None:
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers import issue_registry as ir
+
+    run.panel.faults.add("mqtt_after_finalize")
+    with pytest.raises(HomeAssistantError):
+        await run.manager.async_update_agent(requested_version="0.12.0")
+    assert soak.count("finalize") == 1 and soak.count("capture") == 1
+    assert "cleanup" not in soak
+    assert run.manager.update_status["error"] == "provisioning_recovery_required"
+    # Retirement already started, so this must not read as a retryable offline panel.
+    assert ir.async_get(run.hass).async_get_issue("brilliant_mqtt", run.manager._issue_id)
+    assert run.manager.problem
+    rows = await run.journal.async_retained_records()
+    assert sorted(row.state for row in rows) == ["armed", "finalizing"]
+    assert await run.journal.async_load() is None
 
 
 @pytest.mark.parametrize("fault", ["finalize", "post_proof"])

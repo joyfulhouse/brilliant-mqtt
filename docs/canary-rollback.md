@@ -70,6 +70,8 @@ Only this operation can admit the exact pair of verified archives. HA saves
 the replacement as `armed` and the old record as `finalizing` in one retained
 journal write before removing the old archive. Transfer waits for a fresh
 check of the running process and the single remaining backup.
+A health or owner refusal after that write reports
+`provisioning_recovery_required` with a Repair, not `baseline_offline`.
 
 After an interruption, check diagnostics before retrying. Resume a pending
 named finalization as described under Rollback inventory. If only the
