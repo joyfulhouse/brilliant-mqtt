@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.4] - 2026-12-18
+
+Integration and panel agent 0.18.4 use ordinal 19. Voice stays at 0.1.1
+and the separate preview client stays at 0.1.1. Only the bridge changes on
+the panel (diagnostic receipt logging); the bus watchdog, Wi-Fi watchdog and
+other components are unchanged.
+
 ### Added
 
 - Add `tools/capture_slider_events.py`, a read-only helper for slider field
@@ -1935,7 +1942,8 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.3...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.4...HEAD
+[0.18.4]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.3...v0.18.4
 [0.18.3]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.2...v0.18.3
 [0.18.2]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.0...v0.18.1
