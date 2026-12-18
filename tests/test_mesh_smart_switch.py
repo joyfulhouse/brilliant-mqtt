@@ -352,7 +352,12 @@ async def test_paired_slider_is_diagnostic_only(binding: str, category: str) -> 
             "on": "missing",
             "dimmable": "0",
             "slider_target": category,
-            **({"external_target": None} if category == "external" else {}),
+            # "panel-id" is absent from this read and matches no host vocabulary.
+            **(
+                {"external_target": None, "external_host": "other"}
+                if category == "external"
+                else {}
+            ),
         }
         await mqtt.inject(MESH_SET_TOPIC, '{"state":"ON"}')
         assert not bus.commands
@@ -401,6 +406,7 @@ async def test_external_target_only_reports_redacted_capability(
             "dimmable": None,
             "slider_target": "external",
             "external_target": {"type": native_type, "on": capability},
+            "external_host": "this_panel",
         }
         assert "state" not in state
         assert all("private-" not in t + p for t, p, _ in mqtt.published)
@@ -446,5 +452,118 @@ async def test_external_target_requires_exact_pair_in_current_shared_read() -> N
         assert diagnostic() is None
         assert not bus.scoped_reads
         assert not bus.commands
+    finally:
+        await bridge.withdraw()
+
+
+def _external_binding(device_id: str, peripheral_id: str = "private-gang") -> BrilliantDevice:
+    binding = encode_slider_config(device_id, peripheral_id)
+    raw = SimpleNamespace(
+        name="Private", peripheral_type=72, variables={"slider_config": _var(binding, True)}
+    )
+    return normalize_peripheral("ble_mesh", f"switch_config:{MESH_PID}", raw)
+
+
+@pytest.mark.parametrize(
+    ("target_device", "target_peripheral", "host"),
+    [
+        # Real panel captures bind sliders to Hue groups on the hue_bridge device.
+        ("hue_bridge", "001788FFFE2CA482_group_83", "third_party"),
+        ("lifx", "private-bulb", "third_party"),
+        ("smartthings", "private-bulb", "third_party"),
+        ("tplink", "private-plug", "third_party"),
+        ("wemo", "private-plug", "third_party"),
+        ("brilliant_virtual_device", "private-group", "brilliant_virtual"),
+        ("configuration_virtual_device", "private-group", "brilliant_virtual"),
+        ("017ff6070123456789abcdef01234567", "gangbox_peripheral_0", "other_control"),
+        ("017FF6070123456789ABCDEF01234567", "gangbox_peripheral_0", "other_control"),
+        ("private-unknown-device", "private-gang", "other"),
+        ("017ff6070123456789abcdef0123456", "gangbox_peripheral_0", "other"),
+    ],
+)
+async def test_unmatched_external_target_reports_only_host_category(
+    target_device: str, target_peripheral: str, host: str
+) -> None:
+    load = _load(46, on=None)
+    config = _external_binding(target_device, target_peripheral)
+    # The leader's own panel is in the read, but owns no exact target.
+    own = replace(_load(46, device_id="private-panel"), peripheral_id="gangbox_peripheral_0")
+    bus, mqtt, bridge, _, _ = _mesh_bridge([load, config, own])
+    try:
+        await bridge.reconcile()
+        state = json.loads(_mesh_states(mqtt)[-1][1])
+        assert state["mesh_load"] == {
+            "type": 46,
+            "on": "missing",
+            "dimmable": None,
+            "slider_target": "external",
+            "external_target": None,
+            "external_host": host,
+        }
+        published = "".join(t + p for t, p, _ in mqtt.published)
+        assert target_device not in published
+        assert target_device.lower() not in published.lower()
+        assert target_peripheral not in published
+        assert "private-" not in published
+        assert MESH_SET_TOPIC not in mqtt.subscriptions
+        await mqtt.inject(MESH_SET_TOPIC, '{"state":"ON"}')
+        assert not bus.commands
+        assert not bus.scoped_reads
+    finally:
+        await bridge.withdraw()
+
+
+async def test_target_on_leader_panel_reports_this_panel_with_or_without_match() -> None:
+    load = _load(46, on=None)
+    config = _external_binding("private-panel", "private-gang")
+    target = replace(_load(46, device_id="private-panel", on=None), peripheral_id="private-gang")
+    sibling = replace(target, peripheral_id="private-sibling")
+    bus, mqtt, bridge, _, _ = _mesh_bridge([load, config, sibling])
+
+    def diagnostic() -> dict[str, object]:
+        value = json.loads(_mesh_states(mqtt)[-1][1])["mesh_load"]
+        assert isinstance(value, dict)
+        return {k: value[k] for k in ("external_target", "external_host")}
+
+    try:
+        await bridge.reconcile()
+        # The leader's panel was read, but its exact peripheral was absent.
+        assert diagnostic() == {"external_target": None, "external_host": "this_panel"}
+        bus.set_devices([load, config, target])
+        await bridge.poll_once(await bus.get_all())
+        assert diagnostic() == {
+            "external_target": {"type": 46, "on": "missing"},
+            "external_host": "this_panel",
+        }
+        # The panel drops out of a later read: the host is classified by shape.
+        bus.set_devices([load, config])
+        await bridge.poll_once()
+        assert diagnostic() == {"external_target": None, "external_host": "other"}
+        assert not bus.scoped_reads
+        assert not bus.commands
+    finally:
+        await bridge.withdraw()
+
+
+async def test_external_host_requires_this_monitors_own_pairing() -> None:
+    load = _load(46, on=None)
+    config = _external_binding("hue_bridge", "private-group")
+    bus, mqtt, bridge, _, _ = _mesh_bridge([load, config])
+
+    def host() -> object:
+        return json.loads(_mesh_states(mqtt)[-1][1])["mesh_load"].get("external_host")
+
+    try:
+        await bridge.reconcile()
+        assert host() == "third_party"
+        # The retained config is omitted from this read: no fresh classification.
+        other = replace(load, peripheral_id="second")
+        other_config = replace(config, peripheral_id="switch_config:second")
+        bus.set_devices([load, other, other_config])
+        await bridge.poll_once()
+        assert host() is None
+        bus.set_devices([load, config])
+        await bridge.reconcile()
+        assert host() == "third_party"
     finally:
         await bridge.withdraw()
