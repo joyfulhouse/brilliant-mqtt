@@ -105,6 +105,45 @@ def _on_capability(device: BrilliantDevice, *, external: bool = False) -> str:
     return "writable" if external and on.value in ("0", "1") else "invalid"
 
 
+# Fixed host vocabularies for the redacted #307 slider-target diagnostic. The
+# whole-home graph names partner and Brilliant virtual devices with these
+# well-known IDs (poc-findings §5); physical Controls use 32-hex IDs.
+_THIRD_PARTY_DEVICE_IDS = frozenset(
+    {
+        "bluesound",
+        "ecobee",
+        "hue_bridge",
+        "hunter_douglas",
+        "lifx",
+        "nest",
+        "ring_virtual_device",
+        "schlage",
+        "smartthings",
+        "somfy",
+        "sonos",
+        "tplink",
+        "wemo",
+    }
+)
+_BRILLIANT_VIRTUAL_DEVICE_IDS = frozenset(
+    {"brilliant_virtual_device", "configuration_virtual_device"}
+)
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _external_host(device_id: str, read_device_ids: frozenset[str]) -> str:
+    """Classify where an external slider target lives without publishing its ID."""
+    if device_id in read_device_ids:
+        return "this_panel"
+    if device_id in _THIRD_PARTY_DEVICE_IDS:
+        return "third_party"
+    if device_id in _BRILLIANT_VIRTUAL_DEVICE_IDS:
+        return "brilliant_virtual"
+    if len(device_id) == 32 and set(device_id) <= _HEX_DIGITS:
+        return "other_control"
+    return "other"
+
+
 @dataclass
 class _CommandSupersession:
     """Keep the original decoder and binding epoch for the ticket's lifetime."""
@@ -278,7 +317,10 @@ class Bridge:
 
         # peripheral_id → most recent BrilliantDevice snapshot.
         self._devices: dict[str, BrilliantDevice] = {}
-        self._mesh_external_targets: dict[tuple[str, tuple[str, str]], dict[str, object]] = {}
+        # (host category, exact-target capability or None) per monitor pairing.
+        self._mesh_external_targets: dict[
+            tuple[str, tuple[str, str]], tuple[str, dict[str, object] | None]
+        ] = {}
         # Camera permission must not inherit discovery's intentionally unpruned cache.
         self._privacy_off = False
         self._privacy_source_generation = getattr(bus, "capture_generation", 0)
@@ -1043,6 +1085,8 @@ class Bridge:
             for d in devices
             if d.device_id != _MESH_DEVICE_ID and d.capture_complete
         }
+        # Only the leader's own panel (plus the mesh) is in a shared read.
+        read_device_ids = frozenset(d.device_id for d in devices if d.device_id != _MESH_DEVICE_ID)
         for member in members:
             if not self._is_mesh_monitor(member):
                 continue
@@ -1050,11 +1094,18 @@ class Bridge:
             config = configs.get(f"switch_config:{pid}")
             slider = config.variables.get("slider_config") if config else None
             target = decode_slider_config_target(slider.value) if slider else None
-            if target is not None and (device := external.get(target)) is not None:
-                self._mesh_external_targets[pid, target] = {
+            if target is None or target[0] == _MESH_DEVICE_ID:
+                continue
+            device = external.get(target)
+            self._mesh_external_targets[pid, target] = (
+                _external_host(target[0], read_device_ids),
+                None
+                if device is None
+                else {
                     "type": device.peripheral_type,
                     "on": _on_capability(device, external=True),
-                }
+                },
+            )
 
     def _mesh_slider_fields(self, pid: str) -> dict[str, object]:
         """Classify only the exact paired config. Never expose or route to its IDs."""
@@ -1072,9 +1123,11 @@ class Bridge:
         if target is None:
             return {"slider_target": "invalid"}
         if target[0] != _MESH_DEVICE_ID:
+            host, capability = self._mesh_external_targets.get((pid, target), (None, None))
             return {
                 "slider_target": "external",
-                "external_target": self._mesh_external_targets.get((pid, target)),
+                "external_target": capability,
+                "external_host": host,
             }
         if target[1] == pid:
             return {"slider_target": "self"}
