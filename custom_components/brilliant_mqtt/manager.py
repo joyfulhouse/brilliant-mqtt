@@ -202,6 +202,34 @@ def _classify_transient_connect_failure(error: BaseException) -> str | None:
     return None
 
 
+_GAI_ERROR_NAMES: dict[int, str] = {
+    value: name
+    for name in dir(socket)
+    if name.startswith("EAI_") and isinstance(value := getattr(socket, name), int)
+}
+
+
+def _failure_errno(error: BaseException | None) -> tuple[int, str] | None:
+    """Return a failure's errno and symbolic name, never ``strerror`` (#219).
+
+    asyncio's connect messages carry the panel address, so only the number and
+    its fixed name leave this boundary. A writer refusal reports its cause.
+    """
+    if isinstance(error, PanelWriterError) and error.__cause__ is not None:
+        error = error.__cause__
+    if not isinstance(error, OSError) or type(error.errno) is not int:
+        return None
+    code = error.errno
+    if isinstance(error, socket.gaierror):
+        return code, _GAI_ERROR_NAMES.get(code, "unknown")
+    return code, errno.errorcode.get(code, "unknown")
+
+
+def _errno_suffix(error: BaseException | None) -> str:
+    failure = _failure_errno(error)
+    return "" if failure is None else f" (errno {failure[0]} {failure[1]})"
+
+
 def _connect_retry_delay(failed_attempt: int) -> float:
     """Capped exponential backoff with jitter after *failed_attempt* (1-based)."""
     ceiling = min(
@@ -810,6 +838,15 @@ class PanelManager:
             raise
         return shell
 
+    def _record_update_errno(self, error: BaseException) -> None:
+        """Keep the failing stage's errno and name in update status (#219)."""
+        failure = _failure_errno(error)
+        if failure is None:
+            self.update_status.pop("errno", None)
+            self.update_status.pop("errno_name", None)
+        else:
+            self.update_status["errno"], self.update_status["errno_name"] = failure
+
     def _set_update_connect_retry(self, state: dict[str, Any] | None) -> None:
         self.update_connect_retry = state
         self._notify()
@@ -909,8 +946,7 @@ class PanelManager:
                             if isinstance(error, asyncssh.PermissionDenied)
                             else "connect_failed"
                         )
-                        if isinstance(error, OSError) and error.errno in _TRANSIENT_CONNECT_ERRNOS:
-                            self.update_status["errno"] = error.errno
+                        self._record_update_errno(error)
                     except BaseException:
                         if shell is not None:
                             await self._async_close_shell(shell)
@@ -2276,6 +2312,7 @@ class PanelManager:
                     if failed.attempts > 1:
                         summary = f"{summary} after {failed.attempts} attempts"
                     summary = _safe_failure_summary(summary, failed.error)
+                    summary += _errno_suffix(failed.error)
                     self._escalate(summary)
                     raise self._translated_failure("update_failed", summary) from None
                 raw_shell = shell
@@ -2393,12 +2430,13 @@ class PanelManager:
             self.update_status["error"] = (
                 code if code in _SAFE_PANEL_OP_DETAILS else "update_failed"
             )
+            self._record_update_errno(err)
             context = "agent update failed during deployment"
             if isinstance(err, _SoakRetained):
                 context = "agent update blocked by retained rollback"
             elif self.update_status.get("stage") == "admission":
                 context = "agent update stopped during admission before baseline capture"
-            summary = _safe_failure_summary(context, err)
+            summary = _safe_failure_summary(context, err) + _errno_suffix(err)
             if not self._shutting_down and not isinstance(err, _SoakRetained):
                 self._escalate(summary)
             raise self._translated_failure("update_failed", summary) from None

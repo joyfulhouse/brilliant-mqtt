@@ -322,7 +322,8 @@ Authentication failures, host-key changes, key-exchange or protocol errors, and
 release-admission refusals are not retried. Panels use password-only root SSH,
 so a retried bad password could lock the panel out. When every attempt fails,
 the update reports `agent update could not connect to the panel after N
-attempts`. Check that the panel is powered and on the network, then retry. If
+attempts (errno 113 EHOSTUNREACH)`, naming the last attempt's errno. Check that
+the panel is powered and on the network, then retry. If
 MQTT shows the panel online but SSH from Home Assistant is unreachable, suspect a
 stale neighbor (ARP) entry on the Home Assistant host's route to the panel.
 Traffic from the panel toward Home Assistant usually clears it.
@@ -334,6 +335,20 @@ must fit within 5 minutes of the first SSH slot acquisition, including time
 already spent connecting, preparing the panel and uploading. HA never repeats
 admission, baseline capture or activation. See
 [canary-rollback.md](canary-rollback.md) for recovery details.
+
+To report a failed update, share these address-free fields (Refs #219):
+
+- From the Bridge update entity's attributes: `update_stage` (the stage that
+  failed, for example `connect`, `identity_probe`, `admission` or `transfer`),
+  `failure_reason` (for example `host_unreachable` or `update_failed`) and
+  `failure_errno` (for example `EHOSTUNREACH`). The release summary also ends
+  with `Last error: EHOSTUNREACH.`
+- From the integration diagnostics, the panel's `update` object: `stage`,
+  `attempt`, `error`, `errno` (for example `113`) and `errno_name`.
+
+The errno is reported for any OS-level failure, including ones that are not
+retried, such as `EACCES`. The operating system's message is never exported,
+because it can contain the panel address.
 
 ### Commands from HA don't drive the load
 
