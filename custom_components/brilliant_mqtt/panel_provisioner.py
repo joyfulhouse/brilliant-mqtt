@@ -173,6 +173,21 @@ def _probe_failure_reason(error: PanelOpError, secrets: tuple[str, ...]) -> str:
         text = "check_restored failed: " + (kind or code)
     elif code == "baseline_candidate_present":
         text = "candidate release directory present"
+    elif code == "snapshot_probe_failed":
+        # #214: name the refusing branch (exit 41/45/46, a traceback, a transport
+        # failure, or an unsettled unit) instead of the bare code. Still a refusal.
+        if isinstance(error, SnapshotProbeUnsettled):
+            service = error.service
+            detail = f"{service.component} {service.active_state}/{service.sub_state}"
+        elif error.exit_status is None:
+            detail = "no exit status"
+            if error.transport_error is not None:
+                detail += f" ({error.transport_error})"
+        else:
+            detail = f"exit {error.exit_status}"
+            if stderr.strip():
+                detail += f": {_proof_reason(stderr)}"
+        text = f"panel proof failed: {code}: {detail}"
     elif code == "baseline_read_failed":
         status = "unknown" if error.exit_status is None else str(error.exit_status)
         detail = _proof_reason(stderr) if stderr.strip() else "no stderr"

@@ -109,6 +109,9 @@ class PanelOpError(RuntimeError):
     stderr: str
     # Set by a shell guard (not a command) whose code must reach the operator.
     authoritative: bool = False
+    # A fixed, secret-free name for the transport or guard error that replaced a
+    # command's exit status (``_provisioning_run``), for diagnostics only.
+    transport_error: str | None = None
 
     def __init__(
         self,
@@ -981,6 +984,7 @@ async def _provisioning_run(
 ) -> RunResult:
     """Run a fixed provisioning command without retaining transport details."""
     failed = False
+    transport_error: str | None = None
     result: RunResult | None = None
     try:
         if error_code.startswith(("baseline_", "rollback_")):
@@ -1016,15 +1020,35 @@ async def _provisioning_run(
         if error.authoritative:
             raise
         failed = True
-    except Exception:
+        transport_error = _transport_error_name(error)
+    except Exception as error:
         failed = True
+        transport_error = _transport_error_name(error)
     if failed or result is None or result.exit_status != 0:
         exit_status = None if result is None else result.exit_status
         stderr = "" if result is None else result.stderr
         command = "<redacted>"
         result = None
-        raise PanelOpError(error_code, exit_status=exit_status, stderr=stderr)
+        refusal = PanelOpError(error_code, exit_status=exit_status, stderr=stderr)
+        refusal.transport_error = transport_error
+        raise refusal
     return result
+
+
+# Fixed writer-fence codes safe to show verbatim. Any other error is named only
+# by its class, since an exception message is arbitrary text.
+_KNOWN_TRANSPORT_CODES = frozenset({"panel_writer_unsettled", "concurrent_panel_writer"})
+_TRANSPORT_CLASS_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+
+
+def _transport_error_name(error: Exception) -> str:
+    """Name a transport or guard error by an allowlisted code or its class, never a message."""
+    if isinstance(error, PanelWriterError | PanelOpError):
+        code = str(error).split(":", 1)[0]
+        if code in _KNOWN_TRANSPORT_CODES:
+            return code
+    name = type(error).__name__
+    return name if _TRANSPORT_CLASS_NAME.fullmatch(name) else "unknown"
 
 
 async def _provisioning_put_dir(
