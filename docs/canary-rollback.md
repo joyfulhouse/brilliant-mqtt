@@ -500,6 +500,18 @@ baseline** then asks separately for permission to verify and discard that
 transaction's capture. If verification fails, the baseline stays armed.
 Resolve the reported error and retry **Add Brilliant panel**.
 
+A `snapshot_probe_failed` refusal names the read-only probe branch that refused:
+
+| Detail | Meaning |
+|---|---|
+| `exit 41` | `/var/brilliant-mqtt/current` exists but is not a symlink. |
+| `exit 45` | A `systemctl is-enabled` or `systemctl show` reading for `brilliant-mqtt`, `brilliant-wifi-watchdog` or `brilliant-bus-watchdog` was unexpected or malformed, the probe passed its 40 s deadline, or a timing failure followed a changing reading. |
+| `exit 46` | A `systemctl` call took longer than 3 s, or two samples were more than 4 s apart. |
+| `exit <other>: ...` | The probe interpreter failed; the redacted error follows. |
+| `no exit status (<name>)` | No exit status came back. `<name>` is the error, for example `panel_writer_unsettled` (the panel writer lock was busy or its generation did not match), `TimeoutError`, or another SSH transport error. |
+| `exit -1` | The command was interrupted before it finished. |
+| `<unit> <ActiveState>/<SubState>` | That unit was still starting or stopping at the end of the sampling window. |
+
 If Add Brilliant panel is interrupted after activation but before Home Assistant
 created the panel entry, the execution journal stays at an onboarding phase such
 as `pending_config_commit` with an `armed` baseline. Automatic recovery rolls it

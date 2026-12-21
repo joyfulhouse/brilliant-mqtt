@@ -6693,8 +6693,10 @@ async def test_v0122_persisted_armed_baseline_can_be_discarded_then_panel_readde
             assert refused["errors"] == {"base": "unactivated_baseline_not_proven"}
             placeholders = refused["description_placeholders"]
             assert isinstance(placeholders, Mapping)
+            # #214: a snapshot probe refusal names its branch; here, no exit status.
+            detail = ": no exit status" if probe_error == "snapshot_probe_failed" else ""
             assert placeholders["storage_detail"] == (
-                f" Verification reported: panel proof failed: {probe_error}"
+                f" Verification reported: panel proof failed: {probe_error}{detail}"
             )
             assert fresh_password not in repr(refused)
             assert await ProvisioningJournal(hass).async_retained_records() == (retained,)

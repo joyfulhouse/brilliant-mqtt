@@ -3490,6 +3490,74 @@ def test_unactivated_probe_reasons_name_each_stage_without_secrets() -> None:
     assert _probe_failure_reason(present, ()) == "candidate release directory present"
 
 
+@pytest.mark.parametrize(
+    ("raised", "expected"),
+    [
+        (lambda: panel_provisioner_writer_error(), "panel_writer_unsettled"),
+        (lambda: TimeoutError("SECRET host 10.0.0.9"), "TimeoutError"),
+        (lambda: panel_ops.PanelOpError("shell_closed: SECRET detail"), "shell_closed"),
+    ],
+)
+async def test_snapshot_probe_keeps_a_secret_free_transport_error_name(
+    raised: Callable[[], Exception], expected: str
+) -> None:
+    """#214: a transport or guard failure must stay distinguishable from an exit."""
+
+    class RaisingShell:
+        async def run(self, command: str) -> RunResult:
+            raise raised()
+
+    with pytest.raises(panel_ops.PanelOpError) as caught:
+        await panel_ops.snapshot_panel(cast(PanelShell, RaisingShell()))
+    assert str(caught.value) == "snapshot_probe_failed"
+    assert caught.value.exit_status is None
+    assert caught.value.transport_error == expected
+
+
+def panel_provisioner_writer_error() -> Exception:
+    from custom_components.brilliant_mqtt.mutation_fence import PanelWriterError
+
+    return PanelWriterError("panel_writer_unsettled")
+
+
+def test_unactivated_snapshot_probe_reason_names_the_failing_branch() -> None:
+    """#214: a bare ``snapshot_probe_failed`` hid which probe branch refused."""
+    from custom_components.brilliant_mqtt.panel_provisioner import _probe_failure_reason
+
+    password = "SECRET-root-password"
+    timing = panel_ops.PanelOpError(
+        "snapshot_probe_failed", exit_status=panel_ops.SNAPSHOT_TIMING_EXIT
+    )
+    assert _probe_failure_reason(timing, (password,)) == (
+        f"panel proof failed: snapshot_probe_failed: exit {panel_ops.SNAPSHOT_TIMING_EXIT}"
+    )
+
+    traceback = panel_ops.PanelOpError(
+        "snapshot_probe_failed", exit_status=1, stderr=f"OSError: {password}"
+    )
+    reason = _probe_failure_reason(traceback, (password,))
+    assert reason.startswith("panel proof failed: snapshot_probe_failed: exit 1: OSError")
+    assert password not in reason
+
+    transport = panel_ops.PanelOpError("snapshot_probe_failed")
+    assert _probe_failure_reason(transport, ()) == (
+        "panel proof failed: snapshot_probe_failed: no exit status"
+    )
+
+    guard = panel_ops.PanelOpError("snapshot_probe_failed")
+    guard.transport_error = "panel_writer_unsettled"
+    assert _probe_failure_reason(guard, ()) == (
+        "panel proof failed: snapshot_probe_failed: no exit status (panel_writer_unsettled)"
+    )
+
+    unsettled = panel_ops.SnapshotProbeUnsettled(
+        panel_ops.UnsettledService(COMPONENT_BRIDGE, "activating", "start")
+    )
+    assert _probe_failure_reason(unsettled, ()) == (
+        f"panel proof failed: snapshot_probe_failed: {COMPONENT_BRIDGE} activating/start"
+    )
+
+
 async def test_discard_logs_panel_command_failure_without_secrets(
     hass: HomeAssistant,
     monkeypatch: pytest.MonkeyPatch,
