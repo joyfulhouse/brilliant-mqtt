@@ -508,14 +508,13 @@ calls, then reads the agent's environment, version and unit files:
 | Detail | Meaning |
 |---|---|
 | `exit 41` | `/var/brilliant-mqtt/current` exists but is not a symlink. |
-| `exit 45` | An unexpected `is-enabled` value or a malformed `show` reading, or the probe passed its 40 s deadline. A timing failure (see `exit 46`) also reports 45 once any sample read something other than `active/running` or `inactive/dead`, or an unknown restart counter. |
+| `exit 45` | An unexpected `is-enabled` value, a `systemctl show` call that exited non-zero or printed a malformed reading, or the probe passed its 40 s deadline. A timing failure (see `exit 46`) also reports 45 once any unit read something other than `active/running` or `inactive/dead`, an unknown restart counter, or a reading different from its first one (for example a restart count going from 0 to 1, or `inactive/dead` changing to `active/running`). |
 | `exit 46` | A timing failure with every reading steady: one `systemctl` call took longer than 3 s, or more than 4 s passed from the start of one sample call to the end of the next (two calls of about 1.8 s each plus the 0.5 s pause are enough). |
 | `exit 42` / `exit 43` / `exit 44` | A file probe refused: the file is not a regular file or is too large (42), it ended early (43), or it grew while being read (44). These can have no error text. |
 | `exit <other>: ...` | The probe interpreter failed; the redacted error follows. |
-| `no exit status (<name>)` | No exit status came back. `panel_writer_unsettled` means the panel-side writer fence could not admit the command: its lock was busy, its generation did not match, or opening the command channel or reading the generation failed. `concurrent_panel_writer` means another writer started on the same session. Any other error is named only by its class, for example `TimeoutError`. |
+| `no exit status (<name>)` | No exit status came back. `panel_writer_unsettled` means the panel-side writer fence could not admit the command, for example because its lock was busy, its generation did not match, the command channel could not be opened, the generation could not be read, or the child command could not be started. `concurrent_panel_writer` means another writer started on the same session. Any other error is named only by its class, for example `TimeoutError`. |
 | `exit -1` | The command was interrupted before it finished. |
 | `<component> <ActiveState>/<SubState>` | That unit (`bridge`, `wifi_watchdog` or `bus_watchdog`) was still starting, stopping or `unknown` at the end of the sampling window. |
-| `<unit> <ActiveState>/<SubState>` | That unit was still starting or stopping at the end of the sampling window. |
 
 If Add Brilliant panel is interrupted after activation but before Home Assistant
 created the panel entry, the execution journal stays at an onboarding phase such
