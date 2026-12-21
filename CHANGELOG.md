@@ -14,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the panel probe's exit status (41, 45, 46 or a traceback), `no exit status`
   plus the error name for an SSH transport failure, timeout or busy panel
   writer lock (for example `panel_writer_unsettled`), or the unsettled unit and
-  its state. The error name is a fixed code or class name, never a message.
+  its state. The error name is an allowlisted writer code or the exception's
+  class name, never its message. `docs/canary-rollback.md` explains each
+  detail.
   Before, only the bare code was shown, so the cause couldn't be told apart
   (#214). The refusal itself is unchanged and the baseline is still kept.
 - The release build now verifies the downloaded Python 3.11 interpreter

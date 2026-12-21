@@ -3495,7 +3495,11 @@ def test_unactivated_probe_reasons_name_each_stage_without_secrets() -> None:
     [
         (lambda: panel_provisioner_writer_error(), "panel_writer_unsettled"),
         (lambda: TimeoutError("SECRET host 10.0.0.9"), "TimeoutError"),
-        (lambda: panel_ops.PanelOpError("shell_closed: SECRET detail"), "shell_closed"),
+        (lambda: panel_ops.PanelOpError("shell_closed: SECRET detail"), "PanelOpError"),
+        # Identifier-shaped messages must not pass through as a code.
+        (lambda: panel_provisioner_writer_error("SecretValue01"), "PanelWriterError"),
+        (lambda: panel_ops.PanelOpError("PrivateLabel.local: guard failed"), "PanelOpError"),
+        (lambda: OSError("SecretValue01"), "OSError"),
     ],
 )
 async def test_snapshot_probe_keeps_a_secret_free_transport_error_name(
@@ -3514,10 +3518,10 @@ async def test_snapshot_probe_keeps_a_secret_free_transport_error_name(
     assert caught.value.transport_error == expected
 
 
-def panel_provisioner_writer_error() -> Exception:
+def panel_provisioner_writer_error(code: str = "panel_writer_unsettled") -> Exception:
     from custom_components.brilliant_mqtt.mutation_fence import PanelWriterError
 
-    return PanelWriterError("panel_writer_unsettled")
+    return PanelWriterError(code)
 
 
 def test_unactivated_snapshot_probe_reason_names_the_failing_branch() -> None:

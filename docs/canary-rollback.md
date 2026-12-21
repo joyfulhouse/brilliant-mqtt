@@ -500,16 +500,21 @@ baseline** then asks separately for permission to verify and discard that
 transaction's capture. If verification fails, the baseline stays armed.
 Resolve the reported error and retry **Add Brilliant panel**.
 
-A `snapshot_probe_failed` refusal names the read-only probe branch that refused:
+A `snapshot_probe_failed` refusal names the read-only probe branch that refused.
+The probe samples `brilliant-mqtt`, `brilliant-wifi-watchdog` and
+`brilliant-bus-watchdog` with `systemctl is-enabled` and batched `systemctl show`
+calls, then reads the agent's environment, version and unit files:
 
 | Detail | Meaning |
 |---|---|
 | `exit 41` | `/var/brilliant-mqtt/current` exists but is not a symlink. |
-| `exit 45` | A `systemctl is-enabled` or `systemctl show` reading for `brilliant-mqtt`, `brilliant-wifi-watchdog` or `brilliant-bus-watchdog` was unexpected or malformed, the probe passed its 40 s deadline, or a timing failure followed a changing reading. |
-| `exit 46` | A `systemctl` call took longer than 3 s, or two samples were more than 4 s apart. |
+| `exit 45` | An unexpected `is-enabled` value or a malformed `show` reading, or the probe passed its 40 s deadline. A timing failure (see `exit 46`) also reports 45 once any sample read something other than `active/running` or `inactive/dead`, or an unknown restart counter. |
+| `exit 46` | A timing failure with every reading steady: one `systemctl` call took longer than 3 s, or more than 4 s passed from the start of one sample call to the end of the next (two calls of about 1.8 s each plus the 0.5 s pause are enough). |
+| `exit 42` / `exit 43` / `exit 44` | A file probe refused: the file is not a regular file or is too large (42), it ended early (43), or it grew while being read (44). These can have no error text. |
 | `exit <other>: ...` | The probe interpreter failed; the redacted error follows. |
-| `no exit status (<name>)` | No exit status came back. `<name>` is the error, for example `panel_writer_unsettled` (the panel writer lock was busy or its generation did not match), `TimeoutError`, or another SSH transport error. |
+| `no exit status (<name>)` | No exit status came back. `panel_writer_unsettled` means the panel-side writer fence could not admit the command: its lock was busy, its generation did not match, or opening the command channel or reading the generation failed. `concurrent_panel_writer` means another writer started on the same session. Any other error is named only by its class, for example `TimeoutError`. |
 | `exit -1` | The command was interrupted before it finished. |
+| `<component> <ActiveState>/<SubState>` | That unit (`bridge`, `wifi_watchdog` or `bus_watchdog`) was still starting, stopping or `unknown` at the end of the sampling window. |
 | `<unit> <ActiveState>/<SubState>` | That unit was still starting or stopping at the end of the sampling window. |
 
 If Add Brilliant panel is interrupted after activation but before Home Assistant
