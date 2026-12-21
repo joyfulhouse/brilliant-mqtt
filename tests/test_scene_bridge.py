@@ -45,6 +45,10 @@ _PANEL = "office"
 _DEVICE_ID = "panel-device-id"
 _SCENE_PREFIX = "execution_state:scene_execution_handler:scene:"
 _NOW_MS = 1_700_000_010_000
+# Upper bound for awaits that only guard against a hang (an event that is
+# set promptly, or a shutdown that must not block on hung work). It is not a
+# latency assertion: a sub-second bound here flaked on loaded CI hosts.
+_HANG_GUARD_SECONDS = 5.0
 
 
 class _OpaqueReceipt(str):
@@ -957,15 +961,15 @@ async def test_hung_write_does_not_block_timeout_or_shutdown(tmp_path: Path) -> 
 
     await asyncio.wait_for(
         mqtt.inject(scene_command_topic(_PANEL), _command(command_id, "scene", "all_off")),
-        timeout=0.1,
+        timeout=_HANG_GUARD_SECONDS,
     )
-    await asyncio.wait_for(bus.write_started.wait(), timeout=0.1)
+    await asyncio.wait_for(bus.write_started.wait(), timeout=_HANG_GUARD_SECONDS)
     await clock.advance_ms(15_000)
     await _wait_for_publish(mqtt, scene_result_topic(command_id))
 
     result = _payload(_published(mqtt, scene_result_topic(command_id))[-1])
     assert result["error"] == "timeout"
-    await asyncio.wait_for(bridge.async_shutdown(), timeout=0.1)
+    await asyncio.wait_for(bridge.async_shutdown(), timeout=_HANG_GUARD_SECONDS)
     assert bus.write_cancelled.is_set()
 
 
@@ -2120,9 +2124,9 @@ async def test_hung_event_publish_is_cancelled_before_shutdown_returns(tmp_path:
     bridge = SceneBridge(bus, mqtt, _PANEL, tmp_path / "state.json", FakeClockMs(_NOW_MS))
     await bridge.async_start()
 
-    await asyncio.wait_for(bus.emit(_execution("all_off", 500)), timeout=0.1)
-    await asyncio.wait_for(mqtt.publish_started.wait(), timeout=0.1)
-    await asyncio.wait_for(bridge.async_shutdown(), timeout=0.1)
+    await asyncio.wait_for(bus.emit(_execution("all_off", 500)), timeout=_HANG_GUARD_SECONDS)
+    await asyncio.wait_for(mqtt.publish_started.wait(), timeout=_HANG_GUARD_SECONDS)
+    await asyncio.wait_for(bridge.async_shutdown(), timeout=_HANG_GUARD_SECONDS)
 
     assert mqtt.publish_cancelled.is_set()
     assert _published(mqtt, scene_event_topic(_PANEL)) == []
@@ -2455,9 +2459,9 @@ async def test_shutdown_abandons_write_that_delays_cancellation(tmp_path: Path) 
         scene_command_topic(_PANEL),
         _command("22222222-2222-4222-8222-222222222222", "scene", "all_off"),
     )
-    await asyncio.wait_for(bus.started.wait(), timeout=0.1)
+    await asyncio.wait_for(bus.started.wait(), timeout=_HANG_GUARD_SECONDS)
 
-    await asyncio.wait_for(bridge.async_shutdown(), timeout=0.1)
+    await asyncio.wait_for(bridge.async_shutdown(), timeout=_HANG_GUARD_SECONDS)
     bus.release.set()
     await asyncio.sleep(0)
 
@@ -2852,7 +2856,7 @@ async def test_cancel_after_subscribe_return_always_releases_acquired_topic(
     )
     bridge = SceneBridge(bus, mqtt, _PANEL, tmp_path / "state.json", FakeClockMs(_NOW_MS))
     start_task = asyncio.create_task(bridge.async_start())
-    await asyncio.wait_for(mqtt.subscribed.wait(), timeout=0.1)
+    await asyncio.wait_for(mqtt.subscribed.wait(), timeout=_HANG_GUARD_SECONDS)
     await bridge._lock.acquire()
     mqtt.return_gate.set()
     await asyncio.sleep(0)
@@ -2861,7 +2865,7 @@ async def test_cancel_after_subscribe_return_always_releases_acquired_topic(
     await asyncio.sleep(0)
     bridge._lock.release()
 
-    await asyncio.wait_for(shutdown_task, timeout=0.2)
+    await asyncio.wait_for(shutdown_task, timeout=_HANG_GUARD_SECONDS)
     await asyncio.gather(start_task, return_exceptions=True)
 
     assert mqtt.subscriptions == []
