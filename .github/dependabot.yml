@@ -1,0 +1,67 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      agent-minor-patch:
+        update-types: ["minor", "patch"]
+      agent-security:
+        applies-to: "security-updates"
+        patterns: ["*"]
+    # aiomqtt and paho-mqtt are vendored to the panel.
+    # Version updates only; security updates still apply.
+    ignore:
+      - dependency-name: "aiomqtt"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "paho-mqtt"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      # Test-only pin that must match the panel firmware, so never bump it.
+      - dependency-name: "cryptography"
+
+  - package-ecosystem: "uv"
+    directory: "/ha"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      ha-minor-patch:
+        update-types: ["minor", "patch"]
+      ha-security:
+        applies-to: "security-updates"
+        patterns: ["*"]
+    # These pins reproduce the minimum supported HA release and the panel transport.
+    # Version updates only; security updates still apply.
+    ignore:
+      - dependency-name: "pytest-homeassistant-custom-component"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "asyncssh"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "aiomqtt"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "paho-mqtt"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+
+  - package-ecosystem: "docker"
+    directory: "/deploy/kiosk-renderer"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      docker:
+        patterns: ["*"]
