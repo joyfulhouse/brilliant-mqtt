@@ -40,6 +40,10 @@ line-length = 100
 # src/tests, so this exclude only affects ruff.)
 extend-exclude = ["custom_components", "ha", "deploy/voice"]
 
+[tool.ruff.format]
+# Ruff 0.17 also formats code blocks in Markdown. The docs keep their hand-aligned examples.
+exclude = ["*.md"]
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
