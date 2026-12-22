@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -93,11 +94,10 @@ class Lab:
         if self.tamper != "unsealed":
             fcntl.fcntl(self.surface, _ADD_SEALS, 7)
         if self.tamper in Binding.__dataclass_fields__:
-            binding = (
-                replace(binding, generation=2)
-                if self.tamper == "generation"
-                else Binding(**(vars(binding) | {self.tamper: "different"}))
-            )
+            change: dict[str, Any] = {
+                self.tamper: 2 if self.tamper == "generation" else "different"
+            }
+            binding = replace(binding, **change)
         self.consumer = self.receiver.dup()
         self.receiver.close()
         stream = Stream(binding, self.consumer, lambda: self.live, self.start)
