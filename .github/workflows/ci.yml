@@ -65,8 +65,16 @@ jobs:
           sed -E 's/"pytest-homeassistant-custom-component==[^"]+"/"'"$HA_HARNESS"'"/' \
             ha/pyproject.toml > "$project/pyproject.toml"
           grep -q "\"$HA_HARNESS\"" "$project/pyproject.toml"
-          uv sync --project "$project"
-          uv run --project "$project" python -c \
+          uv venv --python 3.14 "$project/.venv"
+          # Install under this HA release's own constraints, as HA does. A free
+          # resolve picks up releases HA has not adopted: habluetooth 10 dropped
+          # util.recover_adapter, which this harness's Bluetooth fixtures patch.
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://raw.githubusercontent.com/home-assistant/core/$HA_VERSION/homeassistant/package_constraints.txt" \
+            --output "$project/constraints.txt"
+          VIRTUAL_ENV="$project/.venv" uv pip install \
+            --group "$project/pyproject.toml:dev" --constraints "$project/constraints.txt"
+          uv run --no-sync --project "$project" python -c \
             "import sys; from homeassistant.const import __version__ as v; sys.exit(v != '$HA_VERSION' and f'got HA {v}')"
           echo "HA_PROJECT=$project" >> "$GITHUB_ENV"
-      - run: uv run --project "$HA_PROJECT" pytest -c ha/pyproject.toml ha/tests
+      - run: uv run --no-sync --project "$HA_PROJECT" pytest -c ha/pyproject.toml ha/tests
