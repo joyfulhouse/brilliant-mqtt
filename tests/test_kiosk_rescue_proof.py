@@ -7,6 +7,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -39,7 +40,8 @@ def test_rechecksummed_worker_journal_cannot_replace_accepted_intent(
     elif field == "generation":
         record = replace(record, generation=record.generation + 5)
     else:
-        stock = replace(BASELINE, **(vars(BASELINE) | {field: "substitution"}))
+        change: dict[str, Any] = {field: "substitution"}
+        stock = replace(BASELINE, **change)
         record = replace(record, baseline=stock)
     lab.worker.save(record)
     rescue = Rescue(lab.rig.root, lab.runtime, lab.guard)
