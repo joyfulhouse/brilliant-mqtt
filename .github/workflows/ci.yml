@@ -9,7 +9,7 @@ jobs:
     # The on-panel agent (repo root) — Python 3.10 ONLY (panel-locked runtime).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
       - run: uv python install 3.10
       - run: uv sync
@@ -33,7 +33,7 @@ jobs:
     # top-level package and `tests` resolves to ha/tests.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
       - run: uv python install 3.14
       - run: uv sync --project ha
@@ -55,7 +55,7 @@ jobs:
       HA_HARNESS: pytest-homeassistant-custom-component==0.13.375 # pins HA core 2026.10.4
       HA_VERSION: 2026.10.4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
       - run: uv python install 3.14
       - name: Resolve the HA ${{ env.HA_VERSION }} harness in a throwaway project
