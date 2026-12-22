@@ -14,7 +14,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "cryptography==38.0.1", # matches the pinned panel firmware for PKCS#12 contract tests
+    "cryptography==50.0.0", # matches the pinned panel firmware for PKCS#12 contract tests
     "pytest>=8",
     "pytest-asyncio>=0.24",
     "ruff>=0.6",
