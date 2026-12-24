@@ -637,6 +637,60 @@ class TestVirtualSliderController:
         ]
         await ctrl2.shutdown()
 
+    async def test_failed_scene_seed_does_not_replay_an_old_tap(self, tmp_path: Path) -> None:
+        def executed(timestamp_ms: int) -> BrilliantDevice:
+            scene = Variable("last_executed_scene_id", "scene-1tap", timestamp_ms=timestamp_ms)
+            return BrilliantDevice(
+                device_id=PANEL_DEV_ID,
+                peripheral_id="execution_peripheral",
+                name="Execution",
+                kind=DeviceKind.UNKNOWN,
+                variables={"last_executed_scene_id": scene},
+            )
+
+        class SilentSeedBus(_ConfigurableFakeBus):
+            async def get_peripheral(
+                self, device_id: str, peripheral_id: str
+            ) -> BrilliantDevice | None:
+                if peripheral_id == "execution_peripheral":
+                    raise TimeoutError
+                return await super().get_peripheral(device_id, peripheral_id)
+
+        mqtt = FakeMqtt()
+        sleeper = FakeSleeper()
+        ctrl = VirtualSliderController(
+            bus=SilentSeedBus([executed(500)]),
+            mqtt=mqtt,
+            panel="living_room",
+            own_device_id=PANEL_DEV_ID,
+            specs=[
+                VirtualSliderSpec.for_ble_switch(
+                    slider_id="half_bath",
+                    name="Half Bath",
+                    switch_id="018691f172bc00060153fd53c15b8c3d",
+                    load_peripheral_id="018691f172bc00060153fd53c15b8c3d",
+                    scene_single_tap="scene-1tap",
+                    tap_window_s=0.05,
+                    settle_window_s=0.05,
+                )
+            ],
+            host_factory=lambda vspec, cb: FakeVirtualPeripheralHost(vspec, cb),
+            state_path=tmp_path / "sliders.json",
+            clock=FakeClock(),
+            sleep=sleeper,
+        )
+        await ctrl.start()
+        mqtt.published.clear()
+
+        await ctrl.on_bus_device_change(executed(500))
+        await sleeper.release_all()
+        assert [p for p in mqtt.published if p[0].endswith("/event")] == []
+
+        await ctrl.on_bus_device_change(executed(1000))
+        await sleeper.release_all()
+        assert len([p for p in mqtt.published if p[0].endswith("/event")]) == 1
+        await ctrl.shutdown()
+
     async def test_startup_seeds_scene_timestamp_and_classifies_multi_tap_and_swipes(
         self, tmp_path: Path
     ) -> None:

@@ -27,7 +27,7 @@ panel.
   works. The scene bridge is off by default.
 - **Agent:** a message bus read that never ends, even after the agent has given
   up on it, no longer blocks the agent while it still shows as online. The agent
-  goes offline after about a minute and reconnects. If the old read still does not
+  usually goes offline within a minute and reconnects. If the old read still does not
   end, the agent's process restarts. It does not send the same read again while
   the old one is open.
 

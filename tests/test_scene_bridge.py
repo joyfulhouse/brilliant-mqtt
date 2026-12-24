@@ -3745,18 +3745,25 @@ async def test_old_epoch_persist_cannot_change_current_durability_or_trust(
         await bridge.async_shutdown()
 
 
+@pytest.mark.parametrize("retry_error", [None, "read", "snapshot"])
 @pytest.mark.parametrize("silent", ["scene_configuration", "mode_configuration"])
 async def test_catalog_timeout_does_not_stop_the_start_and_is_retried(
-    tmp_path: Path, silent: str
+    tmp_path: Path, silent: str, retry_error: str | None
 ) -> None:
     class SilentCatalogBus(FakeBus):
         silent: str | None = None
+        broken: str | None = None
+
+        async def get_all(self) -> list[BrilliantDevice]:
+            if self.broken == "snapshot":
+                raise ConnectionError
+            return await super().get_all()
 
         async def get_peripheral(
             self, device_id: str, peripheral_id: str
         ) -> BrilliantDevice | None:
             if peripheral_id == self.silent:
-                raise TimeoutError
+                raise ConnectionError if self.broken == "read" else TimeoutError
             return await super().get_peripheral(device_id, peripheral_id)
 
     bus = SilentCatalogBus(
@@ -3770,9 +3777,10 @@ async def test_catalog_timeout_does_not_stop_the_start_and_is_retried(
 
     await bridge.async_start()
     assert _published(mqtt, topic) == []
-    await clock.advance_ms(30_000)  # still silent
+    bus.broken = retry_error
+    await clock.advance_ms(30_000)  # still failing, not always with a timeout
     assert _published(mqtt, topic) == []
-    bus.silent = None
+    bus.silent = bus.broken = None
     await clock.advance_ms(30_000)
     assert len(_published(mqtt, topic)) == 1
     await clock.advance_ms(60_000)  # healthy again: no further reads

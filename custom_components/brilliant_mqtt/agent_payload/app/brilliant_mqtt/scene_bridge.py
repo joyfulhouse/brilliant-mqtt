@@ -688,14 +688,16 @@ class SceneBridge:
 
     async def _async_retry_catalogs(self, epoch: int) -> None:
         """Read the catalogs again after a timeout; nothing else would until a reconnect."""
-        while self._catalog_timed_out:
+        while True:
             await self._sleep(_CATALOG_RETRY_SECONDS)
             if epoch != self._epoch or self._stopping:
                 return
             try:
                 await self.async_reconcile()
-            except (TimeoutError, asyncio.TimeoutError):
-                logger.warning("scene catalog retry timed out")
+            except Exception as error:
+                logger.warning("scene catalog retry failed: %s", type(error).__name__)
+            if self._scene_catalog_healthy and self._mode_catalog_healthy:
+                return
 
     async def _async_read_catalogs(
         self,
