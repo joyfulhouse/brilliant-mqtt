@@ -485,6 +485,14 @@ class Bridge:
             self._mesh_feedback_tasks[task] = None
             task.add_done_callback(lambda completed: self._mesh_feedback_tasks.pop(completed, None))
 
+    def repair_mesh_availability(self) -> None:
+        """Repeat ``online`` after someone put ``offline`` on the mesh topic (#390).
+
+        Does nothing while this bridge itself considers the mesh unusable, so
+        the echo of its own ``offline`` stays in force.
+        """
+        self._decide_mesh_availability(refresh=True)
+
     def _revoke_mesh_read(self, evidence: MeshInventory) -> None:
         self._mesh_external_targets.clear()
         self._mesh_disabled = True

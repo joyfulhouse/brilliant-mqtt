@@ -39,7 +39,7 @@ from brilliant_mqtt.bus import (
 from brilliant_mqtt.config import Settings
 from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.diagnostics import ResponseDiagnostics, SessionRebuildReason
-from brilliant_mqtt.discovery import meta_topic
+from brilliant_mqtt.discovery import availability_topic, meta_topic
 from brilliant_mqtt.heartbeat import MAX_SESSION_RETRY_BACKOFF_S, write_heartbeat, write_phase
 from brilliant_mqtt.mesh_leader import MeshLeader
 from brilliant_mqtt.motion_derive import MotionDeriver
@@ -345,6 +345,8 @@ async def _run_session(
                 settings.mesh_heartbeat_seconds,
                 on_acquire=_on_mesh_acquire,
                 on_lose=_on_mesh_lose,
+                availability_topic=availability_topic("mesh"),
+                on_offline=mesh_bridge_instance.repair_mesh_availability,
             )
 
         scene_bridge = (

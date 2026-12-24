@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Agent:** mesh lights no longer stay unavailable for minutes after a panel with
+  a poor connection briefly took them over and left `offline` behind. The panel in
+  charge now corrects that at once. Before, it waited for its next resync, which
+  is every 5 minutes by default and up to `resync_seconds` (#390).
+
 ## [0.18.7] - 2026-12-24
 
 Integration and panel agent 0.18.7 use ordinal 22. Voice stays at 0.1.1

@@ -18,6 +18,11 @@ are lost during a takeover window of up to 3 x heartbeat; a cold-starting
 standby honors a dead leader's retained ghost claim for one stale window; and
 the claim carries no MQTT LWT — the panel's single MQTT Will is already used
 by its own availability topic.
+
+A panel that cannot hear the leader's heartbeats elects itself. If its session
+then dies, it can leave a retained ``offline`` on the shared availability topic
+that the healthy leader never published. The leader therefore also watches that
+topic and corrects it at once instead of at its next resync (#390).
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 
-from brilliant_mqtt.protocols import MqttClient
+from brilliant_mqtt.protocols import CommandSubscribeError, MqttClient
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +67,8 @@ class MeshLeader:
         on_lose: Callable[[], Awaitable[None]],
         clock: Callable[[], float] = time.monotonic,
         claim_topic: str = MESH_LEADER_TOPIC,
+        availability_topic: str | None = None,
+        on_offline: Callable[[], None] | None = None,
     ) -> None:
         self._mqtt = mqtt
         self._panel = panel
@@ -71,6 +78,8 @@ class MeshLeader:
         self._on_lose = on_lose
         self._clock = clock
         self._claim_topic = claim_topic
+        self._availability_topic = availability_topic
+        self._on_offline = on_offline
 
         self._is_leader = False
         # Set while a claim awaits its confirmation heartbeat (PENDING state).
@@ -98,13 +107,26 @@ class MeshLeader:
         # delivers on subscribe cannot race past us.
         self._mqtt.on_command(self._on_message)
         await self._mqtt.subscribe(self._claim_topic)
+        if self._availability_topic is not None:
+            try:
+                await self._mqtt.subscribe(self._availability_topic)
+            except CommandSubscribeError as error:
+                # Only the fast correction is lost; every resync still repeats
+                # the leader's own availability.
+                logger.warning("cannot watch %s: %s", self._availability_topic, error)
 
     async def _on_message(self, topic: str, payload: str) -> None:
-        """Record another panel's claim.
+        """Record another panel's claim, or an ``offline`` on the shared topic.
 
         The MQTT adapter fans EVERY inbound message to all registered
-        callbacks, so anything off the claim topic is ignored here.
+        callbacks, so anything off these topics is ignored here.
         """
+        if topic == self._availability_topic:
+            # "online" is never answered, so two leaders cannot keep triggering
+            # each other.
+            if payload == "offline" and self._is_leader and self._on_offline is not None:
+                self._on_offline()
+            return
         if topic != self._claim_topic:
             return
         try:

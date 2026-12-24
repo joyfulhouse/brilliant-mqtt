@@ -108,6 +108,10 @@ async def test_actual_loss_tick_keeps_panel_loop_running_and_joins_old_owner_at_
         assert leader.is_leader
         rig = _Rig(harness, adapter, bridges["mesh"], mqtt, raw)
         assert rig.bridge._mesh_availability == "online"
+        offset = len(mqtt.published)
+        await mqtt.inject("brilliant/mesh/availability", "offline")
+        await _turns()
+        assert rig.availability(offset) == ["online"]
         gate = _BrokerGate(rig, monkeypatch, "offline", resistant=True)
         await _fault(rig)
         await gate.started()
