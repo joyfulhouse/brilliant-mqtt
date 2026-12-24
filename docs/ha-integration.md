@@ -1040,11 +1040,11 @@ From 0.18.6 on, the panel then counts as having no such watchdog. Up to 0.18.5,
 turning it back on, or updating the bridge while it was off, could stop with
 `release_identity_read_failed`.
 
-Agents 0.6.0 and older do not write a deployment ID to
-`/etc/brilliant-mqtt.env`. The managed update cannot retain a rollback baseline
-for them and stops with `baseline_correlation_unsupported` before any write; the
-old agent keeps running. Use the documented path: turn both watchdogs off,
-uninstall, then update.
+Agents 0.6.0 and older do not report a deployment ID, so a rollback to them could
+not be verified. The managed update stops with `baseline_capture_failed` before
+it changes the agent, and the old agent keeps running. Use the documented path:
+turn both watchdogs off, uninstall, then update. That update can only be rolled
+back to the uninstalled state, not to the old agent.
 
 An `auto-admit` audit record records admission only (`record_type: admission`,
 `deployment_status: not_recorded`). It does not establish whether deployment

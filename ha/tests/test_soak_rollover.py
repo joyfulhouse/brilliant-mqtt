@@ -44,9 +44,7 @@ def owner(run: _Run, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyP
 
 
 @pytest.fixture
-async def soak(
-    run: _Run, owner: str, monkeypatch: pytest.MonkeyPatch
-) -> AsyncIterator[list[str]]:
+async def soak(run: _Run, owner: str, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[list[str]]:
     from custom_components.brilliant_mqtt.manager import PanelManager
 
     await run.update()
