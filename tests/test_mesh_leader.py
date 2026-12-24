@@ -467,16 +467,36 @@ async def test_leader_reacts_to_offline_on_the_shared_availability_topic() -> No
     await _lead(leader, clock)
     await mqtt.inject(_AVAILABILITY, "online")
     await mqtt.inject("brilliant/den/availability", "offline")
+    await leader.tick()
     assert seen == []
     await mqtt.inject(_AVAILABILITY, "offline")
+    await leader.tick()
+    await leader.tick()
     assert seen == [1]
 
-    # A better panel takes over: correcting the topic is its job now.
-    await mqtt.inject(MESH_LEADER_TOPIC, _claim("den", 0))
+
+@pytest.mark.parametrize("claim_first", [True, False])
+async def test_outgoing_leader_leaves_its_successors_offline_alone(claim_first: bool) -> None:
+    mqtt, clock = FakeMqtt(), FakeClock()
+    leader, seen = _watching(mqtt, clock)
+    await leader.start()
+    await _lead(leader, clock)
+    # After a dropout both arrive together, before the next tick. The better
+    # panel really has no usable mesh, so "online" would be wrong and would stay.
+    messages = [(MESH_LEADER_TOPIC, _claim("den", 0)), (_AVAILABILITY, "offline")]
+    for topic, payload in messages if claim_first else reversed(messages):
+        await mqtt.inject(topic, payload)
     await leader.tick()
     assert not leader.is_leader
     await mqtt.inject(_AVAILABILITY, "offline")
-    assert seen == [1]
+    await leader.tick()
+    assert seen == []
+
+    # Leading again publishes this panel's own state; the old message is void.
+    clock.advance(STALE)
+    await _lead(leader, clock)
+    await leader.tick()
+    assert seen == []
 
 
 async def test_refused_availability_subscription_does_not_stop_the_election(

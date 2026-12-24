@@ -22,7 +22,7 @@ that is not proven. The fix has not been tested on a real panel.
 
 - **Agent:** mesh lights no longer stay unavailable for minutes after a panel with
   a poor connection briefly took them over and left `offline` behind. The panel in
-  charge now corrects that at once. Before, it waited for its next resync, which
+  charge now corrects that within seconds. Before, it waited for its next resync, which
   is every 5 minutes by default and up to `resync_seconds` (#390).
 
 ## [0.18.7] - 2026-12-24

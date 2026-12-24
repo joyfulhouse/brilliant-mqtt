@@ -22,7 +22,7 @@ by its own availability topic.
 A panel that cannot hear the leader's heartbeats elects itself. If its session
 then dies, it can leave a retained ``offline`` on the shared availability topic
 that the healthy leader never published. The leader therefore also watches that
-topic and corrects it at once instead of at its next resync (#390).
+topic and corrects it on its next tick instead of at its next resync (#390).
 """
 
 from __future__ import annotations
@@ -80,6 +80,8 @@ class MeshLeader:
         self._claim_topic = claim_topic
         self._availability_topic = availability_topic
         self._on_offline = on_offline
+        # Someone put "offline" on the shared topic since the last leader tick.
+        self._offline_seen = False
 
         self._is_leader = False
         # Set while a claim awaits its confirmation heartbeat (PENDING state).
@@ -122,10 +124,11 @@ class MeshLeader:
         callbacks, so anything off these topics is ignored here.
         """
         if topic == self._availability_topic:
+            # Answered by tick(), once it is clear that no better panel leads.
             # "online" is never answered, so two leaders cannot keep triggering
             # each other.
-            if payload == "offline" and self._is_leader and self._on_offline is not None:
-                self._on_offline()
+            if payload == "offline" and self._is_leader:
+                self._offline_seen = True
             return
         if topic != self._claim_topic:
             return
@@ -173,11 +176,17 @@ class MeshLeader:
                 # deliberately NOT cleared or republished — the better
                 # claimant overwrites it with its own.
                 self._is_leader = False
+                self._offline_seen = False
                 await self._invoke("on_lose", self._on_lose)
                 logger.warning("lost mesh leadership to panel %s (priority %d)", other[1], other[0])
-            elif now - self._last_beat >= self._heartbeat_seconds:
+                return
+            if now - self._last_beat >= self._heartbeat_seconds:
                 await self._publish_claim()
                 self._last_beat = now
+            if self._offline_seen:
+                self._offline_seen = False
+                if self._on_offline is not None:
+                    self._on_offline()
             return
 
         if self._pending_since is not None:
