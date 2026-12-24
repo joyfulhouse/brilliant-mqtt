@@ -459,7 +459,7 @@ class Bridge:
             and (self._include is None or self._include(_MESH_DEVICE_ID))
         )
 
-    def _decide_mesh_availability(self, *, revoke: bool = False) -> None:
+    def _decide_mesh_availability(self, *, revoke: bool = False, refresh: bool = False) -> None:
         desired = (
             "online"
             if not self._mesh_disabled
@@ -476,7 +476,7 @@ class Bridge:
         if (
             self._panel == _MESH_PANEL
             and self._mesh_scope_active()
-            and self._mesh_availability != desired
+            and (self._mesh_availability != desired or (refresh and desired == "online"))
             and self._mesh_task("brilliant-mqtt-mesh-availability") is None
         ):
             task = asyncio.create_task(
@@ -496,7 +496,9 @@ class Bridge:
             else self._bus.capture_sequence
         )
         self._mesh_invalid_through = max(self._mesh_invalid_through, sequence)
-        self._decide_mesh_availability(revoke=True)
+        # A panel without a mesh device fails every read. Once OFFLINE has been
+        # accepted there is no publication to fence, so do not repeat it per poll.
+        self._decide_mesh_availability(revoke=self._mesh_availability != "offline")
 
     def _mesh_capture_current(self, device: BrilliantDevice) -> bool:
         if device.device_id != _MESH_DEVICE_ID:
@@ -1164,8 +1166,15 @@ class Bridge:
                 )
                 pending.delivered_generation = None
         if device.device_id == _MESH_DEVICE_ID:
-            if not self._is_mesh_monitor(device):
+            if not self._is_mesh_monitor(device) and (
+                device.peripheral_id in self._mesh_primary_cleared
+                or (previous is not None and self._is_mesh_monitor(previous))
+            ):
+                # An odd read withdrew this control, or is still withdrawing it.
+                # Rebuild its discovery and subscription on the next poll
+                # instead of waiting for a resync.
                 self._mesh_primary_cleared.discard(device.peripheral_id)
+                self._mesh_acquire_pending = self._panel == _MESH_PANEL
             self._mesh.reserve(device.peripheral_id)
         self._devices[device.peripheral_id] = device
 
@@ -1392,7 +1401,9 @@ class Bridge:
                 self._remember_native_observation(observed)
 
         if self._panel == _MESH_PANEL:
-            self._decide_mesh_availability()
+            # Level-triggered repair of the retained value. The accepted value
+            # stays in force while it is repeated, so commands are not blocked.
+            self._decide_mesh_availability(refresh=True)
         else:
             await self._async_publish_retained(availability_topic(self._panel), "online")
             self._mesh_availability = "online"
@@ -2058,8 +2069,9 @@ class Bridge:
                 task.cancel()
                 raise
             if task.cancelled():
-                if self._mesh.owns(peripheral_id, generation, mesh_record):
-                    raise asyncio.CancelledError
+                # Only this publication was revoked, not its caller. Its caches
+                # are already dropped, so the next pass republishes. Raising
+                # here would cancel the shared poll loop and end the agent.
                 return
             task.result()
             return

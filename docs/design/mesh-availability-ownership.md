@@ -12,7 +12,9 @@ subscription debt and `_mesh_feedback_tasks` storage.
 One synchronous, loop-confined decision point combines leadership, lifecycle/source generation,
 capacity proof and cleanup debt. It selects OFFLINE/ONLINE and advances a
 monotonic revision on authority/value changes, including OFFLINE-to-OFFLINE
-revocation. Reuse Bridge's generation allocator and aggregate state with only
+revocation until OFFLINE is accepted. After that, a failed read has no
+publication to fence and is not repeated. A resync republishes an accepted
+ONLINE to repair the retained copy, without a new revision. Reuse Bridge's generation allocator and aggregate state with only
 constant-size current-decision/cache fields. Waiter completion, cached bytes
 and partial fitting notifications never establish authority.
 

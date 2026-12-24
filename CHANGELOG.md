@@ -7,8 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.5] - 2026-12-23
+
+Integration and panel agent 0.18.5 use ordinal 20. Voice stays at 0.1.1
+and the separate preview client stays at 0.1.1. Only the bridge changes on
+the panel; the bus watchdog, Wi-Fi watchdog and other components are unchanged.
+None of these fixes has been tested on a real panel.
+
 ### Fixed
 
+- A mesh light or switch no longer disappears for up to 5 minutes after one odd
+  bus read. When a read omits the load's writable `on` value, the control is
+  still withdrawn at once, and the next good poll now restores its discovery
+  and command subscription. Before, only the next resync did.
+- A mesh command that spans a bus reconnect no longer ends the agent process
+  when it finishes while that load's state is being published. The interrupted
+  state is published again on the next poll.
+- Each resync republishes the retained mesh `online` status, so mesh entities
+  recover if the broker lost or overwrote it. Commands stay available meanwhile.
+- A panel whose bus reports no mesh device publishes the mesh `offline` status
+  once instead of on every poll.
+- An accepted command that is cancelled before it is sent, for example because
+  a bus read failed, is logged as a warning instead of only at debug level.
 - When removing an unactivated onboarding baseline fails with
   `snapshot_probe_failed`, the refusal now says which probe branch refused:
   the panel probe's exit status (41, 45, 46 or a traceback), `no exit status`
@@ -1960,7 +1980,8 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.4...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.5...HEAD
+[0.18.5]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.4...v0.18.5
 [0.18.4]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.3...v0.18.4
 [0.18.3]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.2...v0.18.3
 [0.18.2]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.1...v0.18.2
