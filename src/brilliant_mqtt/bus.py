@@ -1479,8 +1479,10 @@ class RpcBusAdapter:
             if not task.done():
                 task.cancel()
                 await asyncio.wait({task}, timeout=_READ_SETTLE_S)
-                if not task.done() or task.cancelled():
-                    raise TimeoutError(f"bus read of {target} timed out")
+            # Cancelling the caller interrupts the waits above. A read that ended
+            # as cancelled here is therefore a failed read, never our own shutdown.
+            if not task.done() or task.cancelled():
+                raise TimeoutError(f"bus read of {target} was not answered")
             return task.result()
         finally:
             if not task.done():

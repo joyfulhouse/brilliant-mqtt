@@ -825,8 +825,9 @@ class VirtualSliderController:
             try:
                 exec_dev = await self._bus.get_peripheral(dev_id, "execution_peripheral")
             except Exception:
+                # The next device may only know of an older scene than this one.
                 self._exec_seed_failed = True
-                continue
+                return
             if exec_dev is not None and "last_executed_scene_id" in exec_dev.variables:
                 self._last_exec_scene_ts = exec_dev.variables["last_executed_scene_id"].timestamp_ms
                 return
@@ -1002,7 +1003,8 @@ class VirtualSliderController:
                 await self._publish_discovery(spec)
                 await self._subscribe_commands(spec)
                 await self._publish_state(sid, event=None)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
+            # A cancelled start may have hosted a slider after the last shutdown.
             await self.shutdown()
             raise
 
@@ -1036,12 +1038,13 @@ class VirtualSliderController:
         self._classifiers.clear()
         for clf in classifiers:
             await clf.shutdown()
-        for host in self._hosts.values():
+        # Another shutdown or a late start may change the hosts during each close.
+        while self._hosts:
+            host = self._hosts.pop(next(iter(self._hosts)))
             try:
                 await host.shutdown()
             except Exception:
                 logger.exception("Error shutting down virtual peripheral host")
-        self._hosts.clear()
 
     # ------------------------------------------------------------------
     # Bus & MQTT Routing
