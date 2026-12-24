@@ -353,6 +353,8 @@ async def _run_session(
                 on_lose=_on_mesh_lose,
                 availability_topic=availability_topic("mesh"),
                 on_offline=mesh_bridge_instance.repair_mesh_availability,
+                failed_reads=mesh_bridge_instance.mesh_failed_reads,
+                can_read=bus.mesh_readable,
             )
 
         scene_bridge = (

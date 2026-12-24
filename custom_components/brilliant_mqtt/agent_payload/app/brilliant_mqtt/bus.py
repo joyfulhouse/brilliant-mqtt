@@ -1585,6 +1585,18 @@ class RpcBusAdapter:
                 self._mesh_inventory(MeshInventory(0, provenance=mesh_boundary, phase="failed"))
             raise
 
+    async def mesh_readable(self) -> bool:
+        """Whether this panel could read the mesh inventory right now (#390).
+
+        For a panel that does not lead. The answer is only looked at here: it is
+        no inventory evidence and reaches no bridge.
+        """
+        obs, _ = self._require_started()
+        if self._mesh_subscription_pending:
+            return False
+        raw_device = await self._read("ble_mesh", obs.get_device, "ble_mesh")
+        return 0 < len(getattr(raw_device, "peripherals", None) or ()) <= MESH_CAPACITY
+
     async def get_peripheral(self, device_id: str, peripheral_id: str) -> BrilliantDevice | None:
         """Return one normalized peripheral via an on-demand scoped read."""
         return await self._read_peripheral(device_id, peripheral_id, verify_slider=False)

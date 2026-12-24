@@ -485,6 +485,9 @@ class _SessionBus:
         self._capture_sequence = 0
         self._mesh_inventory_cbs: list[Callable[[MeshInventory], bool]] = []
 
+    async def mesh_readable(self) -> bool:
+        return True
+
     def on_reconnect(self, callback: Callable[[], Awaitable[None]]) -> None:
         self.events.append("bus_reconnect_callback")
         self.reconnect_callback = callback
@@ -717,6 +720,9 @@ class _SessionHarness:
 
             def repair_mesh_availability(self) -> None:
                 return
+
+            def mesh_failed_reads(self) -> int:
+                return 0
 
             async def withdraw(self) -> None:
                 return

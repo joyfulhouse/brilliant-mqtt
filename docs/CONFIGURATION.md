@@ -348,7 +348,7 @@ See [docs/voice.md](voice.md) for the full end-to-end voice setup guide.
 | Aux command | `brilliant/<panel>/<peripheral>/set_<variable>` | plain payloads: `ON`/`OFF` (switches), numeric (numbers), `PRESS` (buttons) |
 | Availability | `brilliant/<panel>/availability` | `online`/`offline`, LWT, retained |
 | Mesh namespace | `brilliant/mesh/...` (same shapes as above) | published by the **elected leader panel only** — publisher-agnostic, so failover causes zero HA churn |
-| Mesh leadership | `brilliant/mesh/leader` | retained claim `{"panel", "priority"}` + heartbeat. The leader also reads `brilliant/mesh/availability` and corrects an `offline` that another panel left there |
+| Mesh leadership | `brilliant/mesh/leader` | retained claim `{"panel", "priority"}` + heartbeat. The leader also reads `brilliant/mesh/availability` and corrects an `offline` that another panel left there. No heartbeat for more than 30 seconds means that there is no leader, or that the leader cannot read the mesh |
 | HA control plane & scene bridge | `brilliant/ha-control/v1/...` | versioned JSON contract: HA-owned entity manifest/state/command/result, plus per-panel scene/mode catalogs, events, commands, results, and status. Exact topics and payload fields: [MQTT version 1 contract](brilliant-panel/home-assistant-integration.md#mqtt-version-1-contract) |
 
 ---
@@ -368,6 +368,26 @@ HA device — elected by `MESH_PRIORITY`.
   takes over: it republishes discovery/state and takes the command subscriptions.
 - When a higher-priority panel returns, it preempts the current leader and
   control moves back automatically.
+- A leader that cannot read the mesh for 2 minutes, and in at least three reads
+  in a row, stops its heartbeat, so that another panel can take over. The mesh
+  entities are then back within about 80 seconds. With `HOT_POLL_SECONDS=0` the
+  mesh is only read every `RESYNC_SECONDS`, so this takes two or three resyncs
+  instead of 2 minutes.
+  - Until another panel takes over, the leader keeps trying. If you have only
+    one panel, or no other panel can see the mesh, it stays the leader and
+    recovers by itself.
+  - Before a standby claims the mesh, it checks whether it can read it. If it
+    can't, it checks again every 30 seconds and leaves the mesh to the others,
+    whatever its priority. It only claims without a view of the mesh if nobody
+    leads and no other panel is known, or if a leader that is gone left the mesh
+    entities marked as available.
+  - A panel that made room does not take the mesh back because of its better
+    priority while the other panel serves it. Exceptions: its agent was
+    restarted, or its connection to the bus or the broker was set up again.
+  - If a panel's check looked fine, but it then never had a usable view while it
+    led, it waits an hour before it tries again.
+  - The other panels may run an older agent. But an older agent neither makes
+    room nor checks the mesh before it claims.
 
 ### Known gaps
 
