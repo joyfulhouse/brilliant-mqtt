@@ -364,7 +364,7 @@ async def test_healthy_reads_preserve_online_and_admitted_native_eligibility(
     await _native(rig, INFRASTRUCTURE)
 
 
-@pytest.mark.parametrize("fault", ["missing", "failed", "cancelled"])
+@pytest.mark.parametrize("fault", ["missing", "failed", "library_cancelled", "cancelled"])
 async def test_shared_read_boundary_revokes_without_consumer_and_empty_cannot_recover(
     capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
@@ -380,7 +380,9 @@ async def test_shared_read_boundary_revokes_without_consumer_and_empty_cannot_re
                 return None
             if fault == "failed":
                 raise TimeoutError("synthetic complete aggregate failure")
-            raise asyncio.CancelledError
+            if fault == "library_cancelled":
+                raise asyncio.CancelledError
+            await asyncio.Event().wait()  # until the caller is cancelled
         result = await original(device_id)
         assert isinstance(result, _RawDevice)
         return result
@@ -388,12 +390,15 @@ async def test_shared_read_boundary_revokes_without_consumer_and_empty_cannot_re
     monkeypatch.setattr(rig.harness.observers[0], "get_device", read)
     if fault == "missing":
         await rig.adapter.get_all()
-    elif fault == "failed":
+    elif fault in ("failed", "library_cancelled"):
         with pytest.raises(TimeoutError):
             await rig.adapter.get_all()
     else:
+        caller = asyncio.create_task(rig.adapter.get_all())
+        await _turns()
+        caller.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await rig.adapter.get_all()
+            await caller
     await _turns()
     await _closed(rig)
     await _closed(rig, INFRASTRUCTURE)
@@ -628,7 +633,7 @@ async def test_read_fence_drops_new_candidate_before_raw_variable_materializatio
         await pending
 
 
-@pytest.mark.parametrize("fault", ["failed", "cancelled", "missing"])
+@pytest.mark.parametrize("fault", ["failed", "library_cancelled", "cancelled", "missing"])
 @pytest.mark.parametrize("new_generation", [False, True])
 async def test_stale_read_failure_cannot_revoke_newer_settled_proof(
     capacity_rig: _Rig,
@@ -649,7 +654,7 @@ async def test_stale_read_failure_cannot_revoke_newer_settled_proof(
             await release.wait()
             if fault == "failed":
                 raise TimeoutError("older aggregate failure")
-            if fault == "cancelled":
+            if fault == "library_cancelled":
                 raise asyncio.CancelledError
             return None
         result = await original(device_id)
@@ -668,8 +673,11 @@ async def test_stale_read_failure_cannot_revoke_newer_settled_proof(
         await _turns()
         assert rig.bridge._mesh_availability == "online"
         offset = len(rig.mqtt.published)
-        release.set()
-        if fault == "failed":
+        if fault == "cancelled":
+            old.cancel()
+        else:
+            release.set()
+        if fault in ("failed", "library_cancelled"):
             with pytest.raises(TimeoutError):
                 await old
         elif fault == "cancelled":

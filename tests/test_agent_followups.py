@@ -7,6 +7,7 @@ import importlib
 import json
 import logging
 import math
+import os
 import signal
 import subprocess
 import sys
@@ -19,12 +20,15 @@ import aiomqtt
 import pytest
 
 from brilliant_mqtt import __main__ as runner
+from brilliant_mqtt import bus as bus_mod
 from brilliant_mqtt import mqttio
-from brilliant_mqtt.bus import BusStartFencedError
+from brilliant_mqtt.bus import BusStartFencedError, RpcBusAdapter
+from brilliant_mqtt.bus_fence import RESOURCE_CLOSE_TASKS
 from brilliant_mqtt.config import Settings
 from brilliant_mqtt.discovery import config_payload, config_topic
 from brilliant_mqtt.mapping import EntityDescriptor
 from brilliant_mqtt.write_admission import WriteCancelled, command_admission
+from tests.fakes import _RawDevice, _RawPeripheral, _settle, _StartHarness, finishes
 from tests.test_main import _mesh_dimmer, _SessionHarness
 
 
@@ -212,6 +216,81 @@ async def test_fenced_starts_escalate_and_only_actual_nonfenced_start_resets(
     assert calls == 8
     assert exits == [3]
     assert sleeps == [5] * 7
+
+
+@pytest.mark.parametrize("answered_late", [False, True])
+async def test_stuck_read_goes_offline_and_restarts_the_process_only_while_stuck(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answered_late: bool
+) -> None:
+    """The whole chain with the real supervisor, session, bridge and bus adapter."""
+    session = _SessionHarness(monkeypatch, real_bridge=True)
+    monkeypatch.setattr(runner, "RpcBusAdapter", RpcBusAdapter)
+    panel = _StartHarness(monkeypatch)
+    answer = asyncio.Event()
+    reads: list[int] = []
+
+    async def get_device(self: object, device_id: str) -> _RawDevice:
+        reads.append(len(panel.observers))
+        while len(reads) > 1 and not answer.is_set():
+            try:
+                await answer.wait()
+            except asyncio.CancelledError:
+                pass  # the panel library ignores the cancellation
+        return _RawDevice(device_id, {"gangbox_peripheral_0": _RawPeripheral()})
+
+    observer_class = sys.modules["lib.message_bus_api.observer_interface"].RPCObserver
+    monkeypatch.setattr(observer_class, "get_device", get_device, raising=False)
+    monkeypatch.setattr(bus_mod, "_READ_DEADLINE_S", 0.01)
+    monkeypatch.setattr(bus_mod, "_READ_SETTLE_S", 0.01)
+    monkeypatch.setattr(runner, "_HOT_POLL_TIMEOUT_BACKOFF_S", 0.0)
+
+    class Exited(BaseException):
+        pass
+
+    exits: list[int] = []
+
+    def fake_exit(code: int) -> NoReturn:
+        exits.append(code)
+        raise Exited
+
+    monkeypatch.setattr(os, "_exit", fake_exit)
+    real_sleep = asyncio.sleep
+    backoffs = 0
+
+    async def sleep(delay: float) -> None:
+        nonlocal backoffs
+        if delay == runner._BACKOFF_S:
+            backoffs += 1
+            if answered_late and backoffs == 3:  # after two blocked starts
+                answer.set()
+                await _settle(6)
+        await real_sleep(0)
+        if answered_late and len(panel.observers) == 2 and len(reads) > 3:
+            raise asyncio.CancelledError  # recovered: end the test
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    settings = replace(
+        _settings(),
+        hot_poll_seconds=0.001,
+        retained_topics_file=str(tmp_path / "owned.json"),
+        bus_heartbeat_file=str(tmp_path / "heartbeat"),
+        bus_phase_file=str(tmp_path / "phase"),
+    )
+    try:
+        with pytest.raises(asyncio.CancelledError if answered_late else Exited):
+            await finishes(runner.run(settings), 20)
+        # Every session went offline before the next one began.
+        links = [event for event in session.events if event in ("mqtt_connect", "mqtt_disconnect")]
+        assert links == ["mqtt_connect", "mqtt_disconnect"] * 4
+        assert exits == ([] if answered_late else [1])
+        if not answered_late:
+            assert len(panel.observers) == 1  # no blocked start opened a bus connection
+            assert reads == [1, 1]  # and the unanswered read was not repeated
+    finally:
+        answer.set()
+        for _ in range(6):
+            await real_sleep(0)
+    assert not RESOURCE_CLOSE_TASKS
 
 
 def test_fenced_restart_exits_despite_immortal_resource_close() -> None:

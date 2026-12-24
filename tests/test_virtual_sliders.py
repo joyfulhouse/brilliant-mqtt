@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import sys
+import time
 import types
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -638,7 +639,17 @@ class TestVirtualSliderController:
         ]
         await ctrl2.shutdown()
 
-    async def test_failed_scene_seed_does_not_replay_an_old_tap(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("other_device_ms", [None, 100])
+    @pytest.mark.parametrize("panel_time_s", [0.1, 0.9, 5.0])  # behind, right, ahead
+    async def test_failed_scene_seed_does_not_replay_an_old_tap(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        other_device_ms: int | None,
+        panel_time_s: float,
+    ) -> None:
+        monkeypatch.setattr(time, "time", lambda: panel_time_s)
+
         def executed(timestamp_ms: int) -> BrilliantDevice:
             scene = Variable("last_executed_scene_id", "scene-1tap", timestamp_ms=timestamp_ms)
             return BrilliantDevice(
@@ -654,7 +665,9 @@ class TestVirtualSliderController:
                 self, device_id: str, peripheral_id: str
             ) -> BrilliantDevice | None:
                 if peripheral_id == "execution_peripheral":
-                    raise TimeoutError
+                    if device_id == PANEL_DEV_ID or other_device_ms is None:
+                        raise TimeoutError
+                    return executed(other_device_ms)
                 return await super().get_peripheral(device_id, peripheral_id)
 
         mqtt = FakeMqtt()
@@ -683,6 +696,7 @@ class TestVirtualSliderController:
         await ctrl.start()
         mqtt.published.clear()
 
+        # The first push may repeat an old tap, so it never counts.
         await ctrl.on_bus_device_change(executed(500))
         await sleeper.release_all()
         assert [p for p in mqtt.published if p[0].endswith("/event")] == []
@@ -2508,3 +2522,82 @@ async def test_ble_replay_ignored_and_double_scene_plus_raw_tap(tmp_path: Path) 
     await sleeper.release_all()
     assert ctrl.state_for("fan").last_event == "triple_tap"
     await ctrl.shutdown()
+
+
+class _SlowlyClosedHost(FakeVirtualPeripheralHost):
+    """Stays in its close until released, and counts the closes."""
+
+    closing: asyncio.Event
+    release: asyncio.Event
+    made: list[_SlowlyClosedHost]
+
+    def __init__(self, spec: VirtualPeripheralSpec, on_external_set: Any) -> None:
+        super().__init__(spec, on_external_set)
+        self.closes = 0
+        self.made.append(self)
+
+    async def shutdown(self) -> None:
+        self.closes += 1
+        self.closing.set()
+        await self.release.wait()
+        await super().shutdown()
+
+
+def _slowly_closed_hosts() -> type[_SlowlyClosedHost]:
+    class Host(_SlowlyClosedHost):
+        closing = asyncio.Event()
+        release = asyncio.Event()
+        made: list[_SlowlyClosedHost] = []
+
+    return Host
+
+
+async def test_overlapping_shutdowns_close_every_host_once(tmp_path: Path) -> None:
+    ctrl = _RecoveryRig(tmp_path / "state.json").controller(("left", 0), ("right", 1))
+    hosts = _slowly_closed_hosts()
+    ctrl._host_factory = hosts
+    await ctrl.start()
+
+    closers = [asyncio.create_task(ctrl.shutdown()) for _ in range(2)]
+    await hosts.closing.wait()
+    await _settle()
+    # A start that goes on after it was given up can still add a slider.
+    late = hosts(hosts.made[0].spec, hosts.made[0].on_external_set)
+    ctrl._hosts["late"] = late
+    hosts.release.set()
+    await asyncio.gather(*closers)
+
+    assert [host.closes for host in hosts.made] == [1, 1, 1]
+    assert ctrl._hosts == {}
+
+
+async def test_start_that_ends_cancelled_after_the_shutdown_closes_its_late_slider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _RecoveryRig(tmp_path / "state.json")
+    ctrl = rig.controller(("left", 0), ("right", 1))
+    hosts = _slowly_closed_hosts()
+    hosts.release.set()
+    ctrl._host_factory = hosts
+    waiting, answer = asyncio.Event(), asyncio.Event()
+
+    async def subscribe(topic: str) -> None:
+        if len(hosts.made) == 2:
+            raise asyncio.CancelledError
+        waiting.set()
+        try:
+            await answer.wait()
+        except asyncio.CancelledError:
+            await answer.wait()  # the cancellation is lost, as in wait_for on Python 3.10
+
+    monkeypatch.setattr(rig.mqtt, "subscribe", subscribe)
+    start = asyncio.create_task(ctrl.start())
+    await waiting.wait()
+    start.cancel()
+    await _settle()
+    await ctrl.shutdown()
+    answer.set()
+    await asyncio.wait({start}, timeout=5)
+
+    assert start.cancelled()
+    assert [host.closes for host in hosts.made] == [1, 1]
