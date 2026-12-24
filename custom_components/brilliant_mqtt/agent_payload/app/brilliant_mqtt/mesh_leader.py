@@ -180,13 +180,15 @@ class MeshLeader:
                 await self._invoke("on_lose", self._on_lose)
                 logger.warning("lost mesh leadership to panel %s (priority %d)", other[1], other[0])
                 return
-            if now - self._last_beat >= self._heartbeat_seconds:
-                await self._publish_claim()
-                self._last_beat = now
+            # Before the claim publish: a better claim could arrive during that
+            # await, and the check above would be out of date.
             if self._offline_seen:
                 self._offline_seen = False
                 if self._on_offline is not None:
                     self._on_offline()
+            if now - self._last_beat >= self._heartbeat_seconds:
+                await self._publish_claim()
+                self._last_beat = now
             return
 
         if self._pending_since is not None:

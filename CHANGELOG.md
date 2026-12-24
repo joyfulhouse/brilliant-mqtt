@@ -2058,7 +2058,8 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.7...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.8...HEAD
+[0.18.8]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.7...v0.18.8
 [0.18.7]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.6...v0.18.7
 [0.18.6]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.5...v0.18.6
 [0.18.5]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.4...v0.18.5

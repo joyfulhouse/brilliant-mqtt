@@ -499,6 +499,30 @@ async def test_outgoing_leader_leaves_its_successors_offline_alone(claim_first: 
     assert seen == []
 
 
+async def test_successor_arriving_during_the_heartbeat_publish_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mqtt, clock = FakeMqtt(), FakeClock()
+    leader, seen = _watching(mqtt, clock)
+    await leader.start()
+    await _lead(leader, clock)
+    publish = mqtt.publish
+
+    async def slow_publish(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
+        await publish(topic, payload, retain=retain, qos=qos)
+        monkeypatch.setattr(mqtt, "publish", publish)
+        await mqtt.inject(MESH_LEADER_TOPIC, _claim("den", 0))
+        await mqtt.inject(_AVAILABILITY, "offline")
+
+    monkeypatch.setattr(mqtt, "publish", slow_publish)
+    clock.advance(HB)
+    await leader.tick()
+    assert leader.is_leader
+    await leader.tick()
+    assert not leader.is_leader
+    assert seen == []
+
+
 async def test_refused_availability_subscription_does_not_stop_the_election(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
