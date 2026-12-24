@@ -35,6 +35,7 @@ from custom_components.brilliant_mqtt.provisioning_journal import (
     ProvisioningRecord,
     Store,
 )
+from custom_components.brilliant_mqtt.release_identity import ReleaseIdentity
 from custom_components.brilliant_mqtt.shell import HostIdentity, PanelIdentityError, PanelShell
 from tests.canary_rehearsal import RehearsalProcess, RehearsalShell
 from tests.test_panel_health import (
@@ -513,7 +514,6 @@ async def test_legacy_onboarding_conversion_and_rollback(
     from custom_components.brilliant_mqtt.broker_validation import BrokerValidationResult
     from custom_components.brilliant_mqtt.panel_health import PanelHealthEvidence
     from custom_components.brilliant_mqtt.panel_provisioner import PanelPreflightLauncher
-    from custom_components.brilliant_mqtt.release_identity import ReleaseIdentity
 
     shell = _ConversionShell(tmp_path / "panel")
     root = shell.install()
@@ -3260,7 +3260,7 @@ class _UnitlessWatchdog:
         states = json.loads(self.shell.state.read_text())
         return self.unit.is_file() and states.get(_WATCHDOG_SERVICE) == [True, True]
 
-    async def identity(self, component: str = _WATCHDOG) -> panel_ops.ReleaseIdentity | None:
+    async def identity(self, component: str = _WATCHDOG) -> ReleaseIdentity | None:
         return (await panel_ops._read_release_identities(self.shell))[component]
 
 

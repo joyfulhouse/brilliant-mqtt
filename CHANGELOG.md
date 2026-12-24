@@ -16,9 +16,9 @@ simulated panel. None of the fixes has been tested on a real panel.
   turning it back on, or updating the bridge while it was off, could stop with
   `release_identity_read_failed`. On a panel added through **Add panel**, turning
   it back on stopped with `release_identity_blocked`.
-- Turning a watchdog on now always installs and starts its service. On a panel
-  that still runs the release from **Add panel**, the switch could show on while
-  nothing ran.
+- Turning a watchdog on no longer reports success without installing and starting
+  its service. This could happen on a panel that still runs the release from
+  **Add panel**.
 - Updating a panel whose watchdogs were installed before 0.10.1, and so have no
   `VERSION` file, no longer fails with `release_identity_changed` and rolls back.
 - An older per-panel entry can now replace the healthy rollback point of its

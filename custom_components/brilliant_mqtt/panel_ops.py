@@ -3181,8 +3181,8 @@ async def _refresh_admitted_correlation(
             and bridge is not None
             and bridge.layout == "legacy_fixed"
         ):
-            # A watchdog without a unit was only read from the release that this
-            # transaction moved the bridge away from. Install it like an absent one.
+            # A watchdog without a unit was only read from a release that the bridge
+            # no longer runs from. Install it like an absent one.
             expected = None
             admission.changes[component] = True
         if observed.get(component) != expected:
