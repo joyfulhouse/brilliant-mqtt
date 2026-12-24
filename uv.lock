@@ -148,7 +148,7 @@ wheels = [
 
 [[package]]
 name = "brilliant-mqtt"
-version = "0.18.7"
+version = "0.18.8"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },

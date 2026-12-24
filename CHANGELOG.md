@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.8] - 2026-12-24
+
+Integration and panel agent 0.18.8 use ordinal 23. Voice stays at 0.1.1
+and the separate preview client stays at 0.1.1. On the panel the bridge itself
+changes; the bus watchdog, Wi-Fi watchdog and other components are unchanged.
+In Home Assistant only the version changes.
+
+The problem was reproduced in a simulation with several panels and random network
+drops. It probably caused a 15-minute outage of all mesh lights in one home, but
+that is not proven. The fix has not been tested on a real panel.
+
 ### Fixed
 
 - **Agent:** mesh lights no longer stay unavailable for minutes after a panel with
