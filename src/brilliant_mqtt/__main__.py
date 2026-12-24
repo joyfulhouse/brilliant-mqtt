@@ -456,6 +456,7 @@ async def _run_session(
                         virtual_slider_controller.start(),
                         _SLIDER_START_TIMEOUT_S,
                         "virtual slider start",
+                        virtual_slider_controller.shutdown,
                     )
             except Exception:
                 log.exception("virtual slider controller startup failed; continuing without it")
