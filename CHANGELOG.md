@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.6] - 2026-12-24
+
+Integration and panel agent 0.18.6 use ordinal 21. Voice stays at 0.1.1
+and the separate preview client stays at 0.1.1. On the panel only the bridge's
+version changes; the bus watchdog, Wi-Fi watchdog and other components are
+unchanged.
+
 These problems were found by rehearsing the direct upgrade from 0.12.3 against a
 simulated panel. None of the fixes has been tested on a real panel.
 
@@ -2001,7 +2008,8 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.5...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.6...HEAD
+[0.18.6]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.5...v0.18.6
 [0.18.5]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.4...v0.18.5
 [0.18.4]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.3...v0.18.4
 [0.18.3]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.2...v0.18.3
