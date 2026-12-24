@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import stat
 import struct
 import threading
@@ -39,7 +40,7 @@ from brilliant_mqtt.ha_control_protocol import (
 from brilliant_mqtt.model import BrilliantDevice, DeviceKind, Variable
 from brilliant_mqtt.scene_bridge import SceneBridge
 from brilliant_mqtt.write_admission import AdmissionTicket, WriteClass
-from tests.fakes import FakeBus, FakeClockMs, FakeMqtt
+from tests.fakes import FakeBus, FakeClockMs, FakeMqtt, _RawDevice, _RawPeripheral
 
 _PANEL = "office"
 _DEVICE_ID = "panel-device-id"
@@ -3805,3 +3806,149 @@ async def test_catalog_retry_ends_with_the_session(tmp_path: Path) -> None:
     await clock.advance_ms(30_000)
 
     assert len(bus.scoped_reads) == 2
+
+
+class _CatalogBus(FakeBus):
+    """Answers each catalog read with a device or raises the given error."""
+
+    def __init__(self) -> None:
+        super().__init__([_execution()])
+        self.scene: BrilliantDevice | Exception = _scene_catalog("all_off")
+        self.mode: BrilliantDevice | Exception = _mode_catalog("away")
+        self.scene_reads = 0
+
+    async def get_peripheral(self, device_id: str, peripheral_id: str) -> BrilliantDevice | None:
+        self.scene_reads += peripheral_id == "scene_configuration"
+        answer = self.scene if peripheral_id == "scene_configuration" else self.mode
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+_BROKEN_SCENES = _device(
+    "scene_configuration",
+    {"scene:x": Variable("scene:x", "not-base64")},
+    device_id="configuration_virtual_device",
+)
+
+
+async def _read_times(clock: FakeClockMs, bus: _CatalogBus, seconds: int) -> list[int]:
+    """Return after how many seconds the scene catalog was read again."""
+    times: list[int] = []
+    for elapsed in range(30, seconds + 1, 30):
+        before = bus.scene_reads
+        await clock.advance_ms(30_000)
+        times += [elapsed] * (bus.scene_reads - before)
+    return times
+
+
+async def test_malformed_catalog_is_read_and_logged_less_often(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=scene_bridge_module.__name__)
+    bus = _CatalogBus()
+    bus.scene = TimeoutError()
+    clock = FakeClockMs(_NOW_MS)
+    bridge = SceneBridge(bus, FakeMqtt(), _PANEL, tmp_path / "watermarks.json", clock)
+    await bridge.async_start()
+
+    bus.scene = _BROKEN_SCENES
+    assert await _read_times(clock, bus, 3_600) == [30, 90, 210, 450, 930, 1830, 2730]
+    assert caplog.messages == [
+        "scene catalog read timed out; trying again later",
+        "malformed scene catalog",
+    ]
+
+    # Silence must bring back the short interval at once, even when a reconnect finds it.
+    bus.scene = TimeoutError()
+    await bridge.async_reconcile()
+    assert await _read_times(clock, bus, 120) == [30, 60, 90, 120]
+    assert len(caplog.messages) == 3
+    bus.scene = _BROKEN_SCENES  # a different failure in between: worth a new entry
+    assert await _read_times(clock, bus, 90) == [30, 90]
+    assert len(caplog.messages) == 4
+
+    bus.scene = _scene_catalog("all_off")
+    assert await _read_times(clock, bus, 900) == [120]
+    await bridge.async_shutdown()
+
+
+@pytest.mark.parametrize("unavailable", ["mode_timeout", "mode_error", "snapshot"])
+async def test_unanswered_read_next_to_a_malformed_catalog_keeps_the_short_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unavailable: str
+) -> None:
+    bus = _CatalogBus()
+    bus.scene, bus.mode = _BROKEN_SCENES, TimeoutError()
+    clock = FakeClockMs(_NOW_MS)
+    bridge = SceneBridge(bus, FakeMqtt(), _PANEL, tmp_path / "watermarks.json", clock)
+    await bridge.async_start()
+    if unavailable == "mode_error":
+        bus.mode = ConnectionError()
+    snapshots = 0
+    if unavailable == "snapshot":
+
+        async def silent() -> list[BrilliantDevice]:
+            nonlocal snapshots
+            snapshots += 1
+            raise TimeoutError
+
+        bus.mode = _mode_catalog("away")
+        assert await _read_times(clock, bus, 90) == [30, 90]
+        monkeypatch.setattr(bus, "get_all", silent)
+        await _read_times(clock, bus, 120)
+        assert snapshots == 1
+        await _read_times(clock, bus, 90)
+        assert snapshots == 4
+    else:
+        assert await _read_times(clock, bus, 120) == [30, 60, 90, 120]
+    await bridge.async_shutdown()
+
+
+class _CancellingObserver:
+    """The panel library raises CancelledError itself, or stays silent."""
+
+    def __init__(self) -> None:
+        self.mode = "cancel"
+        self.reads: list[str] = []
+
+    async def get_device(self, device_id: str) -> _RawDevice:
+        return _RawDevice(device_id, {"gangbox_peripheral_0": _RawPeripheral()})
+
+    async def get_peripheral(self, device_id: str, peripheral_id: str) -> None:
+        del device_id
+        self.reads.append(peripheral_id)
+        if self.mode == "cancel":
+            raise asyncio.CancelledError
+        if self.mode == "silent":
+            await asyncio.Event().wait()
+
+
+async def test_catalog_retry_survives_a_cancellation_by_the_panel_library(tmp_path: Path) -> None:
+    observer = _CancellingObserver()
+    adapter = RpcBusAdapter()
+    adapter._obs = observer
+    adapter._own_device_id = _DEVICE_ID
+    mqtt = FakeMqtt()
+    clock = FakeClockMs(_NOW_MS)
+    bridge = SceneBridge(adapter, mqtt, _PANEL, tmp_path / "watermarks.json", clock)
+
+    await asyncio.wait_for(bridge.async_start(), _HANG_GUARD_SECONDS)
+    for attempt in (2, 3):
+        await clock.advance_ms(30_000)
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert observer.reads.count("scene_configuration") == attempt
+    assert _published(mqtt, scene_catalog_topic(_PANEL)) == []
+
+    # A real shutdown still ends the retry at once, in the middle of a read.
+    observer.mode = "silent"
+    await clock.advance_ms(30_000)
+    for _ in range(50):
+        await asyncio.sleep(0)
+    retry = bridge._catalog_retry_task
+    assert retry is not None and not retry.done()
+    assert observer.reads.count("scene_configuration") == 4
+    retry.cancel()
+    await asyncio.wait({retry}, timeout=_HANG_GUARD_SECONDS)
+    assert retry.cancelled()
+    await asyncio.wait_for(bridge.async_shutdown(), _HANG_GUARD_SECONDS)

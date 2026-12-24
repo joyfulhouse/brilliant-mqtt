@@ -637,7 +637,11 @@ class TestVirtualSliderController:
         ]
         await ctrl2.shutdown()
 
-    async def test_failed_scene_seed_does_not_replay_an_old_tap(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("other_device_ms", [None, 100])
+    @pytest.mark.parametrize("tapped_after_start", [False, True])
+    async def test_failed_scene_seed_does_not_replay_an_old_tap(
+        self, tmp_path: Path, other_device_ms: int | None, tapped_after_start: bool
+    ) -> None:
         def executed(timestamp_ms: int) -> BrilliantDevice:
             scene = Variable("last_executed_scene_id", "scene-1tap", timestamp_ms=timestamp_ms)
             return BrilliantDevice(
@@ -653,7 +657,9 @@ class TestVirtualSliderController:
                 self, device_id: str, peripheral_id: str
             ) -> BrilliantDevice | None:
                 if peripheral_id == "execution_peripheral":
-                    raise TimeoutError
+                    if device_id == PANEL_DEV_ID or other_device_ms is None:
+                        raise TimeoutError
+                    return executed(other_device_ms)
                 return await super().get_peripheral(device_id, peripheral_id)
 
         mqtt = FakeMqtt()
@@ -678,13 +684,15 @@ class TestVirtualSliderController:
             state_path=tmp_path / "sliders.json",
             clock=FakeClock(),
             sleep=sleeper,
+            clock_ms=lambda: 900,
         )
         await ctrl.start()
         mqtt.published.clear()
 
-        await ctrl.on_bus_device_change(executed(500))
-        await sleeper.release_all()
-        assert [p for p in mqtt.published if p[0].endswith("/event")] == []
+        if not tapped_after_start:
+            await ctrl.on_bus_device_change(executed(500))
+            await sleeper.release_all()
+            assert [p for p in mqtt.published if p[0].endswith("/event")] == []
 
         await ctrl.on_bus_device_change(executed(1000))
         await sleeper.release_all()

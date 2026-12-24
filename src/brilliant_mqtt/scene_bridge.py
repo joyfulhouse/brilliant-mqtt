@@ -95,6 +95,8 @@ _MODE_WATERMARK_LIMIT = MODE_WATERMARK_LIMIT
 _RESULT_EXPIRY_MS = 10 * 60 * 1_000
 _RESULT_RETRY_SECONDS = 1.0
 _CATALOG_RETRY_SECONDS = 30.0
+# Reading a malformed catalog again rarely helps: wait twice as long each time.
+_MALFORMED_CATALOG_RETRY_MAX_SECONDS = 900.0
 _SHUTDOWN_DRAIN_SECONDS = 0.05
 _DROP_EVIDENCE_DRAIN_SECONDS = 2.0
 _UNSUBSCRIBE_TIMEOUT_SECONDS = 0.05
@@ -241,6 +243,9 @@ class SceneBridge:
         self._mode_catalog_healthy = True
         self._mode_execution_healthy = True
         self._catalog_timed_out = False
+        # Every unhealthy catalog was answered, but with malformed data.
+        self._catalog_malformed = False
+        self._catalog_failures: dict[str, str] = {}
         self._catalog_retry_task: asyncio.Task[None] | None = None
         self._stopping = False
         self._epoch = 0
@@ -688,22 +693,46 @@ class SceneBridge:
 
     async def _async_retry_catalogs(self, epoch: int) -> None:
         """Read the catalogs again after a timeout; nothing else would until a reconnect."""
+        interval = waited = _CATALOG_RETRY_SECONDS
         while True:
             await self._sleep(_CATALOG_RETRY_SECONDS)
             if epoch != self._epoch or self._stopping:
                 return
+            # A reconnect may have found a silent bus meanwhile, so look every time.
+            if self._catalog_malformed and waited < interval:
+                waited += _CATALOG_RETRY_SECONDS
+                continue
             try:
                 await self.async_reconcile()
+                self._catalog_failures.pop("retry", None)
             except Exception as error:
-                logger.warning("scene catalog retry failed: %s", type(error).__name__)
+                self._catalog_malformed = False
+                self._log_catalog_failure(
+                    "retry", f"scene catalog retry failed: {type(error).__name__}"
+                )
             if self._scene_catalog_healthy and self._mode_catalog_healthy:
                 return
+            waited = _CATALOG_RETRY_SECONDS
+            interval = (
+                min(interval * 2, _MALFORMED_CATALOG_RETRY_MAX_SECONDS)
+                if self._catalog_malformed
+                else _CATALOG_RETRY_SECONDS
+            )
+
+    def _log_catalog_failure(self, key: str, message: str, error: Exception | None = None) -> None:
+        """Log a failure, but only at debug level while a retry just repeats it."""
+        failure = f"{message}: {error!r}"
+        level = logging.WARNING if error is None else logging.ERROR
+        if self._catalog_failures.get(key) == failure:
+            level = logging.DEBUG
+        self._catalog_failures[key] = failure
+        logger.log(level, message, exc_info=error)
 
     async def _async_read_catalogs(
         self,
         epoch: int,
     ) -> tuple[frozenset[str], bool, frozenset[str], bool]:
-        timed_out = False
+        timed_out = malformed = unavailable = False
         scene_ids: frozenset[str] = frozenset()
         scene_healthy = False
         try:
@@ -735,13 +764,18 @@ class SceneBridge:
             )
             scene_ids = frozenset(item.scene_id for item in scenes)
             scene_healthy = True
+            self._catalog_failures.pop("scene", None)
         except asyncio.CancelledError:
             raise
         except (TimeoutError, asyncio.TimeoutError):
             timed_out = True
-            logger.warning("scene catalog read timed out; trying again later")
-        except Exception:
-            logger.exception("malformed scene catalog")
+            self._log_catalog_failure("scene", "scene catalog read timed out; trying again later")
+        except ValueError as error:
+            malformed = True
+            self._log_catalog_failure("scene", "malformed scene catalog", error)
+        except Exception as error:
+            unavailable = True
+            self._log_catalog_failure("scene", "scene catalog failed", error)
 
         mode_ids: frozenset[str] = frozenset()
         mode_healthy = False
@@ -772,14 +806,20 @@ class SceneBridge:
             )
             mode_ids = frozenset(item.mode_id for item in modes)
             mode_healthy = True
+            self._catalog_failures.pop("mode", None)
         except asyncio.CancelledError:
             raise
         except (TimeoutError, asyncio.TimeoutError):
             timed_out = True
-            logger.warning("mode catalog read timed out; trying again later")
-        except Exception:
-            logger.exception("malformed mode catalog")
+            self._log_catalog_failure("mode", "mode catalog read timed out; trying again later")
+        except ValueError as error:
+            malformed = True
+            self._log_catalog_failure("mode", "malformed mode catalog", error)
+        except Exception as error:
+            unavailable = True
+            self._log_catalog_failure("mode", "mode catalog failed", error)
         self._catalog_timed_out = timed_out
+        self._catalog_malformed = malformed and not (timed_out or unavailable)
         return scene_ids, scene_healthy, mode_ids, mode_healthy
 
     async def _async_bus_change(self, device: BrilliantDevice) -> None:

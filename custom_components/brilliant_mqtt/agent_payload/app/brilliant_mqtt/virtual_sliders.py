@@ -649,6 +649,7 @@ class VirtualSliderController:
         want_device: Callable[[str], bool] | None = None,
         is_mesh_leader: Callable[[], bool] = lambda: True,
         mesh_native_ready: Callable[[], bool] = lambda: True,
+        clock_ms: Callable[[], int] = lambda: int(time.time() * 1000),
     ) -> None:
         self._bus = bus
         self._mqtt = mqtt
@@ -659,6 +660,7 @@ class VirtualSliderController:
         self._host_factory = host_factory
         self._state_path = state_path
         self._clock = clock
+        self._clock_ms = clock_ms
         self._sleep = sleep
         self._owned_topics = owned_topics
         self._want_device = want_device
@@ -670,7 +672,8 @@ class VirtualSliderController:
         self._hosts: dict[str, VirtualPeripheralHostProtocol] = {}
         self._classifiers: dict[str, _SliderClassifier] = {}
         self._last_exec_scene_ts: int | None = None
-        self._exec_seed_failed = False
+        # Wall time before a seed that failed: the last scene up to then is unknown.
+        self._exec_seed_failed_ms: int | None = None
         self._callbacks_registered = False
         self._last_persisted_snapshot: dict[str, Any] | None = None
 
@@ -817,14 +820,16 @@ class VirtualSliderController:
 
     async def _seed_execution_timestamp(self) -> None:
         """Seed ``_last_exec_scene_ts`` from the bus so startup state does not replay."""
+        started_ms = self._clock_ms()
         for dev_id in (self._own_device_id, "configuration_virtual_device"):
             if not dev_id:
                 continue
             try:
                 exec_dev = await self._bus.get_peripheral(dev_id, "execution_peripheral")
             except Exception:
-                self._exec_seed_failed = True
-                continue
+                # The next device may only know of an older scene than this one.
+                self._exec_seed_failed_ms = started_ms
+                return
             if exec_dev is not None and "last_executed_scene_id" in exec_dev.variables:
                 self._last_exec_scene_ts = exec_dev.variables["last_executed_scene_id"].timestamp_ms
                 return
@@ -1227,10 +1232,10 @@ class VirtualSliderController:
             self._last_exec_scene_ts is not None and var.timestamp_ms <= self._last_exec_scene_ts
         ):
             return
-        unseeded = self._exec_seed_failed and self._last_exec_scene_ts is None
+        unseeded_ms = self._exec_seed_failed_ms if self._last_exec_scene_ts is None else None
         self._last_exec_scene_ts = var.timestamp_ms
-        if unseeded:
-            # The start could not read the last scene, so this may be an old one.
+        if unseeded_ms is not None and var.timestamp_ms < unseeded_ms:
+            # The start could not read the last scene, and this is an old one.
             return
 
         scene_id = var.value
