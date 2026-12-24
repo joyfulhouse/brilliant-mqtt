@@ -36,6 +36,7 @@ from brilliant_mqtt.bus import (
     HostedVirtualPeripheralAdapter,
     RpcBusAdapter,
 )
+from brilliant_mqtt.bus_fence import run_bounded
 from brilliant_mqtt.config import Settings
 from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.diagnostics import ResponseDiagnostics, SessionRebuildReason
@@ -68,6 +69,11 @@ _IDLE_TICK_S = 30.0
 # cycle and read deadline (~40-45s). The stale-stream watchdog keeps running,
 # but its 900s default means hot polling remains the first detector.
 _HOT_POLL_TIMEOUT_BACKOFF_S = 30.0
+
+# One total limit for starting the virtual sliders. The session polls nothing
+# until they are up, and every unanswered bus read or write adds its own wait
+# (#391, #394). Healthy starts only make a few short bus calls per slider.
+_SLIDER_START_TIMEOUT_S = 60.0
 
 # The virtual bus device carrying whole-home mesh loads. Published under the
 # reserved "mesh" pseudo-panel by the elected leader, never the panel bridge.
@@ -446,7 +452,12 @@ async def _run_session(
                             mesh_bridge is not None and mesh_bridge.mesh_native_ready()
                         ),
                     )
-                    await virtual_slider_controller.start()
+                    await run_bounded(
+                        virtual_slider_controller.start(),
+                        _SLIDER_START_TIMEOUT_S,
+                        "virtual slider start",
+                        virtual_slider_controller.shutdown,
+                    )
             except Exception:
                 log.exception("virtual slider controller startup failed; continuing without it")
                 if virtual_slider_controller is not None:

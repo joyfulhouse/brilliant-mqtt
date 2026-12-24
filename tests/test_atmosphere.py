@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import struct
@@ -16,6 +17,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from brilliant_mqtt import atmosphere as atmosphere_module
 from brilliant_mqtt.atmosphere import (
     AlsaMicrophoneAdapter,
     AtmosphereController,
@@ -42,7 +44,7 @@ from brilliant_mqtt.atmosphere import (
 from brilliant_mqtt.model import BrilliantDevice, DeviceKind, Variable
 from brilliant_mqtt.protocols import VirtualPeripheralSpec
 from brilliant_mqtt.retained_topics import RetainedTopicLedger
-from tests.fakes import FakeBus, FakeMqtt
+from tests.fakes import FakeBus, FakeMqtt, _settle, finishes
 
 
 class FakeDisplaySink:
@@ -775,6 +777,40 @@ async def test_retained_mqtt_commands_ignored_and_nonfinite_delay_rejected() -> 
     assert ctrl.delay_s == 45.0
     assert not mqtt.published
     await ctrl.shutdown()
+
+
+async def test_first_hosted_write_that_never_finishes_ends_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#391: like any other failed start, so that the session is rebuilt."""
+    monkeypatch.setattr(atmosphere_module, "_HOSTED_WRITE_TIMEOUT_S", 0.05)
+    release = asyncio.Event()
+    hosts: list[FakeVirtualHost] = []
+
+    class StuckHost(FakeVirtualHost):
+        async def start(self) -> None:
+            hosts.append(self)
+
+        async def set_variable(self, name: str, value: Any) -> None:
+            while not release.is_set():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await release.wait()
+
+    ctrl = AtmosphereController(
+        FakeMqtt(),
+        "test",
+        display=FakeDisplaySink(),
+        mic=FakeMic(),
+        curator=FakeCurator(),
+        host_factory=StuckHost,
+    )
+    try:
+        with pytest.raises(TimeoutError, match="did not finish in time"):
+            await finishes(ctrl.start())
+        assert hosts[0].stopped
+    finally:
+        release.set()
+        await _settle(10)
 
 
 @pytest.mark.parametrize("fail", [False, True])
