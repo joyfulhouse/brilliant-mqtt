@@ -425,6 +425,50 @@ async def test_recovered_panel_helps_when_its_successor_goes_blind_too() -> None
     assert broker.leaders == ["a"]
 
 
+async def test_recovered_panel_helps_when_the_better_one_it_made_room_for_fails() -> None:
+    """Rank kept it from checking its own view, so nothing had confirmed that it was blind."""
+    broker = _Broker()
+    best = _Panel(broker, "a", 1, sees=True)
+    second = _Panel(broker, "b", 2, sees=True)
+    best.up = False
+    await second.leader.start()
+    await broker.run(TAKEOVER)
+    second.sees = False
+    await broker.run(MESH_YIELD_SECONDS + HB)
+    best.up = True
+    best.connect()
+    await best.leader.start()
+    await broker.run(TAKEOVER)
+    assert broker.leaders == ["a"]
+    second.sees = True
+    best.sees = False
+    await best.read()  # its session dies and leaves "offline"
+    best.up = False
+    best.connect()
+    assert await broker.outage() <= LIMIT
+    assert broker.leaders == ["b"]
+
+
+async def test_recovered_panel_helps_with_a_slow_tick() -> None:
+    """The successor is online before the first check, so nothing had confirmed the blindness."""
+    broker = _Broker()
+    tick = 15.0
+    first = _Panel(broker, "a", 1, sees=True, read_every=tick)
+    second = _Panel(broker, "b", 2, sees=True, read_every=tick)
+    await _fleet(broker)
+    await broker.run(4 * tick, step=tick)
+    assert broker.leaders == ["a"]
+    first.sees = False
+    await broker.run(MESH_YIELD_SECONDS + 10 * tick, step=tick)
+    assert broker.leaders == ["b"]
+    assert broker.online
+    first.sees = True
+    second.sees = False
+    await broker.run(2 * MESH_YIELD_SECONDS, step=tick)
+    assert broker.leaders == ["a"]
+    assert broker.online
+
+
 async def test_slow_check_does_not_shorten_the_time_to_object(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

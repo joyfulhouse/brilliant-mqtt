@@ -370,8 +370,9 @@ HA device — elected by `MESH_PRIORITY`.
   control moves back automatically.
 - A leader that cannot read the mesh for 2 minutes, and in at least three reads
   in a row, stops its heartbeat, so that another panel can take over. The mesh
-  entities are then back within about 80 seconds. With `HOT_POLL_SECONDS=0` the mesh is only read every `RESYNC_SECONDS`, so this
-  takes two or three resyncs instead of 2 minutes.
+  entities are then back within about 80 seconds. With `HOT_POLL_SECONDS=0` the
+  mesh is only read every `RESYNC_SECONDS`, so this takes two or three resyncs
+  instead of 2 minutes.
   - Until another panel takes over, the leader keeps trying. If you have only
     one panel, or no other panel can see the mesh, it stays the leader and
     recovers by itself.
@@ -383,6 +384,8 @@ HA device — elected by `MESH_PRIORITY`.
   - A panel that made room does not take the mesh back because of its better
     priority while the other panel serves it. Exceptions: its agent was
     restarted, or its connection to the bus or the broker was set up again.
+  - If a panel's check looked fine, but it then never had a usable view while it
+    led, it waits an hour before it tries again.
   - The other panels may run an older agent. But an older agent neither makes
     room nor checks the mesh before it claims.
 

@@ -55,7 +55,7 @@ MESH_YIELD_SECONDS = 120.0
 MESH_YIELD_MIN_FAILED_READS = 3
 # How often a blind standby that would like to claim reads the mesh again.
 MESH_CHECK_SECONDS = 30.0
-# If that read looked fine, but leading failed all the same, the next try waits.
+# If that read looked fine, but leading never worked, the next try waits.
 MESH_RETRY_SECONDS = 3600.0
 
 
@@ -123,8 +123,11 @@ class MeshLeader:
         # While leader: since when the mesh is unreadable, and the claim silent.
         self._blind_since: float | None = None
         self._silent_since: float | None = None
-        # When this panel last made room; -inf once a check confirms that it is
-        # blind, because then the next good check can be trusted.
+        # Claimed because its own check looked fine, but has not yet led with a
+        # usable view.
+        self._unproven = False
+        # When this panel last made room; -inf if its next good check can be
+        # trusted, because leading worked before or a check confirmed it is blind.
         self._made_room_at: float | None = None
         self._next_check = 0.0
 
@@ -218,7 +221,7 @@ class MeshLeader:
                 # deliberately NOT cleared or republished — the new claimant
                 # overwrites it with its own.
                 if self._silent_since is not None:
-                    self._made_room_at = now
+                    self._made_room_at = now if self._unproven else -math.inf
                 self._is_leader = False
                 self._offline_seen = False
                 self._blind_since = self._silent_since = None
@@ -278,6 +281,7 @@ class MeshLeader:
             if self._silent_since is not None:
                 logger.info("mesh is readable again; keeping mesh leadership")
             self._blind_since = self._silent_since = None
+            self._unproven = False
             return
         if self._blind_since is None:
             self._blind_since = now
@@ -315,11 +319,13 @@ class MeshLeader:
                 if self._made_room_at is not None:
                     self._made_room_at = -math.inf
             elif self._made_room_at is None or now - self._made_room_at >= MESH_RETRY_SECONDS:
+                self._unproven = True
                 return True
             self._next_check = now + MESH_CHECK_SECONDS
         # Blind. Lead only if no panel that can see the mesh came forward, and
         # only where it is of use: nobody else takes part, or a leader that is
         # gone left "online" behind.
+        self._unproven = False
         return now - self._quiet_since >= 4 * self._heartbeat_seconds and (
             self._other_claim is None or self._shared_online is True
         )
