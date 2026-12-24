@@ -2516,3 +2516,82 @@ async def test_ble_replay_ignored_and_double_scene_plus_raw_tap(tmp_path: Path) 
     await sleeper.release_all()
     assert ctrl.state_for("fan").last_event == "triple_tap"
     await ctrl.shutdown()
+
+
+class _SlowlyClosedHost(FakeVirtualPeripheralHost):
+    """Stays in its close until released, and counts the closes."""
+
+    closing: asyncio.Event
+    release: asyncio.Event
+    made: list[_SlowlyClosedHost]
+
+    def __init__(self, spec: VirtualPeripheralSpec, on_external_set: Any) -> None:
+        super().__init__(spec, on_external_set)
+        self.closes = 0
+        self.made.append(self)
+
+    async def shutdown(self) -> None:
+        self.closes += 1
+        self.closing.set()
+        await self.release.wait()
+        await super().shutdown()
+
+
+def _slowly_closed_hosts() -> type[_SlowlyClosedHost]:
+    class Host(_SlowlyClosedHost):
+        closing = asyncio.Event()
+        release = asyncio.Event()
+        made: list[_SlowlyClosedHost] = []
+
+    return Host
+
+
+async def test_overlapping_shutdowns_close_every_host_once(tmp_path: Path) -> None:
+    ctrl = _RecoveryRig(tmp_path / "state.json").controller(("left", 0), ("right", 1))
+    hosts = _slowly_closed_hosts()
+    ctrl._host_factory = hosts
+    await ctrl.start()
+
+    closers = [asyncio.create_task(ctrl.shutdown()) for _ in range(2)]
+    await hosts.closing.wait()
+    await _settle()
+    # A start that goes on after it was given up can still add a slider.
+    late = hosts(hosts.made[0].spec, hosts.made[0].on_external_set)
+    ctrl._hosts["late"] = late
+    hosts.release.set()
+    await asyncio.gather(*closers)
+
+    assert [host.closes for host in hosts.made] == [1, 1, 1]
+    assert ctrl._hosts == {}
+
+
+async def test_start_that_ends_cancelled_after_the_shutdown_closes_its_late_slider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _RecoveryRig(tmp_path / "state.json")
+    ctrl = rig.controller(("left", 0), ("right", 1))
+    hosts = _slowly_closed_hosts()
+    hosts.release.set()
+    ctrl._host_factory = hosts
+    waiting, answer = asyncio.Event(), asyncio.Event()
+
+    async def subscribe(topic: str) -> None:
+        if len(hosts.made) == 2:
+            raise asyncio.CancelledError
+        waiting.set()
+        try:
+            await answer.wait()
+        except asyncio.CancelledError:
+            await answer.wait()  # the cancellation is lost, as in wait_for on Python 3.10
+
+    monkeypatch.setattr(rig.mqtt, "subscribe", subscribe)
+    start = asyncio.create_task(ctrl.start())
+    await waiting.wait()
+    start.cancel()
+    await _settle()
+    await ctrl.shutdown()
+    answer.set()
+    await asyncio.wait({start}, timeout=5)
+
+    assert start.cancelled()
+    assert [host.closes for host in hosts.made] == [1, 1]
