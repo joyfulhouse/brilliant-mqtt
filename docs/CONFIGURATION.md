@@ -144,7 +144,8 @@ GPIO/SDIO Wi-Fi chip reset + reboot (guarded against reboot-looping). The
 chip reset is i.MX6 only and requires the `mmc1` alias target to be bound to
 `sdhci-esdhc-imx`; driver registration alone is insufficient. Missing binding
 evidence skips all GPIO writes and logs a warning (the reboot still runs).
-Production binding evidence on the armv7 pilot remains a release prerequisite.
+The operator's pilot check of 2026-12-02 recorded a positive binding on one
+armv7 panel. Other hardware revisions are untested.
 Installed separately from the bridge, via the HA integration's **Wi-Fi
 watchdog** switch (see [ha-integration.md → Entities](ha-integration.md#entities))
 or manually from

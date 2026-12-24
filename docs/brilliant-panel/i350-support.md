@@ -74,6 +74,13 @@ followed by `key=value` lines:
 
 ## Pre-release check on the existing fleet
 
+**Recorded result:** the operator's read-only check on the designated armv7
+pilot passed on 2026-12-02. The `mmc1` alias resolved to the expected controller,
+which was bound to `sdhci-esdhc-imx` in both directions. Owners of armv7 panels
+don't need to repeat it before installing. On a panel where the binding can't
+be confirmed, the Wi-Fi watchdog skips the GPIO reset and only reboots. The
+rest of this section describes the original gate and how to repeat the check.
+
 The Wi-Fi watchdog requires positive controller binding before its GPIO/usdhc
 reset. A registered `/sys/bus/platform/drivers/sdhci-esdhc-imx` directory alone
 is insufficient. Before installing the changed agent/watchdog on any armv7

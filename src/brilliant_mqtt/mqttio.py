@@ -558,7 +558,7 @@ class _TopicDispatcher:
             except WriteCancelled:
                 # A bus admission can end independently of this worker. Actual
                 # Task.cancel() still propagates as ordinary CancelledError.
-                logger.debug("MQTT command write cancelled; continuing lane")
+                logger.warning("MQTT command write cancelled; continuing lane")
                 self._worker_failures.pop(lane, None)
             finally:
                 # A folded replacement can still belong to the lane before

@@ -491,6 +491,15 @@ baseline directories, release pins, or HA storage, and do not uninstall while
 recovery remains unresolved. A retry is not guaranteed to remove an orphaned
 capture; automated orphan cleanup is outside this change.
 
+Integration 0.12.3 and older could leave such a capture behind when an update
+was interrupted just after its backup was written, and still allow a later
+update. Newer versions refuse the next update instead, with
+`baseline_admission_occupied` (only the leftover exists) or
+`baseline_inventory_ambiguous` / `baseline_retirement_blocked` (it exists next
+to the current rollback point). The panel keeps running its installed agent.
+No supported action removes the leftover yet: `reconcile_capture` accepts only
+the later history it was written for. Open an issue with redacted diagnostics.
+
 ## Interrupted onboarding without an HA panel owner
 
 If Add Brilliant panel is interrupted before activation with a `staged` journal,

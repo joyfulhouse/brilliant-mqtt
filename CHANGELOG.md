@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A mesh light or switch no longer disappears for up to 5 minutes after one odd
+  bus read. When a read omits the load's writable `on` value, the control is
+  still withdrawn at once, and the next good poll now restores its discovery
+  and command subscription. Before, only the next resync did.
+- A mesh command that spans a bus reconnect no longer ends the agent process
+  when it finishes while that load's state is being published. The interrupted
+  state is published again on the next poll.
+- Each resync republishes the retained mesh `online` status, so mesh entities
+  recover if the broker lost or overwrote it. Commands stay available meanwhile.
+- A panel whose bus reports no mesh device publishes the mesh `offline` status
+  once instead of on every poll.
+- Mesh commands dropped because a bus read failed are logged as a warning.
 - When removing an unactivated onboarding baseline fails with
   `snapshot_probe_failed`, the refusal now says which probe branch refused:
   the panel probe's exit status (41, 45, 46 or a traceback), `no exit status`
