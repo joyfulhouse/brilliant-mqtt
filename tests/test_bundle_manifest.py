@@ -1485,6 +1485,45 @@ def test_removed_watchdog_is_absent_not_missing(tmp_path: Path, component: str) 
     assert observed["bridge"]["release_ordinal"] == 5
 
 
+@pytest.mark.parametrize("persist", [True, False])
+@pytest.mark.parametrize("component", ["wifi_watchdog", "bus_watchdog"])
+def test_removed_watchdog_is_not_read_from_an_unused_release(
+    tmp_path: Path, component: str, persist: bool
+) -> None:
+    """An update moves the units to the fixed layout but leaves the old release link."""
+    payload = _make_payload(tmp_path)
+    panel, units, env = _make_legacy_panel(tmp_path, payload)
+    release = panel / "releases/old"
+    for tree in ("app", "vendor", "wifi_watchdog", "bus_watchdog"):
+        shutil.copytree(panel / tree, release / tree)
+    _write(release / "VERSION", "0.12.3\n")
+    _write(release / component / f"brilliant_{component}/old.py", "# old release\n")
+    (panel / "current").symlink_to(release)
+    helper = _load_helper()
+    _enroll(helper, panel, units, env, 5)
+    shutil.rmtree(panel / component)
+    (units / f"brilliant-{component.replace('_', '-')}.service").unlink()
+
+    observed = helper.installed_identities(panel, units, env, persist=persist)
+
+    assert observed["bridge"]["layout"] == "legacy_fixed"
+    assert observed[component] is None
+
+
+@pytest.mark.parametrize("version", [None, 5])
+def test_malformed_recorded_version_is_not_adopted(tmp_path: Path, version: object) -> None:
+    payload = _make_payload(tmp_path, version="0.18.5")
+    panel, units, env = _make_legacy_panel(tmp_path, payload)
+    (panel / "wifi_watchdog/VERSION").unlink()
+    helper = _load_helper()
+    record = helper.installed_identities(panel, units, env)["wifi_watchdog"]
+    helper.private_record(panel, "wifi_watchdog", {**record, "version": version})
+
+    observed = helper.installed_identities(panel, units, env)
+
+    assert observed["wifi_watchdog"]["version"] == "unknown"
+
+
 def test_missing_bridge_code_still_fails_without_its_unit(tmp_path: Path) -> None:
     payload = _make_payload(tmp_path)
     panel, units, env = _make_legacy_panel(tmp_path, payload)
