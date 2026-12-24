@@ -708,6 +708,9 @@ class _SessionHarness:
             def repair_mesh_availability(self) -> None:
                 return
 
+            def mesh_failed_reads(self) -> int:
+                return 0
+
             async def withdraw(self) -> None:
                 return
 

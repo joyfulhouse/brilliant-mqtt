@@ -166,6 +166,9 @@ class _NoopBridge:
     def repair_mesh_availability(self) -> None:
         return
 
+    def mesh_failed_reads(self) -> int:
+        return 0
+
     async def reconcile(self) -> None:
         return
 

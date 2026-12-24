@@ -378,6 +378,8 @@ class Bridge:
         self._mesh_inventory_source = bus.capture_generation
         self._mesh_availability: str | None = None
         self._mesh_decision = "offline"
+        # Finished reads since the last one that gave a usable mesh view (#390).
+        self._mesh_failed_reads = 0
         self._mesh_revision = self._next_generation()
 
         self.screen: screen_handoff.ScreenHandoff | None = None
@@ -440,6 +442,14 @@ class Bridge:
     def mesh_native_ready(self) -> bool:
         """Whether settled mesh proof and current local ONLINE acceptance permit starts."""
         return self._mesh_can_write("")
+
+    def mesh_failed_reads(self) -> int | None:
+        """Mesh reads in a row without a usable view; 0 while the mesh is usable.
+
+        None means no verdict: offline, but no read has failed. A mesh that was
+        read well and only waits for the broker is such a case.
+        """
+        return 0 if self._mesh_decision == "online" else self._mesh_failed_reads or None
 
     def _mesh_task(self, name: str) -> asyncio.Task[None] | None:
         return next(
@@ -708,6 +718,17 @@ class Bridge:
                 and all(self._mesh_can_write(pid) for pid in evidence.peripheral_ids)
             )
         return not self._mesh_disabled and self._mesh_read is None
+
+    def _count_mesh_read(
+        self, settled: tuple[MeshInventory, dict[str, int]] | None
+    ) -> tuple[MeshInventory, dict[str, int]] | None:
+        # An empty read in a healthy scope stays online. Pending cleanup waits
+        # for the broker and says nothing about the mesh.
+        if settled is not None or self._mesh_decision == "online":
+            self._mesh_failed_reads = 0
+        elif not self._retiring_mesh_ids():
+            self._mesh_failed_reads += 1
+        return settled
 
     def _settle_mesh_read(
         self, devices: list[BrilliantDevice]
@@ -1380,7 +1401,7 @@ class Bridge:
         if not self._read_feedback_alive(lifecycle):
             return
         self._beat()
-        mesh_read = self._settle_mesh_read(devices)
+        mesh_read = self._count_mesh_read(self._settle_mesh_read(devices))
         await self._reconcile_devices(
             [d for d in devices if self._included(d)], lifecycle, mesh_read
         )
@@ -1671,6 +1692,7 @@ class Bridge:
         self._mesh_disabled = True
         self._mesh_read = None
         self._mesh_empty_ok = False
+        self._mesh_failed_reads = 0
         self._mesh_pending_bindings.clear()
         self._mesh_primary_cleared.clear()
         self._mesh_primary_topics.clear()
@@ -1749,7 +1771,7 @@ class Bridge:
                 # write timeouts from the rest of this method.
                 raise HotPollReadTimeout("hot poll bus read timed out") from error
             self._beat()
-        mesh_read = self._settle_mesh_read(devices)
+        mesh_read = self._count_mesh_read(self._settle_mesh_read(devices))
         if self._mesh_acquire_pending and mesh_read is not None:
             # Acquisition ran during withdrawal. Complete its discovery and
             # subscriptions with this shared read, without another bus request.
