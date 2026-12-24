@@ -76,9 +76,11 @@ _CONNECT_POLL_S = 0.25
 _START_TIMEOUT_S = 120.0
 # Last-resort RPC backstops. Healthy panel calls complete in tens of
 # milliseconds; these only prevent a wedged bus request from holding its
-# caller forever. ``asyncio.wait_for`` preserves the TimeoutError surface that
-# hot-poll callers already handle on the panel's Python 3.10 runtime.
+# caller forever.
 _READ_DEADLINE_S = 5.0
+# How much longer to wait for a read that ignores cancellation. Its late answer
+# still counts, so a slow but working bus does not lose its session.
+_READ_SETTLE_S = 10.0
 _RESUBSCRIBE_TIMEOUT_S = 10.0
 _RESUBSCRIBE_BACKOFF_S = 5.0
 # Caller deadline for a write, measured AFTER the per-device write lock is
@@ -739,6 +741,8 @@ class RpcBusAdapter:
         # stay strongly referenced and fence another adapter from allocating a
         # peer on the next supervisor retry.
         self._resource_close_tasks = _RESOURCE_CLOSE_TASKS
+        # Reads that did not settle, by what they were reading.
+        self._stuck_reads: dict[asyncio.Future[Any], str] = {}
         # Coalescing callbacks keep one newest snapshot per raw device. Lossless
         # callbacks use one callback-wide FIFO so distinct scene/mode executions
         # retain their arrival order even when several raw devices are involved.
@@ -1456,6 +1460,31 @@ class RpcBusAdapter:
             await asyncio.sleep(delay)
             delay = min(60.0, delay * 2)
 
+    async def _read(self, target: str, read: Callable[..., Awaitable[Any]], *args: str) -> Any:
+        """Await one bus read of *target*, for a limited time in every case.
+
+        A read that never settles is left behind and fenced against the next bus
+        start. Until it settles, another read of the same target fails at once,
+        so retries cannot pile up calls the panel never answers.
+        """
+        if target in self._stuck_reads.values():
+            raise TimeoutError(f"an earlier bus read of {target} is still unanswered")
+        task = asyncio.ensure_future(read(*args))
+        try:
+            await asyncio.wait({task}, timeout=_READ_DEADLINE_S)
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=_READ_SETTLE_S)
+                if not task.done() or task.cancelled():
+                    raise TimeoutError(f"bus read of {target} timed out")
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                self._stuck_reads[task] = target
+                task.add_done_callback(self._stuck_reads.pop)
+                fence_bus_start(task)
+
     async def get_all(self, *, include_extras: bool = True) -> list[BrilliantDevice]:
         """Return the normalized peripherals of every bridged bus device.
 
@@ -1497,9 +1526,7 @@ class RpcBusAdapter:
                 # force another retained OFFLINE) on every wired poll.
                 if device_id == "ble_mesh" and self._mesh_subscription_pending:
                     continue
-                raw_device = await asyncio.wait_for(
-                    obs.get_device(device_id), timeout=_READ_DEADLINE_S
-                )
+                raw_device = await self._read(device_id, obs.get_device, device_id)
                 # Superseded reads cannot revoke a newer inventory, even if
                 # their delayed answer exceeds capacity. Skip before preflight.
                 if device_id == "ble_mesh" and boundary != self._latest_mesh_read:
@@ -1565,7 +1592,9 @@ class RpcBusAdapter:
     ) -> BrilliantDevice | None:
         obs, _ = self._require_started()
         boundary = self._next_capture_provenance()
-        raw = await obs.get_peripheral(device_id, peripheral_id)
+        raw = await self._read(
+            f"{device_id}/{peripheral_id}", obs.get_peripheral, device_id, peripheral_id
+        )
         if raw is None:
             return None
         if device_id == "ble_mesh":
