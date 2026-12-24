@@ -3170,8 +3170,21 @@ async def _refresh_admitted_correlation(
     if deployment_id is None:
         return
     observed = await _read_release_identities(shell)
+    bridge = observed.get("bridge")
     for component, identity in admission.incumbent.items():
         expected = replace(identity, deployment_id=deployment_id) if identity else None
+        if (
+            expected is not None
+            and expected.layout == "release_link"
+            and observed.get(component) is None
+            and component != "bridge"
+            and bridge is not None
+            and bridge.layout == "legacy_fixed"
+        ):
+            # A watchdog without a unit was only read from a release that the bridge
+            # no longer runs from. Install it like an absent one.
+            expected = None
+            admission.changes[component] = True
         if observed.get(component) != expected:
             raise PanelOpError("release_identity_changed")
         admission.incumbent[component] = expected
@@ -3245,6 +3258,11 @@ async def _ensure_preserved_unit(
 
 async def enable_now(shell: PanelShell) -> None:
     await _checked(shell, f"systemctl enable --now {SERVICE_NAME}")
+
+
+async def enable(shell: PanelShell) -> None:
+    """Start the bridge at boot. This does not start it now."""
+    await _checked(shell, f"systemctl enable {SERVICE_NAME}")
 
 
 async def restart(shell: PanelShell) -> None:

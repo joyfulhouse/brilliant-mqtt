@@ -9,10 +9,10 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -35,6 +35,7 @@ from custom_components.brilliant_mqtt.provisioning_journal import (
     ProvisioningRecord,
     Store,
 )
+from custom_components.brilliant_mqtt.release_identity import ReleaseIdentity
 from custom_components.brilliant_mqtt.shell import HostIdentity, PanelIdentityError, PanelShell
 from tests.canary_rehearsal import RehearsalProcess, RehearsalShell
 from tests.test_panel_health import (
@@ -49,6 +50,9 @@ from tests.test_panel_health import (
 )
 from tests.test_panel_provisioner import _fleet, _Harness, _request
 from tests.test_provisioning_journal import _record
+
+if TYPE_CHECKING:
+    from custom_components.brilliant_mqtt.manager import PanelManager
 
 
 @pytest.fixture(autouse=True)
@@ -510,7 +514,6 @@ async def test_legacy_onboarding_conversion_and_rollback(
     from custom_components.brilliant_mqtt.broker_validation import BrokerValidationResult
     from custom_components.brilliant_mqtt.panel_health import PanelHealthEvidence
     from custom_components.brilliant_mqtt.panel_provisioner import PanelPreflightLauncher
-    from custom_components.brilliant_mqtt.release_identity import ReleaseIdentity
 
     shell = _ConversionShell(tmp_path / "panel")
     root = shell.install()
@@ -3237,3 +3240,107 @@ async def test_restart_settles_only_old_rollover_archive(
     assert await journal.async_retained_records() == (RetainedRollback(replacement),)
     await panel_ops.check_rollback_slot(shell, new.baseline)
     await panel_ops.verify_baseline(shell, new)
+
+
+_WATCHDOG = "wifi_watchdog"
+_WATCHDOG_SERVICE = "brilliant-wifi-watchdog"
+
+
+class _UnitlessWatchdog:
+    """A panel that runs from ``current``; HA selected a watchdog that has no unit there."""
+
+    def __init__(self, shell: RehearsalShell, manager: PanelManager, payload: Path) -> None:
+        self.shell = shell
+        self.release = (shell.panel / "current").resolve()
+        self.manager = manager
+        self.payload = payload
+        self.unit = shell.units / f"{_WATCHDOG_SERVICE}.service"
+
+    def running(self) -> bool:
+        states = json.loads(self.shell.state.read_text())
+        return self.unit.is_file() and states.get(_WATCHDOG_SERVICE) == [True, True]
+
+    async def identity(self, component: str = _WATCHDOG) -> ReleaseIdentity | None:
+        return (await panel_ops._read_release_identities(self.shell))[component]
+
+
+@pytest.fixture
+async def unitless(
+    hass: HomeAssistant, tmp_path: Path, payload_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[_UnitlessWatchdog]:
+    from custom_components.brilliant_mqtt import fleet_manager
+    from custom_components.brilliant_mqtt.const import CONF_COMPONENTS, CONF_SSH_HOST_KEY
+    from tests.test_manager import _fleet_panel_manager
+    from tests.test_panel_provisioner import _FakeObserver, _health
+
+    (payload_dir / "VERSION").write_text("0.11.0")
+    (payload_dir / "RELEASE_ORDINAL").write_text("2\n")
+    shell = RehearsalShell(tmp_path / "panel")
+    release = shell.install(release=True)
+    code = release / f"{_WATCHDOG}/brilliant_{_WATCHDOG}"
+    code.mkdir(parents=True)
+    (code / "run.py").write_text("# stub\n")
+    (release / f"{_WATCHDOG_SERVICE}-release.service").write_text(
+        shell.translate(
+            (payload_dir / f"{_WATCHDOG_SERVICE}.service")
+            .read_text()
+            .replace("/var/brilliant-mqtt/", "/var/brilliant-mqtt/current/")
+        )
+    )
+    shell._pinned = _record().panel_request.public_key
+    _, manager = _fleet_panel_manager(
+        hass,
+        panel_overrides={
+            CONF_SSH_HOST_KEY: shell._pinned,
+            CONF_COMPONENTS: {"bridge": True, _WATCHDOG: True},
+        },
+    )
+    await shell.connect()
+    provisioner = _Harness().provisioner(manager._ssh_lock)
+    provisioner._journal = ProvisioningJournal(hass)
+    provisioner._operations = panel_ops
+    provisioner._health_observer_factory = lambda _slug: _FakeObserver([], _health())
+    monkeypatch.setattr(fleet_manager, "_get_recovery_provisioner", lambda _hass: provisioner)
+    monkeypatch.setattr(manager, "_connect_for_repair", AsyncMock(return_value=shell))
+    monkeypatch.setattr(
+        manager, "_async_stage_broker_ca", AsyncMock(return_value="MQTT_TLS_ENABLED=0\n")
+    )
+    try:
+        yield _UnitlessWatchdog(shell, manager, payload_dir)
+    finally:
+        await manager.async_shutdown()
+
+
+@pytest.mark.parametrize("same_code", [True, False])
+async def test_update_installs_a_selected_watchdog_without_a_unit(
+    unitless: _UnitlessWatchdog, same_code: bool
+) -> None:
+    """The update itself moves the bridge off the release the watchdog was read from."""
+    if not same_code:
+        run = unitless.payload / f"{_WATCHDOG}/brilliant_{_WATCHDOG}/run.py"
+        run.write_text("# new release\n")
+    before = await unitless.identity()
+    assert before is not None and before.layout == "release_link" and not unitless.running()
+
+    await unitless.manager.async_update_agent()
+
+    bridge, watchdog = await unitless.identity("bridge"), await unitless.identity()
+    assert bridge is not None and bridge.layout == "legacy_fixed"
+    assert watchdog is not None and watchdog.layout == "legacy_fixed"
+    assert (watchdog.version, watchdog.release_ordinal) == ("0.11.0", 2)
+    assert unitless.running()
+
+
+async def test_turning_a_watchdog_on_again_starts_it_from_the_release(
+    unitless: _UnitlessWatchdog,
+) -> None:
+    """Matching code in the release is not enough: the watchdog also needs its unit."""
+    for tree in ("app", "vendor"):
+        shutil.copytree(unitless.release / tree, unitless.payload / tree, dirs_exist_ok=True)
+    await unitless.manager.async_remove_component(_WATCHDOG)
+    assert not unitless.running()
+
+    await unitless.manager.async_install_component(_WATCHDOG)
+
+    assert unitless.running()
+    assert "/current/" in unitless.unit.read_text()

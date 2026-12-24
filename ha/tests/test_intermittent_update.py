@@ -51,6 +51,7 @@ from tests.test_panel_provisioner import _FakeObserver, _Harness, _health
 _PRIVATE = "synthetic-private-transport-detail"
 _INCUMBENT = ReleaseIdentity("0.10.2", None, "a" * 64, "b" * 32, "legacy_fixed")
 _BASELINE = RollbackBaseline("d" * 32, "e" * 64, {"bridge": _INCUMBENT})
+_ENABLE = "systemctl enable brilliant-mqtt"
 _RESTART = "systemctl restart brilliant-mqtt"
 _WATCHDOG_RESTART = "systemctl restart brilliant-bus-watchdog"
 
@@ -91,6 +92,8 @@ class _Panel(FakeShell):
             self.audits.append(json.loads(self.identity_uploads[-1][1])["transaction"])
             if "audit" in self.faults:
                 raise asyncssh.ConnectionLost(_PRIVATE)
+        if command == _ENABLE and "enable" in self.faults:
+            return RunResult(1, "", _PRIVATE)
         if command == _RESTART and "restart" in self.faults:
             raise TimeoutError(_PRIVATE)
         if "BRILLIANT_BRIDGE_PUBLISH" in command and "swap" in self.faults:
@@ -250,6 +253,13 @@ async def test_repeat_update_during_healthy_soak_is_not_a_repair(run: _Run) -> N
     assert await run.journal.async_retained_records() == retained
 
 
+async def test_update_starts_the_bridge_at_boot_too(run: _Run) -> None:
+    """After an uninstall the panel has no enabled unit that an update could keep."""
+    await run.update()
+    assert run.panel.commands.count(_ENABLE) == run.panel.commands.count(_RESTART) == 1
+    assert run.panel.commands.index(_ENABLE) < run.panel.commands.index(_RESTART)
+
+
 @pytest.mark.parametrize("stop", ["none", "attempts", "deadline"])
 async def test_one_budget_across_connect_layout_and_archive(run: _Run, stop: str) -> None:
     run.initial_failures = 3 if stop == "attempts" else 2
@@ -351,7 +361,7 @@ async def test_admission_inventory_failure_never_captures(
     assert not await run.journal.async_retained_records() and not await run.journal.async_load()
 
 
-@pytest.mark.parametrize("fault", ["swap", "restart", "stale", "checkpoint"])
+@pytest.mark.parametrize("fault", ["swap", "enable", "restart", "stale", "checkpoint"])
 async def test_post_write_fault_never_reapplies_candidate(run: _Run, fault: str) -> None:
     run.panel.faults.add(fault)
     async with asyncio.timeout(20):
@@ -360,7 +370,7 @@ async def test_post_write_fault_never_reapplies_candidate(run: _Run, fault: str)
     assert _PRIVATE not in str(raised.value.translation_placeholders)
     assert _PRIVATE not in str(run.manager.update_status) + str(run.manager.problem_reason)
     assert len(run.panel.bridge_publications) == 1
-    assert run.panel.commands.count(_RESTART) == int(fault != "swap")
+    assert run.panel.commands.count(_RESTART) == int(fault not in ("swap", "enable"))
     assert run.panel.captures == run.panel.restores == 1
     assert run.panel.release_identities["bridge"] == _INCUMBENT.as_dict()
     assert 100 not in run.progress and not run.waits

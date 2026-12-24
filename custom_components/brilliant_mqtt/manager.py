@@ -2016,7 +2016,9 @@ class PanelManager:
                     pin
                     and request.public_key == pin
                     and request.slug == self.panel
-                    and request.fingerprint == self.store.data.get(CONF_IDENTITY_FINGERPRINT)
+                    # A per-panel entry stores only the pinned key checked above.
+                    and self.store.data.get(CONF_IDENTITY_FINGERPRINT, request.fingerprint)
+                    == request.fingerprint
                 ):
                     if intent is not None and intent.allow_rollover:
                         bind_soak(self, matches[0], intent)
@@ -2394,6 +2396,8 @@ class PanelManager:
                             _p(85)
                             _p(90)
                             await intent.check_candidate(str(_payload_dir()))
+                            # An uninstalled panel has no enabled unit to inherit.
+                            await panel_ops.enable(shell)
                             await panel_ops.restart(shell)
                             try:
                                 retirement_result = (

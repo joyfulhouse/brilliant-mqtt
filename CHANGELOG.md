@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+These problems were found by rehearsing the direct upgrade from 0.12.3 against a
+simulated panel. None of the fixes has been tested on a real panel.
+
+### Fixed
+
+- Turning a panel watchdog off no longer blocks later work on that panel. Before,
+  turning it back on, or updating the bridge while it was off, could stop with
+  `release_identity_read_failed`. On a panel added through **Add panel**, turning
+  it back on stopped with `release_identity_blocked`.
+- Turning a watchdog on no longer reports success without installing and starting
+  its service. This could happen on a panel that still runs the release from
+  **Add panel**.
+- Updating a panel whose watchdogs were installed before 0.10.1, and so have no
+  `VERSION` file, no longer fails with `release_identity_changed` and rolls back.
+- An older per-panel entry can now replace the healthy rollback point of its
+  previous update automatically, as a fleet entry already could. Before, every
+  update needed a manual finalize first.
+- An update after an uninstall now also enables the bridge at boot. Before, the
+  bridge did not start by itself after a panel reboot; only a repair turned that
+  on.
+
 ## [0.18.5] - 2026-12-23
 
 Integration and panel agent 0.18.5 use ordinal 20. Voice stays at 0.1.1
