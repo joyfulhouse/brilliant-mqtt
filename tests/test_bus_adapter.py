@@ -48,6 +48,7 @@ from tests.fakes import (
     _RawPeripheral,
     _settle,
     _StartHarness,
+    finishes,
 )
 from tests.test_write_admission import _Harness
 
@@ -1727,12 +1728,11 @@ class TestPartialStartupUnwind:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """#391: a bus that never answers must end the session, not silence it."""
-        monkeypatch.setattr(bus_mod, "_START_TIMEOUT_S", 0.05)
         harness = _StartHarness(monkeypatch, block_proc_start=True)
-        adapter = RpcBusAdapter()
+        adapter = RpcBusAdapter(start_timeout_s=0.05)
 
-        with pytest.raises(TimeoutError, match="connection start"):
-            await asyncio.wait_for(adapter.start(), timeout=5)
+        with pytest.raises(bus_mod.PanelCallTimeoutError, match="connection start"):
+            await finishes(adapter.start())
 
         _assert_unwound(harness, adapter)
         await _settle()
@@ -1742,12 +1742,11 @@ class TestPartialStartupUnwind:
     async def test_start_call_ignoring_cancellation_fences_the_next_start(
         self, monkeypatch: pytest.MonkeyPatch, stage: str
     ) -> None:
-        monkeypatch.setattr(bus_mod, "_START_TIMEOUT_S", 0.05)
         harness = _StartHarness(monkeypatch, wedge_at=stage)
-        adapter = RpcBusAdapter(extra_device_ids=("ble_mesh",))
+        adapter = RpcBusAdapter(extra_device_ids=("ble_mesh",), start_timeout_s=0.05)
         try:
-            with pytest.raises(TimeoutError, match="did not finish in time"):
-                await asyncio.wait_for(adapter.start(), timeout=5)
+            with pytest.raises(bus_mod.PanelCallTimeoutError, match="did not finish in time"):
+                await finishes(adapter.start())
             _assert_unwound(harness, adapter)
             with pytest.raises(bus_mod.BusStartFencedError):
                 await RpcBusAdapter().start()
@@ -1755,6 +1754,12 @@ class TestPartialStartupUnwind:
             harness.shutdown_release.set()
             await _settle(5)
         assert adapter._resource_close_tasks == set()
+        # A start that finished late may have reopened its resource: close it again.
+        assert harness.procs[0].shutdowns == (2 if stage == "proc_start" else 1)
+        assert harness.observers[0].shutdowns == (2 if stage == "obs_start" else 1)
+        # A late own subscription must not go on to the mesh device.
+        assert ("ble_mesh" in harness.subscribed) is (stage == "ble_mesh")
+        adapter = RpcBusAdapter()
         await adapter.start()
         await adapter.shutdown()
 

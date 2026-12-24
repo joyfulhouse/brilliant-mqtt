@@ -7,32 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- The agent no longer stays offline when the panel's own message bus never
-  answers while the agent connects to it. After 30 seconds it closes the session
-  and tries again. Before, it waited without a limit: the process kept running,
-  **Repair bridge** could not help, and only a restart of the service or the panel
-  did.
-- Closing a virtual slider that never finishes no longer keeps the agent offline
-  ([#391](https://github.com/joyfulhouse/brilliant-mqtt/issues/391)). This affects
-  only panels that use virtual sliders.
-
-Both problems were found by reading the code and confirmed in local tests, not
-on a real panel.
-
 ## [0.18.6] - 2026-12-24
 
 Integration and panel agent 0.18.6 use ordinal 21. Voice stays at 0.1.1
-and the separate preview client stays at 0.1.1. On the panel only the bridge's
-version changes; the bus watchdog, Wi-Fi watchdog and other components are
-unchanged.
+and the separate preview client stays at 0.1.1. On the panel the bridge itself
+changes; the bus watchdog, Wi-Fi watchdog and other components are unchanged.
 
-These problems were found by rehearsing the direct upgrade from 0.12.3 against a
-simulated panel. None of the fixes has been tested on a real panel.
+The integration problems were found by rehearsing the direct upgrade from 0.12.3
+against a simulated panel. The two agent problems were found by reading the code
+and confirmed in local tests. None of the fixes has been tested on a real panel.
 
 ### Fixed
 
+- **Agent:** it no longer stays offline when the panel's own message bus does not
+  answer while the agent connects to it. After 30 seconds it closes the session
+  and tries again, with up to 240 seconds for later attempts so that a slow panel
+  can still start. Before, it waited without a limit: its process kept running, so
+  **Repair bridge** could not help. Only restarting the service or the panel did,
+  or the bus watchdog, if enabled, by rebooting the panel after about 30 minutes.
+- **Agent:** closing a virtual slider that never finishes no longer keeps the
+  agent offline ([#391](https://github.com/joyfulhouse/brilliant-mqtt/issues/391)).
+  This affects only panels that use virtual sliders.
 - Turning a panel watchdog off no longer blocks later work on that panel. Before,
   turning it back on, or updating the bridge while it was off, could stop with
   `release_identity_read_failed`. On a panel added through **Add panel**, turning

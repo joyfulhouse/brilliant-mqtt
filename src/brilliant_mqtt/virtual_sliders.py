@@ -40,6 +40,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from brilliant_mqtt.bus import fence_bus_start
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import atomic_write_json
 from brilliant_mqtt.discovery import availability_topic, device_block, state_topic
@@ -368,6 +369,7 @@ class _SliderClassifier:
         self._mode_epoch = 0
         self._position_epoch = 0
         self._tasks: set[asyncio.Task[None]] = set()
+        self._closed = False
         self._tap_timer: asyncio.Task[None] | None = None
         self._intensity_timer: asyncio.Task[None] | None = None
         self._last_Tap_ts: float = 0.0
@@ -399,6 +401,10 @@ class _SliderClassifier:
                     self._spec.slider_id,
                     event,
                 )
+        if self._closed:
+            # A stuck write returned late. Its state is older than what the
+            # next session may have saved.
+            return
         self._state.last_event = event
         self._state.event_seq += 1
         await self._on_classified(settled if settled is not None else replace(self._state))
@@ -417,6 +423,7 @@ class _SliderClassifier:
 
     async def shutdown(self) -> None:
         """Stop pending timers and any notifications still being published."""
+        self._closed = True
         self._mode_epoch += 1
         tasks = tuple(self._tasks)
         for task in tasks:
@@ -430,6 +437,8 @@ class _SliderClassifier:
                     self._spec.slider_id,
                     len(pending),
                 )
+            for task in pending:
+                fence_bus_start(task)
 
     def cancel(self, *, preserve_contact: bool = False) -> None:
         """Cancel any pending tap-window or intensity settle timer."""

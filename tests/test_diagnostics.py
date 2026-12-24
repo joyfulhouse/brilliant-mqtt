@@ -849,7 +849,10 @@ async def test_session_wires_one_recorder_and_shutdown_adds_no_diagnostic_publis
     injected: list[ResponseDiagnostics | None] = []
 
     def bus_factory(
-        *, extra_device_ids: tuple[str, ...], diagnostics: ResponseDiagnostics | None = None
+        *,
+        extra_device_ids: tuple[str, ...],
+        diagnostics: ResponseDiagnostics | None = None,
+        start_timeout_s: float,
     ) -> FakeBus:
         injected.append(diagnostics)
         return bus

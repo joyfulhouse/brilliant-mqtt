@@ -16,7 +16,7 @@ import types
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 import aiomqtt
 import paho.mqtt.client as paho
@@ -34,6 +34,8 @@ from brilliant_mqtt.model import (
     Variable,
 )
 from brilliant_mqtt.write_admission import AdmissionTicket, WriteClass
+
+_T = TypeVar("_T")
 
 
 class FakeBus:
@@ -689,6 +691,7 @@ class _StartHarness:
                 self.loop = loop
                 self.started = False
                 self.shut_down = False
+                self.shutdowns = 0
                 harness.observers.append(self)
 
             async def start(self, proc: Any, _extra: Any) -> None:
@@ -734,6 +737,7 @@ class _StartHarness:
 
             async def shutdown(self) -> None:
                 harness.obs_shutdown_started.set()
+                self.shutdowns += 1
                 if harness.obs_shutdown_raises is not None:
                     raise harness.obs_shutdown_raises
                 if harness.hang_obs_shutdown:
@@ -759,6 +763,7 @@ class _StartHarness:
                 self.my_name = my_name
                 self.started = False
                 self.shut_down = False
+                self.shutdowns = 0
                 self.reconnect_cbs: list[Any] = []
                 harness.procs.append(self)
 
@@ -778,6 +783,7 @@ class _StartHarness:
 
             async def shutdown(self) -> None:
                 harness.proc_shutdown_started.set()
+                self.shutdowns += 1
                 if harness.hang_proc_shutdown:
                     try:
                         await harness.shutdown_release.wait()
@@ -839,6 +845,16 @@ class _AiomqttClientInternals(Protocol):
     _queue: mqttio._BoundedTransportQueue
 
     def _on_message(self, client: object, userdata: object, message: paho.MQTTMessage) -> None: ...
+
+
+async def finishes(call: Awaitable[_T], timeout_s: float = 5.0) -> _T:
+    """Fail, instead of hanging like wait_for, if *call* ignores cancellation."""
+    task = asyncio.ensure_future(call)
+    await asyncio.wait({task}, timeout=timeout_s)
+    if not task.done():
+        task.cancel()
+        raise AssertionError(f"still waiting after {timeout_s:.0f}s")
+    return task.result()
 
 
 async def _settle(n: int = 3) -> None:
