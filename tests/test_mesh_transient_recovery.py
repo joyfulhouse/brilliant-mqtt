@@ -10,7 +10,14 @@ import pytest
 from brilliant_mqtt.bridge import Bridge
 from brilliant_mqtt.bus import RpcBusAdapter
 from tests.fakes import FakeMqtt, _RawDevice, _RawVariable, _StartHarness
-from tests.test_mesh_capacity_removal import _Rig, _until, capacity_rig
+from tests.test_mesh_capacity_removal import (
+    _ModifiedVariable,
+    _report,
+    _Rig,
+    _until,
+    _WireVariable,
+    capacity_rig,
+)
 
 __all__ = ["capacity_rig"]
 
@@ -24,6 +31,11 @@ def _retained(mqtt: FakeMqtt) -> dict[str, str]:
     return {topic: payload for topic, payload, retain in mqtt.published if retain}
 
 
+def _load_variables(rig: _Rig) -> dict[str, _RawVariable]:
+    assert rig.raw.peripherals is not None
+    return rig.raw.peripherals["load"].variables
+
+
 @pytest.mark.parametrize("odd", ["none", "absent", "read_only"])
 @pytest.mark.parametrize("pass_kind", ["poll", "reconcile"])
 async def test_next_good_poll_restores_a_withdrawn_load(
@@ -31,7 +43,7 @@ async def test_next_good_poll_restores_a_withdrawn_load(
 ) -> None:
     rig = capacity_rig
     await rig.drain()
-    variables = rig.raw.peripherals["load"].variables
+    variables = _load_variables(rig)
     good = variables["on"]
     if odd == "none":
         variables["on"] = _RawVariable(None)
@@ -140,7 +152,7 @@ async def test_write_from_an_old_session_does_not_cancel_the_poll(
         await publish(topic, payload, retain=retain, qos=qos)
 
     monkeypatch.setattr(rig.mqtt, "publish", hold)
-    rig.raw.peripherals["load"].variables["motion_score"] = _RawVariable("99")
+    _load_variables(rig)["motion_score"] = _RawVariable("99")
     poll = asyncio.create_task(rig.bridge.poll_once())
     await asyncio.wait_for(entered.wait(), 2)
     harness.write_release.set()
@@ -156,3 +168,51 @@ async def test_write_from_an_old_session_does_not_cancel_the_poll(
     await rig.drain()
     states = [p for t, p, _ in rig.mqtt.published if t == "brilliant/mesh/load/state"]
     assert json.loads(states[-1])["motion_score"] == 99
+
+
+@pytest.mark.parametrize("held", ["config", "unsubscribe"])
+async def test_good_poll_during_a_withdrawal_still_restores_the_load(
+    capacity_rig: _Rig, monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    rig = capacity_rig
+    await rig.drain()
+    variables = _load_variables(rig)
+    good = variables["on"]
+    entered, release = asyncio.Event(), asyncio.Event()
+    publish, unsubscribe = rig.mqtt.publish, rig.mqtt.unsubscribe
+
+    async def hold_publish(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
+        await publish(topic, payload, retain=retain, qos=qos)
+        if held == "config" and (topic, payload) == (_LIGHT_CONFIG, "") and not entered.is_set():
+            entered.set()
+            await release.wait()
+
+    async def hold_unsubscribe(topic: str) -> None:
+        await unsubscribe(topic)
+        if held == "unsubscribe" and topic == _LOAD_SET and not entered.is_set():
+            entered.set()
+            await release.wait()
+
+    monkeypatch.setattr(rig.mqtt, "publish", hold_publish)
+    monkeypatch.setattr(rig.mqtt, "unsubscribe", hold_unsubscribe)
+    variables["on"] = _RawVariable("1")
+    variables["on"].externally_settable = False
+    report = _report("load")
+    report.modified_variables = [
+        _ModifiedVariable("on", _WireVariable("on", "1", externally_settable=False))
+    ]
+    push = asyncio.create_task(rig.notify([report]))
+    await asyncio.wait_for(entered.wait(), 2)
+
+    # The good read lands before the withdrawal has finished its cleanup.
+    variables["on"] = good
+    poll = asyncio.create_task(rig.bridge.poll_once())
+    for _ in range(100):
+        await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(poll, push)
+    await rig.drain()
+    await rig.bridge.poll_once()
+    await rig.drain()
+    assert _retained(rig.mqtt)[_LIGHT_CONFIG]
+    assert _LOAD_SET in rig.mqtt.subscriptions

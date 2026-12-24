@@ -537,7 +537,7 @@ class FakePeripheralHost:
 class _RawVariable:
     """Duck-typed stand-in for a bus Variable (normalize_peripheral contract)."""
 
-    def __init__(self, value: str) -> None:
+    def __init__(self, value: str | None) -> None:
         self.value = value
         self.externally_settable = True
 

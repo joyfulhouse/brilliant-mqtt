@@ -20,7 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recover if the broker lost or overwrote it. Commands stay available meanwhile.
 - A panel whose bus reports no mesh device publishes the mesh `offline` status
   once instead of on every poll.
-- Mesh commands dropped because a bus read failed are logged as a warning.
+- An accepted command that is cancelled before it is sent, for example because
+  a bus read failed, is logged as a warning instead of only at debug level.
 - When removing an unactivated onboarding baseline fails with
   `snapshot_probe_failed`, the refusal now says which probe branch refused:
   the panel probe's exit status (41, 45, 46 or a traceback), `no exit status`

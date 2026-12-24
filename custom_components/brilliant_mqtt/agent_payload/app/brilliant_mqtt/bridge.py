@@ -1166,12 +1166,13 @@ class Bridge:
                 )
                 pending.delivered_generation = None
         if device.device_id == _MESH_DEVICE_ID:
-            if (
-                not self._is_mesh_monitor(device)
-                and device.peripheral_id in self._mesh_primary_cleared
+            if not self._is_mesh_monitor(device) and (
+                device.peripheral_id in self._mesh_primary_cleared
+                or (previous is not None and self._is_mesh_monitor(previous))
             ):
-                # An odd read withdrew this control. Rebuild its discovery and
-                # subscription on the next poll instead of waiting for a resync.
+                # An odd read withdrew this control, or is still withdrawing it.
+                # Rebuild its discovery and subscription on the next poll
+                # instead of waiting for a resync.
                 self._mesh_primary_cleared.discard(device.peripheral_id)
                 self._mesh_acquire_pending = self._panel == _MESH_PANEL
             self._mesh.reserve(device.peripheral_id)
