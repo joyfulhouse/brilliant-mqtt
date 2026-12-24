@@ -27,7 +27,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple
 
 from brilliant_mqtt.bus_fence import RESOURCE_CLOSE_TASKS as _RESOURCE_CLOSE_TASKS
-from brilliant_mqtt.bus_fence import fence_bus_start
+from brilliant_mqtt.bus_fence import fence_bus_start, run_bounded
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.diagnostics import ResponseDiagnostics, WriteOutcome
 from brilliant_mqtt.model import (
@@ -112,6 +112,10 @@ _PENDING_SETTLE_TIMEOUT_S = 2.0
 _RESOURCE_CLOSE_TIMEOUT_S = 2.0
 # How long closing one hosted virtual peripheral may hold up session teardown.
 _HOSTED_CLOSE_TIMEOUT_S = 5.0
+# How long hosting one virtual peripheral may take. A start that never returned
+# kept the session from polling while the panel still showed as online (#391).
+# Generous: the live pilot tools under tools/ allow 10 s for the same call.
+_HOSTED_START_TIMEOUT_S = 30.0
 # Upper bound on the normalized set-variables receipt (issue #46): the RPC
 # response type is closed-source and undocumented, so only a bounded repr
 # string ever crosses the adapter boundary.
@@ -982,7 +986,7 @@ class RpcBusAdapter:
         start_deadline = loop.time() + _START_TIMEOUT_S
 
         async def step(call: Awaitable[Any], label: str, resource: Any = None) -> None:
-            await _run_bounded(
+            await run_bounded(
                 call,
                 max(0.0, start_deadline - loop.time()),
                 label,
@@ -2165,31 +2169,6 @@ class RpcBusAdapter:
         await self._close_bus_resources()
 
 
-async def _run_bounded(
-    call: Awaitable[Any],
-    timeout_s: float,
-    label: str,
-    late_close: Callable[[], Awaitable[None]] | None = None,
-) -> Any:
-    """Await one panel-library call for at most *timeout_s* seconds.
-
-    ``asyncio.wait_for`` would still wait for a call that ignores cancellation.
-    Such a call is fenced instead, like an unfinished resource close.
-    """
-    task = asyncio.ensure_future(call)
-    try:
-        await asyncio.wait({task}, timeout=timeout_s)
-        if not task.done():
-            raise TimeoutError(f"{label} did not finish in time")
-        return task.result()
-    finally:
-        if not task.done():
-            task.cancel()
-            fence_bus_start(task, late_close)
-        elif not task.cancelled():
-            task.exception()
-
-
 async def _await_if_coroutine(result: Any) -> None:
     """Await a borrowed firmware method's result when it is a coroutine."""
     if hasattr(result, "__await__"):
@@ -2308,7 +2287,14 @@ class HostedVirtualPeripheralAdapter(VirtualPeripheralHostProtocol):
         )
         self._host = host
         try:
-            await host.start()
+            await run_bounded(
+                host.start(),
+                _HOSTED_START_TIMEOUT_S,
+                f"starting hosted virtual peripheral {startable_id}",
+                # A start that finishes after the rollback below has hosted the
+                # device again. Close it before the next session may host the same id.
+                lambda: self._close_host(host),
+            )
         except BaseException:
             try:
                 await asyncio.wait_for(self.shutdown(), timeout=5.0)
@@ -2338,7 +2324,7 @@ class HostedVirtualPeripheralAdapter(VirtualPeripheralHostProtocol):
         if host is None:
             self._instance = None
             return
-        await _run_bounded(
+        await run_bounded(
             self._close_host(host),
             _HOSTED_CLOSE_TIMEOUT_S,
             f"closing hosted virtual peripheral {self._spec.peripheral_id}",

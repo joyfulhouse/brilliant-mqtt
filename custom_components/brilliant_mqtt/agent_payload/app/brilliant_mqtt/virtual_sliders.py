@@ -40,7 +40,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from brilliant_mqtt.bus_fence import fence_bus_start
+from brilliant_mqtt.bus_fence import fence_bus_start, run_bounded
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import atomic_write_json
 from brilliant_mqtt.discovery import availability_topic, device_block, state_topic
@@ -72,6 +72,8 @@ _EMIT_ORDER_WAIT_S = 5.0
 # How long shutdown waits for cancelled timers and notifications. A hosted
 # write may ignore cancellation and must not hold up session teardown (#391).
 _SHUTDOWN_WAIT_S = 5.0
+# How long the start may wait for the first writes to a hosted slider (#391).
+_HOSTED_WRITE_TIMEOUT_S = 10.0
 
 _TAP_COUNT_NAMES: dict[int, str] = {
     1: "single_tap",
@@ -930,6 +932,10 @@ class VirtualSliderController:
             if target == state.raw_intensity:
                 return
 
+    async def _arm_host(self, slider_id: str) -> None:
+        await self._hosts[slider_id].set_variable("on", 1)
+        await self._sync_intensity(slider_id)
+
     async def start(self) -> None:
         """Host virtual peripherals, seed scene watermark, bind sliders, and publish discovery."""
         try:
@@ -989,8 +995,11 @@ class VirtualSliderController:
                 await host.start()
                 self._hosts[sid] = host
                 if st.mode is not SliderMode.PASSTHROUGH:
-                    await host.set_variable("on", 1)
-                    await self._sync_intensity(sid)
+                    await run_bounded(
+                        self._arm_host(sid),
+                        _HOSTED_WRITE_TIMEOUT_S,
+                        f"first write to virtual slider {sid}",
+                    )
 
                 st.binding_ready = bool(await self._apply_slider_binding(spec, st.mode))
                 self._save_state_if_changed()
@@ -1289,11 +1298,13 @@ class VirtualSliderController:
         classifier = self._classifiers.get(slider_id)
         if classifier is not None:
             classifier.cancel(preserve_contact=preserve_contact)
+        # Save before the hosted write: a write that returns after the next
+        # session has started must not replace a newer choice (#391).
+        self._save_state_if_changed()
         host = self._hosts.get(slider_id)
         if host is not None and new_mode is not SliderMode.PASSTHROUGH:
             await host.set_variable("on", 1)
             await self._sync_intensity(slider_id)
-        self._save_state_if_changed()
         await self._publish_state(slider_id, event=None)
 
     async def _handle_brightness_command(self, slider_id: str, payload: str) -> None:
@@ -1335,11 +1346,11 @@ class VirtualSliderController:
         clf = self._classifiers.get(slider_id)
         if clf is not None:
             clf.cancel_intensity(new_raw=st.raw_intensity)
+        self._save_state_if_changed()  # before the hosted write, as for the mode
         host = self._hosts.get(slider_id)
         if host is not None:
             await host.set_variable("on", 1)
             await self._sync_intensity(slider_id)
-        self._save_state_if_changed()
         await self._publish_state(slider_id, event=None)
 
     # ------------------------------------------------------------------

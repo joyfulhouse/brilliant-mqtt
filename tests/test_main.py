@@ -10,6 +10,7 @@ stays registered after withdraw) publishes nothing on the mesh namespace.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -41,7 +42,16 @@ from brilliant_mqtt.model import (
 from brilliant_mqtt.protocols import CommandSubscribeError
 from brilliant_mqtt.retained_topics import RetainedLedgerError
 from brilliant_mqtt.write_admission import AdmissionTicket, WriteClass
-from tests.fakes import FakeBus, FakeClock, FakeMqtt, FakeSleeper, HeldWrites, _panel_dimmer
+from tests.fakes import (
+    FakeBus,
+    FakeClock,
+    FakeMqtt,
+    FakeSleeper,
+    HeldWrites,
+    _panel_dimmer,
+    _settle,
+    finishes,
+)
 
 HB = 10.0
 
@@ -1299,6 +1309,49 @@ class TestWriteTimeoutLatchSource:
 
         assert "panel_poll" not in harness.events
         assert harness.events[-1] == "mqtt_disconnect"
+
+
+async def test_virtual_slider_start_that_never_finishes_does_not_stop_polling(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#391: the panel must not stay online in MQTT while nothing polls."""
+    harness = _SessionHarness(
+        monkeypatch, bridge_poll_effects={"panel": [asyncio.CancelledError()]}
+    )
+    monkeypatch.setattr(harness.bus, "own_device_id", "own-device", raising=False)
+    monkeypatch.setattr(main_mod, "_SLIDER_START_TIMEOUT_S", 0.05)
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    class StuckController:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        async def start(self) -> None:
+            calls.append("start")
+            while not release.is_set():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await release.wait()
+            calls.append("hosted late")
+
+        async def shutdown(self) -> None:
+            calls.append("shutdown")
+
+    monkeypatch.setattr(main_mod, "VirtualSliderController", StuckController)
+    settings = _hot_poll_settings()
+    sliders = [{"slider_id": "fan", "slider_index": 0}]
+    object.__setattr__(settings, "virtual_sliders_json", json.dumps(sliders))
+    try:
+        with pytest.raises(asyncio.CancelledError):  # the poll effect ends the session
+            await finishes(main_mod._run_session(settings, None, None))
+        assert calls == ["start", "shutdown"]
+    finally:
+        release.set()
+        await _settle(10)
+    assert "panel_poll" in harness.events
+    # A start that went on after the shutdown may have hosted another slider.
+    assert calls == ["start", "shutdown", "hosted late", "shutdown"]
+    assert "continuing without it" in caplog.text
 
 
 class TestHotPollReadTimeoutPolicy:
