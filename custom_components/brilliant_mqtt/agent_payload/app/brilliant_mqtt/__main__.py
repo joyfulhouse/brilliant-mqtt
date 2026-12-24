@@ -13,7 +13,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
 
@@ -41,7 +41,7 @@ from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.diagnostics import ResponseDiagnostics, SessionRebuildReason
 from brilliant_mqtt.discovery import availability_topic, meta_topic
 from brilliant_mqtt.heartbeat import MAX_SESSION_RETRY_BACKOFF_S, write_heartbeat, write_phase
-from brilliant_mqtt.mesh_leader import MeshLeader, MeshYield
+from brilliant_mqtt.mesh_leader import MeshLeader
 from brilliant_mqtt.motion_derive import MotionDeriver
 from brilliant_mqtt.mqttio import AioMqttAdapter
 from brilliant_mqtt.protocols import BusClient, CommandSubscribeError
@@ -87,8 +87,6 @@ class MqttConnectError(RuntimeError):
 class _SessionProgress:
     connect_failures: int = 0
     fenced_starts: int = 0
-    # Outlives a session, like the counters above (#390).
-    mesh_yield: MeshYield = field(default_factory=MeshYield)
 
     def reconciled(self) -> None:
         self.connect_failures = 0
@@ -350,7 +348,7 @@ async def _run_session(
                 availability_topic=availability_topic("mesh"),
                 on_offline=mesh_bridge_instance.repair_mesh_availability,
                 failed_reads=mesh_bridge_instance.mesh_failed_reads,
-                mesh_yield=progress.mesh_yield if progress is not None else None,
+                can_read=bus.mesh_readable,
             )
 
         scene_bridge = (

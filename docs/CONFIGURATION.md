@@ -369,20 +369,22 @@ HA device — elected by `MESH_PRIORITY`.
 - When a higher-priority panel returns, it preempts the current leader and
   control moves back automatically.
 - A leader that cannot read the mesh for 2 minutes, and in at least three reads
-  in a row, stops its heartbeat, so that another panel takes over. The mesh
-  lights are then back about 40 seconds later. With `HOT_POLL_SECONDS=0` the
-  mesh is only read every `RESYNC_SECONDS`, so this takes two resyncs instead of
-  2 minutes.
+  in a row, stops its heartbeat, so that another panel can take over. The mesh
+  entities are then back within about 80 seconds. With `HOT_POLL_SECONDS=0` the mesh is only read every `RESYNC_SECONDS`, so this
+  takes two or three resyncs instead of 2 minutes.
   - Until another panel takes over, the leader keeps trying. If you have only
-    one panel, or no other panel takes part, nothing changes for you.
-  - The panel that made room does not take the mesh back because of its better
-    priority while the other panel serves the mesh. It returns when the other
-    panel goes quiet, when the mesh stays unavailable there too, or after a
-    restart of its own agent.
-  - If no panel can read the mesh, each one waits twice as long before it makes
-    room again, up to one hour.
-  - The other panels may run an older agent. But only a leader with this version
-    or a newer one makes room.
+    one panel, or no other panel can see the mesh, it stays the leader and
+    recovers by itself.
+  - Before a standby claims the mesh, it checks whether it can read it. If it
+    can't, it checks again every 30 seconds and leaves the mesh to the others,
+    whatever its priority. It only claims without a view of the mesh if nobody
+    leads and no other panel is known, or if a leader that is gone left the mesh
+    entities marked as available.
+  - A panel that made room does not take the mesh back because of its better
+    priority while the other panel serves it. Exceptions: its agent was
+    restarted, or its connection to the bus or the broker was set up again.
+  - The other panels may run an older agent. But an older agent neither makes
+    room nor checks the mesh before it claims.
 
 ### Known gaps
 

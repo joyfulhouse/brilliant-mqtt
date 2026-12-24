@@ -18,11 +18,11 @@ import pytest
 import brilliant_mqtt.__main__ as main_module
 from brilliant_mqtt.bus import RpcBusAdapter
 from brilliant_mqtt.mesh_leader import (
+    MESH_CHECK_SECONDS,
     MESH_LEADER_TOPIC,
-    MESH_YIELD_MAX_SECONDS,
+    MESH_RETRY_SECONDS,
     MESH_YIELD_SECONDS,
     MeshLeader,
-    MeshYield,
 )
 from tests.fakes import FakeClock, FakeMqtt, _RawDevice, _StartHarness
 from tests.test_main import _hot_poll_settings, _install_session_loop_clock, _SessionLoopClock
@@ -35,6 +35,10 @@ STEP = 2.0
 AVAILABILITY = "brilliant/mesh/availability"
 # Stale claim, one confirmation heartbeat, and the ticks in between.
 TAKEOVER = 4 * HB + 4 * STEP
+HOUR = 3600.0
+# The longest outage while some panel sees the mesh: the leader's patience, one
+# check of the standby, and the takeover.
+LIMIT = MESH_YIELD_SECONDS + MESH_CHECK_SECONDS + TAKEOVER
 
 
 class _Client(FakeMqtt):
@@ -71,6 +75,14 @@ class _Broker:
             for panel in self.panels:
                 await panel.step()
 
+    async def outage(self, limit: float = 4 * HOUR) -> float:
+        """Seconds until the mesh is served, by a panel that sees it."""
+        start = self.clock()
+        while not (self.online and any(p.sees and p.leader.is_leader for p in self.panels)):
+            assert self.clock() - start < limit, f"still offline; leaders were {self.changes}"
+            await self.run(STEP)
+        return self.clock() - start
+
     @property
     def leaders(self) -> list[str]:
         return [panel.name for panel in self.panels if panel.leader.is_leader]
@@ -90,6 +102,7 @@ class _Panel:
         sees: bool,
         old: bool = False,
         read_every: float = STEP,
+        looks_fine: bool = False,
     ) -> None:
         self.broker = broker
         self.name = name
@@ -97,15 +110,18 @@ class _Panel:
         self.sees = sees
         self.old = old
         self.read_every = read_every
+        # The standby's check succeeds although leading does not work.
+        self.looks_fine = looks_fine
+        self.checks = 0
         self.up = True
         self.failed: int | None = None
         self.next_read = 0.0
-        self.mesh_yield = MeshYield()
         self.connect()
         broker.panels.append(self)
 
     def connect(self) -> None:
-        """A new session: only what the process keeps survives."""
+        """A new session starts without any memory."""
+        self.failed = None
         self.mqtt = _Client(self.broker)
         self.leader = MeshLeader(
             self.mqtt,
@@ -117,8 +133,12 @@ class _Panel:
             clock=self.broker.clock,
             availability_topic=AVAILABILITY,
             failed_reads=None if self.old else lambda: self.failed,
-            mesh_yield=self.mesh_yield,
+            can_read=None if self.old else self.check,
         )
+
+    async def check(self) -> bool:
+        self.checks += 1
+        return self.sees or self.looks_fine
 
     async def acquire(self) -> None:
         self.broker.changes.append(self.name)
@@ -147,22 +167,260 @@ async def _fleet(broker: _Broker) -> None:
         await panel.leader.start()
 
 
-async def test_healthy_standby_takes_over_and_stays() -> None:
-    broker = _Broker()
-    blind = _Panel(broker, "a", 1, sees=False)
-    _Panel(broker, "b", 2, sees=True)
+async def _goes_blind(broker: _Broker, panel: _Panel) -> None:
+    """*panel* leads, then loses its view of the mesh."""
+    assert panel.sees
     await _fleet(broker)
     await broker.run(2 * HB)
-    assert broker.leaders == ["a"]
+    assert broker.leaders == [panel.name]
+    panel.sees = False
 
-    await broker.run(MESH_YIELD_SECONDS + TAKEOVER)
+
+async def test_healthy_standby_takes_over_and_stays() -> None:
+    broker = _Broker()
+    blind = _Panel(broker, "a", 1, sees=True)
+    _Panel(broker, "b", 2, sees=True)
+    await _goes_blind(broker, blind)
+    await broker.run(2 * STEP)
+    assert not broker.online
+    assert await broker.outage() <= LIMIT
     assert broker.leaders == ["b"]
-    assert broker.online
+    checks = blind.checks
 
-    # Better rank and a recovered view are no reason for another outage.
+    # Better rank and a recovered view are no reason for another interruption.
     blind.sees = True
     await broker.run(86_400, step=5)
     assert broker.changes == ["a", "b"]
+    assert blind.checks == checks, "extra bus reads although the mesh is served"
+
+
+async def test_without_a_taker_the_leader_keeps_reading_and_recovers_at_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    broker = _Broker()
+    only = _Panel(broker, "a", 1, sees=False)
+    await _fleet(broker)
+    with caplog.at_level(logging.INFO):
+        await broker.run(86_400, step=5)
+    assert broker.changes == ["a"]
+    assert broker.leaders == ["a"]
+    # A home without mesh devices looks the same: one line, not one per read.
+    assert len([r for r in caplog.records if "no usable view" in r.getMessage()]) == 1
+
+    claims = len([p for p in only.mqtt.published if p[0] == MESH_LEADER_TOPIC])
+    only.sees = True
+    await broker.run(2 * STEP)
+    assert broker.online
+    assert len([p for p in only.mqtt.published if p[0] == MESH_LEADER_TOPIC]) == claims + 1
+
+
+async def test_only_panel_leads_again_after_a_new_session() -> None:
+    broker = _Broker()
+    only = _Panel(broker, "a", 1, sees=False)
+    await _fleet(broker)
+    await broker.run(HOUR)
+    only.connect()
+    await only.leader.start()
+    await broker.run(TAKEOVER + HB)
+    assert only.leader.is_leader
+
+
+async def test_leader_whose_sessions_keep_dying_while_blind_does_not_block_the_others() -> None:
+    broker = _Broker()
+    first = _Panel(broker, "a", 1, sees=True)
+    _Panel(broker, "b", 2, sees=True)
+    await _goes_blind(broker, first)
+    for _ in range(4):
+        await broker.run(60)
+        first.connect()
+        await first.leader.start()
+    assert broker.leaders == ["b"]
+    assert broker.online
+
+
+@pytest.mark.parametrize("blind", [2, 5])
+@pytest.mark.parametrize("hours", [0, 8])
+@pytest.mark.parametrize("order", [1, -1])
+async def test_the_only_panel_that_sees_gets_its_turn(blind: int, hours: int, order: int) -> None:
+    broker = _Broker()
+    for rank in range(blind):
+        _Panel(broker, "abcde"[rank], rank + 1, sees=False)
+    last = _Panel(broker, "z", 9, sees=not hours)
+    broker.panels.reverse() if order < 0 else None
+    await _fleet(broker)
+    if hours:
+        await broker.run(hours * HOUR, step=5)
+        assert len(broker.changes) <= 1
+        last.sees = True
+    assert await broker.outage() <= LIMIT
+    assert broker.leaders == ["z"]
+
+
+async def test_second_loss_goes_to_the_panel_that_sees_not_to_the_better_blind_one() -> None:
+    broker = _Broker()
+    _Panel(broker, "a", 1, sees=False)
+    second = _Panel(broker, "b", 2, sees=False)
+    third = _Panel(broker, "c", 3, sees=False)
+    await _fleet(broker)
+    await broker.run(HOUR)
+    second.sees = True
+    await broker.outage()
+    await broker.run(HOUR)
+    second.sees, third.sees = False, True
+    await broker.run(STEP)
+    assert await broker.outage() <= LIMIT
+    assert broker.changes == ["a", "b", "c"]
+
+
+async def test_blind_panel_joining_with_a_better_rank_interrupts_nobody() -> None:
+    broker = _Broker()
+    best = _Panel(broker, "a", 1, sees=False)
+    best.up = False
+    _Panel(broker, "b", 2, sees=True)
+    await broker.panels[1].leader.start()
+    await broker.run(60)
+    best.up = True
+    await best.leader.start()
+    await broker.run(HOUR)
+    assert broker.changes == ["b"]
+    # It is back to normal once it sees the mesh.
+    best.sees = True
+    await broker.run(MESH_CHECK_SECONDS + 2 * HB)
+    assert broker.leaders == ["a"]
+
+
+@pytest.mark.parametrize("retained", [True, False])
+async def test_new_sessions_leave_the_mesh_to_the_panel_that_serves_it(retained: bool) -> None:
+    broker = _Broker()
+    blind = _Panel(broker, "a", 1, sees=False)
+    other = _Panel(broker, "b", 2, sees=True)
+    await _fleet(broker)
+    await broker.run(HOUR)
+    assert broker.leaders == ["b"]
+    if not retained:
+        broker.retained.clear()  # a broker restart without persistence
+        other.connect()
+        await other.leader.start()
+    blind.connect()
+    await blind.leader.start()
+    # Only the other panel's own restart costs time.
+    await broker.run(HB + 2 * STEP)
+    for _ in range(600):
+        await broker.run(STEP)
+        assert broker.online
+    assert broker.leaders == ["b"]
+
+
+async def test_time_spent_blind_long_ago_does_not_count() -> None:
+    broker = _Broker()
+    best = _Panel(broker, "a", 1, sees=True)
+    best.up = False
+    second = _Panel(broker, "b", 2, sees=False)
+    third = _Panel(broker, "c", 3, sees=True)
+    third.up = False
+    await second.leader.start()
+    await broker.run(MESH_YIELD_SECONDS)
+    second.connect()  # the session dies while blind
+    best.up = second.sees = True
+    await best.leader.start()
+    await second.leader.start()
+    await broker.run(2 * HOUR)
+    assert broker.leaders == ["a"]
+    best.up, third.up = False, True
+    await third.leader.start()
+    await broker.run(TAKEOVER)
+    assert second.leader.is_leader
+    second.sees = False
+    await broker.run(MESH_YIELD_SECONDS)
+    assert broker.changes[-1] == "b"
+    assert await broker.outage() <= LIMIT
+
+
+async def test_a_panel_that_only_seems_to_see_the_mesh_does_not_block_the_others() -> None:
+    broker = _Broker()
+    _Panel(broker, "a", 1, sees=False, looks_fine=True)
+    _Panel(broker, "b", 2, sees=False, looks_fine=True)
+    last = _Panel(broker, "c", 3, sees=False)
+    await _fleet(broker)
+    await broker.run(24 * HOUR, step=5)
+    # Each of the two tries again at most once per hour.
+    assert len(broker.changes) <= 2 * 24 * HOUR / MESH_RETRY_SECONDS + 2
+    last.sees = True
+    assert await broker.outage() <= 2 * LIMIT
+    await broker.run(24 * HOUR, step=5)
+    assert broker.changes[-1] == "c"
+
+
+@pytest.mark.parametrize("old_rank", [1, 3])
+async def test_blind_old_agent_does_not_make_leadership_bounce(old_rank: int) -> None:
+    broker = _Broker()
+    first = _Panel(broker, "a", 2, sees=False)
+    _Panel(broker, "b", old_rank, sees=False, old=True)
+    await _fleet(broker)
+    await broker.run(24 * HOUR, step=5)
+    assert len(broker.changes) <= 3
+    first.sees = True
+    if old_rank == 3:
+        assert await broker.outage() <= LIMIT
+
+
+async def test_dead_leader_does_not_leave_online_behind_when_only_blind_panels_remain() -> None:
+    broker = _Broker()
+    first = _Panel(broker, "a", 1, sees=True)
+    _Panel(broker, "b", 2, sees=False)
+    _Panel(broker, "c", 3, sees=False)
+    await _fleet(broker)
+    await broker.run(HOUR)
+    first.up = False
+    await broker.run(TAKEOVER + HB)
+    assert not broker.online
+    await broker.run(24 * HOUR, step=5)
+    assert broker.changes == ["a", "b"]
+
+
+async def test_refused_availability_watch_does_not_interrupt_the_serving_panel() -> None:
+    broker = _Broker()
+    first = _Panel(broker, "a", 1, sees=True)
+    _Panel(broker, "b", 2, sees=True)
+    await _goes_blind(broker, first)
+    await first.mqtt.unsubscribe(AVAILABILITY)
+    first.leader._shared_online = None
+    await broker.run(HOUR)
+    first.sees = True
+    await broker.run(24 * HOUR, step=5)
+    assert broker.changes == ["a", "b"]
+
+
+async def test_failing_check_counts_as_blind(monkeypatch: pytest.MonkeyPatch) -> None:
+    broker = _Broker()
+    first = _Panel(broker, "a", 1, sees=True)
+    _Panel(broker, "b", 2, sees=True)
+
+    async def fail() -> bool:
+        raise TimeoutError("no answer")
+
+    monkeypatch.setattr(first.leader, "_can_read", fail)
+    await _fleet(broker)
+    await broker.run(HOUR)
+    assert broker.changes == ["b"]
+
+
+async def test_bus_check_reaches_no_bridge(capacity_rig: _Rig) -> None:
+    rig = capacity_rig
+    await rig.drain()
+    published, sequence = len(rig.mqtt.published), rig.adapter.capture_sequence
+    members = rig.raw.peripherals
+    assert await rig.adapter.mesh_readable()
+    for unusable in (None, {}, {str(n): _load() for n in range(257)}):
+        rig.raw.peripherals = unusable
+        assert not await rig.adapter.mesh_readable()
+    rig.raw.peripherals = members
+    rig.adapter._mesh_subscription_pending = True
+    assert not await rig.adapter.mesh_readable()
+    await rig.drain()
+    assert rig.adapter.capture_sequence == sequence
+    assert len(rig.mqtt.published) == published
+    assert rig.bridge.mesh_native_ready()
 
 
 async def test_two_bad_reads_or_a_short_gap_keep_the_leader() -> None:
@@ -186,104 +444,20 @@ async def test_two_bad_reads_or_a_short_gap_keep_the_leader() -> None:
 
 async def test_without_hot_poll_the_third_failed_resync_yields() -> None:
     broker = _Broker()
-    _Panel(broker, "a", 1, sees=False, read_every=900)
+    leader = _Panel(broker, "a", 1, sees=True, read_every=900)
     _Panel(broker, "b", 2, sees=True)
-    await _fleet(broker)
-    await broker.run(2 * 900 - HB)
+    await _goes_blind(broker, leader)
+    await broker.run(3 * 900 - 2 * HB)
     assert broker.leaders == ["a"]
     await broker.run(3 * HB + TAKEOVER)
     assert broker.leaders == ["b"]
 
 
-async def test_without_a_taker_the_leader_keeps_reading_and_recovers_at_once(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    broker = _Broker()
-    only = _Panel(broker, "a", 1, sees=False)
-    await _fleet(broker)
-    with caplog.at_level(logging.INFO):
-        await broker.run(86_400, step=5)
-    assert broker.changes == ["a"]
-    assert broker.leaders == ["a"]
-    # A home without mesh devices looks the same: one line, not one per try.
-    assert len([r for r in caplog.records if "no usable view" in r.getMessage()]) == 1
-
-    claims = len([p for p in only.mqtt.published if p[0] == MESH_LEADER_TOPIC])
-    only.sees = True
-    await broker.run(2 * STEP)
-    assert broker.online
-    assert len([p for p in only.mqtt.published if p[0] == MESH_LEADER_TOPIC]) == claims + 1
-
-
-@pytest.mark.parametrize("rebuilt", [False, True])
-async def test_a_panel_that_joins_later_can_still_take_over(rebuilt: bool) -> None:
-    broker = _Broker()
-    blind = _Panel(broker, "a", 1, sees=False)
-    late = _Panel(broker, "b", 2, sees=True)
-    late.up = False
-    await broker.panels[0].leader.start()
-    await broker.run(7_200)
-    if rebuilt:
-        blind.failed = None
-        blind.connect()
-        await blind.leader.start()
-    late.up = True
-    await late.leader.start()
-    await broker.run(TAKEOVER + rebuilt * 2 * HB)
-    assert broker.leaders == ["b"]
-    assert broker.online
-
-
-@pytest.mark.parametrize("old", [False, True], ids=["updated", "one old agent"])
-async def test_leadership_does_not_bounce_when_nobody_sees_the_mesh(old: bool) -> None:
-    broker = _Broker()
-    _Panel(broker, "a", 1, sees=False)
-    _Panel(broker, "b", 2, sees=False)
-    _Panel(broker, "c", 3, sees=False, old=old)
-    await _fleet(broker)
-    await broker.run(86_400, step=5)
-    assert {"a", "b", "c"} <= set(broker.changes)
-    assert len(broker.changes) <= 60
-    before = len(broker.changes)
-    await broker.run(86_400, step=5)
-    assert len(broker.changes) - before <= 48
-
-
-async def test_yield_time_grows_to_a_cap_and_resets_after_a_lasting_view() -> None:
-    broker = _Broker()
-    panels = [_Panel(broker, "a", 1, sees=False), _Panel(broker, "b", 2, sees=False)]
-    await _fleet(broker)
-    await broker.run(86_400, step=5)
-    assert [p.mesh_yield.hold_seconds for p in panels] == [MESH_YIELD_MAX_SECONDS] * 2
-
-    leader = next(p for p in panels if p.leader.is_leader)
-    leader.sees = True
-    await broker.run(MESH_YIELD_SECONDS / 2)
-    leader.sees = False
-    await broker.run(STEP)
-    assert leader.mesh_yield.hold_seconds == MESH_YIELD_MAX_SECONDS
-    leader.sees = True
-    await broker.run(MESH_YIELD_SECONDS + 2 * STEP)
-    assert leader.mesh_yield.hold_seconds == MESH_YIELD_SECONDS
-
-
-async def test_served_mesh_resets_the_yield_time_of_the_panel_that_made_room() -> None:
-    broker = _Broker()
-    blind = _Panel(broker, "a", 1, sees=False)
-    _Panel(broker, "b", 2, sees=True)
-    await _fleet(broker)
-    await broker.run(MESH_YIELD_SECONDS + TAKEOVER + 2 * HB)
-    assert broker.leaders == ["b"]
-    assert blind.mesh_yield.hold_seconds == 2 * MESH_YIELD_SECONDS
-    await broker.run(MESH_YIELD_SECONDS)
-    assert blind.mesh_yield.hold_seconds == MESH_YIELD_SECONDS
-
-
 async def test_yielded_panel_returns_when_the_other_goes_silent() -> None:
     broker = _Broker()
-    first = _Panel(broker, "a", 1, sees=False)
+    first = _Panel(broker, "a", 1, sees=True)
     second = _Panel(broker, "b", 2, sees=True)
-    await _fleet(broker)
+    await _goes_blind(broker, first)
     await broker.run(600)
     assert broker.leaders == ["b"]
     first.sees = True
@@ -292,77 +466,14 @@ async def test_yielded_panel_returns_when_the_other_goes_silent() -> None:
     assert first.leader.is_leader
 
 
-async def test_a_third_panel_gets_the_first_try_before_the_yielded_one() -> None:
-    broker = _Broker()
-    _Panel(broker, "a", 1, sees=False)
-    second = _Panel(broker, "b", 2, sees=True)
-    _Panel(broker, "c", 3, sees=True)
-    await _fleet(broker)
-    await broker.run(600)
-    second.up = False
-    await broker.run(600)
-    assert broker.changes == ["a", "b", "c"]
-
-
 async def test_old_standby_takes_over_from_a_new_blind_leader() -> None:
     broker = _Broker()
-    _Panel(broker, "a", 1, sees=False)
+    first = _Panel(broker, "a", 1, sees=True)
     _Panel(broker, "b", 2, sees=True, old=True)
-    await _fleet(broker)
+    await _goes_blind(broker, first)
     await broker.run(7_200)
     assert broker.changes == ["a", "b"]
     assert broker.online
-
-
-async def test_blind_old_successor_is_preempted_again_after_the_yield_time() -> None:
-    broker = _Broker()
-    recovered = _Panel(broker, "a", 1, sees=False)
-    _Panel(broker, "b", 2, sees=False, old=True)
-    await _fleet(broker)
-    await broker.run(MESH_YIELD_SECONDS + TAKEOVER + 2 * HB)
-    assert broker.leaders == ["b"]
-    recovered.sees = True
-    await broker.run(2 * MESH_YIELD_SECONDS + TAKEOVER)
-    assert broker.leaders == ["a"]
-    assert broker.online
-
-
-async def test_new_session_of_the_same_process_does_not_take_the_mesh_back() -> None:
-    broker = _Broker()
-    blind = _Panel(broker, "a", 1, sees=False)
-    _Panel(broker, "b", 2, sees=True)
-    await _fleet(broker)
-    await broker.run(600)
-    blind.connect()
-    await blind.leader.start()
-    await broker.run(3_600)
-    assert broker.changes == ["a", "b"]
-
-
-async def test_session_rebuilds_do_not_restart_the_blind_time() -> None:
-    broker = _Broker()
-    blind = _Panel(broker, "a", 1, sees=False)
-    _Panel(broker, "b", 2, sees=True)
-    await _fleet(broker)
-    for _ in range(4):
-        await broker.run(MESH_YIELD_SECONDS / 2)
-        if broker.leaders == ["b"]:
-            break
-        blind.failed = None
-        blind.connect()
-        await blind.leader.start()
-    await broker.run(TAKEOVER + HB)
-    assert broker.leaders == ["b"]
-
-
-async def test_refused_availability_watch_never_ends_the_deferral_early() -> None:
-    broker = _Broker()
-    blind = _Panel(broker, "a", 1, sees=False)
-    _Panel(broker, "b", 2, sees=True)
-    await _fleet(broker)
-    await blind.mqtt.unsubscribe(AVAILABILITY)
-    await broker.run(86_400, step=5)
-    assert broker.changes == ["a", "b"]
 
 
 @pytest.mark.parametrize("fault", ["missing", "empty"])
@@ -479,10 +590,9 @@ async def test_session_hands_the_mesh_over_and_its_successor_session_defers(
     settings = _hot_poll_settings(mesh=True, hot_poll_seconds=HB)
     object.__setattr__(settings, "retained_topics_file", str(tmp_path / "owned.json"))
     object.__setattr__(settings, "motion_desired_state_dir", str(tmp_path / "desired"))
-    progress = main_module._SessionProgress()
     for _ in range(2):
         with pytest.raises(ConnectionError, match="session ends"):
-            await main_module._run_session(settings, None, None, None, progress)
+            await main_module._run_session(settings, None, None)
 
     by_sleep = {number: (leading, count) for number, leading, count in log}
     assert by_sleep[29][0], "the leader keeps reading until somebody takes over"

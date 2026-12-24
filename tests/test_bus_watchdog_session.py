@@ -57,6 +57,9 @@ class _Bus:
         self._capture_sequence = 0
         self._mesh_inventory_cbs: list[Callable[[MeshInventory], bool]] = []
 
+    async def mesh_readable(self) -> bool:
+        return True
+
     def on_reconnect(self, callback: Callable[[], Awaitable[None]]) -> None:
         del callback
 
