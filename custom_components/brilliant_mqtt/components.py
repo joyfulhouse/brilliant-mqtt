@@ -174,9 +174,9 @@ async def _install_watchdog(
         components=(payload_subdir,),
         code_policy=await _mgr.async_core_code_policy(hass, shell, panel),
     ) as admission:
-        if admission.noop:
-            return
-        await deploy(shell, str(payload_dir / payload_subdir), version)
+        # A release can hold matching code for a watchdog that has no unit yet.
+        if not admission.noop:
+            await deploy(shell, str(payload_dir / payload_subdir), version)
         await ensure_unit(shell, unit)
         await enable(shell)
 
