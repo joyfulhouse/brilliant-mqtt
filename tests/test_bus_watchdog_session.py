@@ -163,6 +163,9 @@ class _NoopBridge:
     def __init__(self, *args: object, **kwargs: object) -> None:
         del args, kwargs
 
+    def repair_mesh_availability(self) -> None:
+        return
+
     async def reconcile(self) -> None:
         return
 

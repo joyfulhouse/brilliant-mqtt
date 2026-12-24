@@ -705,6 +705,9 @@ class _SessionHarness:
                     if effect is not None:
                         raise effect
 
+            def repair_mesh_availability(self) -> None:
+                return
+
             async def withdraw(self) -> None:
                 return
 

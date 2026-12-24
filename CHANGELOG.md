@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.8] - 2026-12-24
+
+Integration and panel agent 0.18.8 use ordinal 23. Voice stays at 0.1.1
+and the separate preview client stays at 0.1.1. On the panel the bridge itself
+changes; the bus watchdog, Wi-Fi watchdog and other components are unchanged.
+In Home Assistant only the version changes.
+
+The problem was reproduced in a simulation with several panels and random network
+drops. It probably caused a 15-minute outage of all mesh lights in one home, but
+that is not proven. The fix has not been tested on a real panel.
+
+### Fixed
+
+- **Agent:** mesh lights no longer stay unavailable for minutes after a panel with
+  a poor connection briefly took them over and left `offline` behind. The panel in
+  charge now corrects that within seconds. Before, it waited for its next resync, which
+  is every 5 minutes by default and up to `resync_seconds` (#390).
+
 ## [0.18.7] - 2026-12-24
 
 Integration and panel agent 0.18.7 use ordinal 22. Voice stays at 0.1.1
@@ -2040,7 +2058,8 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.7...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.8...HEAD
+[0.18.8]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.7...v0.18.8
 [0.18.7]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.6...v0.18.7
 [0.18.6]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.5...v0.18.6
 [0.18.5]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.4...v0.18.5

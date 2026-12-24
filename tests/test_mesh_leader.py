@@ -17,6 +17,7 @@ import json
 import pytest
 
 from brilliant_mqtt.mesh_leader import MESH_LEADER_TOPIC, MeshLeader
+from brilliant_mqtt.protocols import CommandSubscribeError
 from tests.fakes import FakeClock, FakeMqtt
 
 PANEL = "office"
@@ -414,3 +415,126 @@ class TestRobustness:
 
         assert leader.is_leader is False
         assert cbs.lost == 1
+
+
+# ---------------------------------------------------------------------------
+# A leftover "offline" from a panel that led briefly (#390)
+# ---------------------------------------------------------------------------
+
+_AVAILABILITY = "brilliant/mesh/availability"
+
+
+class _RefusingMqtt(FakeMqtt):
+    async def subscribe(self, topic: str) -> None:
+        if topic == _AVAILABILITY:
+            raise CommandSubscribeError("refused")
+        await super().subscribe(topic)
+
+
+def _watching(mqtt: FakeMqtt, clock: FakeClock, priority: int = 1) -> tuple[MeshLeader, list[int]]:
+    seen: list[int] = []
+    cbs = _Callbacks()
+    leader = MeshLeader(
+        mqtt,
+        PANEL,
+        priority,
+        HB,
+        on_acquire=cbs.on_acquire,
+        on_lose=cbs.on_lose,
+        clock=clock,
+        availability_topic=_AVAILABILITY,
+        on_offline=lambda: seen.append(1),
+    )
+    return leader, seen
+
+
+async def _lead(leader: MeshLeader, clock: FakeClock) -> None:
+    await leader.tick()
+    clock.advance(HB)
+    await leader.tick()
+    assert leader.is_leader
+
+
+async def test_leader_reacts_to_offline_on_the_shared_availability_topic() -> None:
+    mqtt, clock = FakeMqtt(), FakeClock()
+    leader, seen = _watching(mqtt, clock)
+    await leader.start()
+    assert mqtt.subscriptions == [MESH_LEADER_TOPIC, _AVAILABILITY]
+    # The retained value delivered on subscribe is not ours to correct yet.
+    await mqtt.inject(_AVAILABILITY, "offline", retained=True)
+    assert seen == []
+
+    await _lead(leader, clock)
+    await mqtt.inject(_AVAILABILITY, "online")
+    await mqtt.inject("brilliant/den/availability", "offline")
+    await leader.tick()
+    assert seen == []
+    await mqtt.inject(_AVAILABILITY, "offline")
+    await leader.tick()
+    await leader.tick()
+    assert seen == [1]
+
+
+@pytest.mark.parametrize("claim_first", [True, False])
+async def test_outgoing_leader_leaves_its_successors_offline_alone(claim_first: bool) -> None:
+    mqtt, clock = FakeMqtt(), FakeClock()
+    leader, seen = _watching(mqtt, clock)
+    await leader.start()
+    await _lead(leader, clock)
+    # After a dropout both arrive together, before the next tick. The better
+    # panel really has no usable mesh, so "online" would be wrong and would stay.
+    messages = [(MESH_LEADER_TOPIC, _claim("den", 0)), (_AVAILABILITY, "offline")]
+    for topic, payload in messages if claim_first else reversed(messages):
+        await mqtt.inject(topic, payload)
+    await leader.tick()
+    assert not leader.is_leader
+    await mqtt.inject(_AVAILABILITY, "offline")
+    await leader.tick()
+    assert seen == []
+
+    # Leading again publishes this panel's own state; the old message is void.
+    clock.advance(STALE)
+    await _lead(leader, clock)
+    await leader.tick()
+    assert seen == []
+
+
+async def test_successor_arriving_during_the_heartbeat_publish_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mqtt, clock = FakeMqtt(), FakeClock()
+    leader, seen = _watching(mqtt, clock)
+    await leader.start()
+    await _lead(leader, clock)
+    publish = mqtt.publish
+
+    async def slow_publish(topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
+        await publish(topic, payload, retain=retain, qos=qos)
+        monkeypatch.setattr(mqtt, "publish", publish)
+        await mqtt.inject(MESH_LEADER_TOPIC, _claim("den", 0))
+        await mqtt.inject(_AVAILABILITY, "offline")
+
+    monkeypatch.setattr(mqtt, "publish", slow_publish)
+    clock.advance(HB)
+    await leader.tick()
+    assert leader.is_leader
+    await leader.tick()
+    assert not leader.is_leader
+    assert seen == []
+
+
+async def test_refused_availability_subscription_does_not_stop_the_election(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mqtt, clock = _RefusingMqtt(), FakeClock()
+    leader, _ = _watching(mqtt, clock)
+    await leader.start()
+    assert "cannot watch" in caplog.text
+    await _lead(leader, clock)
+
+
+async def test_panel_that_never_leads_does_not_watch_availability() -> None:
+    mqtt, clock = FakeMqtt(), FakeClock()
+    leader, _ = _watching(mqtt, clock, priority=0)
+    await leader.start()
+    assert mqtt.subscriptions == []

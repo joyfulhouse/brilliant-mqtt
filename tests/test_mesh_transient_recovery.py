@@ -104,6 +104,30 @@ async def test_resync_repairs_retained_mesh_availability(
     assert rig.availability(offset) == ["online"]
 
 
+async def test_foreign_offline_is_corrected_before_the_next_resync(capacity_rig: _Rig) -> None:
+    rig = capacity_rig
+    await rig.drain()
+    offset = len(rig.mqtt.published)
+    rig.bridge.repair_mesh_availability()
+    assert rig.bridge.mesh_native_ready()
+    await rig.drain()
+    assert rig.availability(offset) == ["online"]
+
+
+async def test_offline_is_not_contradicted_while_the_mesh_is_unusable(capacity_rig: _Rig) -> None:
+    rig = capacity_rig
+    await rig.drain()
+    rig.raw.peripherals = None
+    await rig.bridge.poll_once()
+    await rig.drain()
+    assert rig.availability()[-1] == "offline"
+    offset = len(rig.mqtt.published)
+    # The echo of this bridge's own offline must not turn into an online.
+    rig.bridge.repair_mesh_availability()
+    await rig.drain()
+    assert rig.availability(offset) == []
+
+
 async def test_missing_mesh_device_reports_offline_once(monkeypatch: pytest.MonkeyPatch) -> None:
     harness = _StartHarness(monkeypatch, gated_writes=True)
     harness.write_release.set()

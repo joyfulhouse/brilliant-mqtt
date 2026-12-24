@@ -348,7 +348,7 @@ See [docs/voice.md](voice.md) for the full end-to-end voice setup guide.
 | Aux command | `brilliant/<panel>/<peripheral>/set_<variable>` | plain payloads: `ON`/`OFF` (switches), numeric (numbers), `PRESS` (buttons) |
 | Availability | `brilliant/<panel>/availability` | `online`/`offline`, LWT, retained |
 | Mesh namespace | `brilliant/mesh/...` (same shapes as above) | published by the **elected leader panel only** — publisher-agnostic, so failover causes zero HA churn |
-| Mesh leadership | `brilliant/mesh/leader` | retained claim `{"panel", "priority"}` + heartbeat |
+| Mesh leadership | `brilliant/mesh/leader` | retained claim `{"panel", "priority"}` + heartbeat. The leader also reads `brilliant/mesh/availability` and corrects an `offline` that another panel left there |
 | HA control plane & scene bridge | `brilliant/ha-control/v1/...` | versioned JSON contract: HA-owned entity manifest/state/command/result, plus per-panel scene/mode catalogs, events, commands, results, and status. Exact topics and payload fields: [MQTT version 1 contract](brilliant-panel/home-assistant-integration.md#mqtt-version-1-contract) |
 
 ---
