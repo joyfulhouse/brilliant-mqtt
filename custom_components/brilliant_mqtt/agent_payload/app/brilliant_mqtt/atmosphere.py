@@ -61,6 +61,7 @@ from brilliant_mqtt.ambilight import (
     _privacy_capture_blocked,
     _read_privacy_epoch,
 )
+from brilliant_mqtt.bus_fence import run_bounded
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import atomic_write_json
 from brilliant_mqtt.discovery import availability_topic, device_block, state_topic
@@ -118,6 +119,8 @@ def _open_provider(req: urllib.request.Request, *, timeout: float) -> Any:
 logger = logging.getLogger(__name__)
 
 VIRTUAL_LIGHT_PERIPHERAL_TYPE = 27
+# How long the start may wait for the first writes to the hosted light (#391).
+_HOSTED_WRITE_TIMEOUT_S = 10.0
 MIN_PHOTO_DELAY_S = 5.0
 MAX_PHOTO_DELAY_S = 300.0
 DEFAULT_SLIDER_PCT = 50
@@ -2255,8 +2258,15 @@ class AtmosphereController:
         self._virtual_host = self._host_factory(spec, self._on_virtual_peripheral_push)
         await self._virtual_host.start()
         # Firmware may replay cached writes during registration. OFF is authoritative.
-        await self._virtual_host.set_variable("on", 0)
-        await self._virtual_host.set_variable("intensity", self._slider_pct * 10)
+        await run_bounded(
+            self._reset_virtual_host(self._virtual_host),
+            _HOSTED_WRITE_TIMEOUT_S,
+            f"first write to hosted light {self._peripheral_id}",
+        )
+
+    async def _reset_virtual_host(self, vhost: VirtualPeripheralHostProtocol) -> None:
+        await vhost.set_variable("on", 0)
+        await vhost.set_variable("intensity", self._slider_pct * 10)
 
     async def _sync_virtual_ui(self) -> None:
         vhost = self._virtual_host
