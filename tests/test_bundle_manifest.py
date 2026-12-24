@@ -1469,6 +1469,55 @@ def test_missing_enrolled_selected_watchdog_still_fails(tmp_path: Path) -> None:
         helper.installed_identities(panel, units, env)
 
 
+@pytest.mark.parametrize("component", ["wifi_watchdog", "bus_watchdog"])
+def test_removed_watchdog_is_absent_not_missing(tmp_path: Path, component: str) -> None:
+    """Turning a watchdog off removes its unit and code but leaves its identity record."""
+    payload = _make_payload(tmp_path)
+    panel, units, env = _make_legacy_panel(tmp_path, payload)
+    helper = _load_helper()
+    _enroll(helper, panel, units, env, 5)
+    shutil.rmtree(panel / component)
+    (units / f"brilliant-{component.replace('_', '-')}.service").unlink()
+
+    observed = helper.installed_identities(panel, units, env)
+
+    assert observed[component] is None
+    assert observed["bridge"]["release_ordinal"] == 5
+
+
+def test_missing_bridge_code_still_fails_without_its_unit(tmp_path: Path) -> None:
+    payload = _make_payload(tmp_path)
+    panel, units, env = _make_legacy_panel(tmp_path, payload)
+    helper = _load_helper()
+    _enroll(helper, panel, units, env, 5)
+    shutil.rmtree(panel / "app")
+    shutil.rmtree(panel / "vendor")
+    (units / "brilliant-mqtt.service").unlink()
+
+    with pytest.raises(helper.ManifestError, match="recorded installed code is missing"):
+        helper.installed_identities(panel, units, env)
+
+
+@pytest.mark.parametrize("component", ["wifi_watchdog", "bus_watchdog"])
+def test_historical_watchdog_keeps_its_version_after_a_bridge_update(
+    tmp_path: Path, component: str
+) -> None:
+    """The bridge is replaced first, so its new version must not relabel an old watchdog."""
+    payload = _make_payload(tmp_path, version="0.10.0")
+    panel, units, env = _make_legacy_panel(tmp_path, payload)
+    (panel / component / "VERSION").unlink()
+    helper = _load_helper()
+    before = helper.installed_identities(panel, units, env)[component]
+    _write(panel / "VERSION", "0.18.5\n")
+    _write(panel / "app/brilliant_mqtt/new.py", "# new bridge\n")
+
+    assert helper.installed_identities(panel, units, env)[component] == before
+    assert before["version"] == "0.10.0"
+
+    _write(panel / component / f"brilliant_{component}/changed.py", "# different code\n")
+    assert helper.installed_identities(panel, units, env)[component]["version"] == "unknown"
+
+
 def test_mutating_scan_cannot_limit_its_components(tmp_path: Path) -> None:
     helper = _load_helper()
     with pytest.raises(helper.ManifestError, match="component selection requires persist=False"):

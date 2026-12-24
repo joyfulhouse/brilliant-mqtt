@@ -643,8 +643,10 @@ def installed_identities(
                     raise ManifestError("installed release selector is missing")
         active_root = selector.active_root if selector is not None and selected_release else root
         digest = code_digest(active_root, component)
+        previous = private_record(root, component)
         if digest is None:
-            if private_record(root, component) is not None:
+            # Turning a watchdog off removes its unit and code, but not its record.
+            if previous is not None and (component == "bridge" or os.path.lexists(unit)):
                 raise ManifestError("recorded installed code is missing")
             output[component] = None
             continue
@@ -674,6 +676,13 @@ def installed_identities(
             )
             if match is not None and tuple(int(part) for part in match.groups()) < (0, 11, 0):
                 version = match.group(0)
+            elif previous is not None and all(
+                previous.get(key) == value
+                for key, value in (("digest", digest), ("layout", layout))
+            ):
+                # An update replaces the bridge first. Unchanged watchdog code keeps
+                # the version recorded before the bridge moved on.
+                version = str(previous.get("version"))
         if _VERSION_PATTERN.fullmatch(version) is None:
             raise ManifestError("invalid installed version")
         identity: dict[str, object] = {
@@ -683,7 +692,6 @@ def installed_identities(
             "deployment_id": deployment_id,
             "layout": layout,
         }
-        previous = private_record(root, component)
         if previous is not None and all(
             previous.get(key) == identity[key] for key in ("digest", "layout")
         ):

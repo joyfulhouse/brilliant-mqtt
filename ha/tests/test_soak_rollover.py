@@ -8,18 +8,45 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 
 import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.brilliant_mqtt.const import (
+    CONF_IDENTITY_FINGERPRINT,
+    DATA_SSH_HOST_KEY,
+    DOMAIN,
+)
+from custom_components.brilliant_mqtt.entry_data import FleetPanelStore
 from custom_components.brilliant_mqtt.shell import PanelProcess, RunResult
 from tests.fakes import FakePanelProcess
 from tests.test_canary_rollback import durable_store as durable_store
+from tests.test_init import ENTRY_DATA
 from tests.test_intermittent_update import _Run
 from tests.test_intermittent_update import run as run
-from tests.test_manager import _availability_message
+from tests.test_manager import _availability_message, _legacy_manager
 from tests.test_panel_ops import _snapshot_responses
 
 
 @pytest.fixture
-async def soak(run: _Run, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[list[str]]:
+def owner(run: _Run, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Own the panel by the fleet, or by one old per-panel entry without a fingerprint."""
+    kind = getattr(request, "param", "fleet")
+    if kind == "per-panel":
+        fleet = run.manager
+        assert isinstance(fleet.store, FleetPanelStore)
+        run.hass.config_entries._entries.pop(fleet.store.entry.entry_id)
+        data = {**ENTRY_DATA, DATA_SSH_HOST_KEY: fleet.store.data[DATA_SSH_HOST_KEY]}
+        entry = MockConfigEntry(domain=DOMAIN, version=4, unique_id="office", data=data)
+        entry.add_to_hass(run.hass)
+        assert CONF_IDENTITY_FINGERPRINT not in entry.data
+        run.manager = _legacy_manager(run.hass, entry, run.lock)
+        monkeypatch.setattr(run.manager, "_shell", run.shell)
+    return str(kind)
+
+
+@pytest.fixture
+async def soak(
+    run: _Run, owner: str, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[list[str]]:
     from custom_components.brilliant_mqtt.manager import PanelManager
 
     await run.update()
@@ -181,6 +208,15 @@ async def test_rollover_after_ha_restart(
     (row,) = await run.journal.async_retained_records()
     assert row.state == "soak" and row.record.staged_version == "0.12.0"
     assert row.record.transaction_id == run.panel.transactions[1]
+
+
+@pytest.mark.parametrize("owner", ["per-panel"], indirect=True)
+async def test_per_panel_entry_replaces_its_healthy_soak(run: _Run, soak: list[str]) -> None:
+    await run.manager.async_update_agent(requested_version="0.12.0")
+
+    assert soak.count("finalize") == 1
+    (row,) = await run.journal.async_retained_records()
+    assert row.state == "soak" and row.record.staged_version == "0.12.0"
 
 
 @pytest.mark.parametrize(

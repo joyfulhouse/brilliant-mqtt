@@ -3247,6 +3247,11 @@ async def enable_now(shell: PanelShell) -> None:
     await _checked(shell, f"systemctl enable --now {SERVICE_NAME}")
 
 
+async def enable(shell: PanelShell) -> None:
+    """Start the bridge at boot. This does not start it now."""
+    await _checked(shell, f"systemctl enable {SERVICE_NAME}")
+
+
 async def restart(shell: PanelShell) -> None:
     await _checked(shell, f"systemctl restart {SERVICE_NAME}")
 

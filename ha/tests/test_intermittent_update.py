@@ -51,6 +51,7 @@ from tests.test_panel_provisioner import _FakeObserver, _Harness, _health
 _PRIVATE = "synthetic-private-transport-detail"
 _INCUMBENT = ReleaseIdentity("0.10.2", None, "a" * 64, "b" * 32, "legacy_fixed")
 _BASELINE = RollbackBaseline("d" * 32, "e" * 64, {"bridge": _INCUMBENT})
+_ENABLE = "systemctl enable brilliant-mqtt"
 _RESTART = "systemctl restart brilliant-mqtt"
 _WATCHDOG_RESTART = "systemctl restart brilliant-bus-watchdog"
 
@@ -248,6 +249,13 @@ async def test_repeat_update_during_healthy_soak_is_not_a_repair(run: _Run) -> N
     assert run.panel.connect_count == connects
     assert await asyncio.to_thread(run.checkpoint) == checkpoint
     assert await run.journal.async_retained_records() == retained
+
+
+async def test_update_starts_the_bridge_at_boot_too(run: _Run) -> None:
+    """After an uninstall the panel has no enabled unit that an update could keep."""
+    await run.update()
+    assert run.panel.commands.count(_ENABLE) == run.panel.commands.count(_RESTART) == 1
+    assert run.panel.commands.index(_ENABLE) < run.panel.commands.index(_RESTART)
 
 
 @pytest.mark.parametrize("stop", ["none", "attempts", "deadline"])
