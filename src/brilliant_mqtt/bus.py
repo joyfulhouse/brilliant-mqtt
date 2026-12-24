@@ -65,6 +65,10 @@ _SOCKET_PATH = "/var/run/brilliant/server_socket"
 # connected in <1 s in practice; 10 s is a generous ceiling).
 _CONNECT_TIMEOUT_S = 10.0
 _CONNECT_POLL_S = 0.25
+# One total limit for a bus start. The panel library's own start and subscribe
+# calls have none, and a call that never returned left the agent connected to
+# the broker but silent (#391). Healthy connects take under a second.
+_START_TIMEOUT_S = 30.0
 # Last-resort RPC backstops. Healthy panel calls complete in tens of
 # milliseconds; these only prevent a wedged bus request from holding its
 # caller forever. ``asyncio.wait_for`` preserves the TimeoutError surface that
@@ -99,8 +103,11 @@ _PENDING_SETTLE_TIMEOUT_S = 2.0
 # shutdown coroutines may ignore cancellation, so they run as separately owned
 # tasks and are observed with asyncio.wait(), which never waits for cancellation.
 _RESOURCE_CLOSE_TIMEOUT_S = 2.0
+# How long closing one hosted virtual peripheral may hold up session teardown.
+_HOSTED_CLOSE_TIMEOUT_S = 5.0
 # Process-wide because the supervisor constructs a fresh adapter per retry.
-_RESOURCE_CLOSE_TASKS: set[asyncio.Task[None]] = set()
+# Also holds panel-library calls that outlived their limit (_run_bounded).
+_RESOURCE_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
 # Upper bound on the normalized set-variables receipt (issue #46): the RPC
 # response type is closed-source and undocumented, so only a bounded repr
 # string ever crosses the adapter boundary.
@@ -966,6 +973,10 @@ class RpcBusAdapter:
 
         loop = asyncio.get_running_loop()
         session = self._begin_session()
+        start_deadline = loop.time() + _START_TIMEOUT_S
+
+        async def step(call: Awaitable[Any], label: str) -> None:
+            await _run_bounded(call, max(0.0, start_deadline - loop.time()), label)
 
         observer_cls = _make_observer_class(RPCObserver)
         # Bind this session's token into the observer's callbacks so a late push
@@ -994,7 +1005,7 @@ class RpcBusAdapter:
             # Own the processor immediately too: it owns automatic-reconnect
             # work, so a failure past this point must be able to shut it down.
             self._proc = proc
-            await proc.start()
+            await step(proc.start(), "message bus connection start")
 
             # Poll until the handshake completes (poc-findings §2). Fail fast on timeout.
             waited = 0.0
@@ -1008,7 +1019,7 @@ class RpcBusAdapter:
 
             # Observer must start AFTER the processor is connected (poc-findings §2:
             # otherwise the observer's first client call hits a NoneType client).
-            await obs.start(proc, None)
+            await step(obs.start(proc, None), "message bus observer start")
 
             own_device_id = obs.get_owning_device_id()
             obs.bind_device_ids(frozenset({own_device_id, *self._extra_device_ids}))
@@ -1034,7 +1045,7 @@ class RpcBusAdapter:
                         return
                     await obs.subscribe(SubscriptionRequest(device_id=extra))
 
-            await resubscribe(None)
+            await step(resubscribe(None), "message bus subscription")
             self._resubscribe = resubscribe
 
             # The pilot showed the notification stream can die and recover with the
@@ -2114,6 +2125,32 @@ class RpcBusAdapter:
         await self._close_bus_resources()
 
 
+def _forget_straggler(task: asyncio.Task[Any]) -> None:
+    _RESOURCE_CLOSE_TASKS.discard(task)
+    if not task.cancelled():
+        task.exception()
+
+
+async def _run_bounded(call: Awaitable[Any], timeout_s: float, label: str) -> Any:
+    """Await one panel-library call for at most *timeout_s* seconds.
+
+    ``asyncio.wait_for`` would still wait for a call that ignores cancellation.
+    Such a call stays tracked instead and fences the next bus start until it
+    settles, like an unfinished resource close.
+    """
+    task = asyncio.ensure_future(call)
+    try:
+        await asyncio.wait({task}, timeout=timeout_s)
+        if not task.done():
+            raise TimeoutError(f"{label} did not finish in time")
+        return task.result()
+    finally:
+        if not task.done():
+            _RESOURCE_CLOSE_TASKS.add(task)
+            task.add_done_callback(_forget_straggler)
+            task.cancel()
+
+
 async def _await_if_coroutine(result: Any) -> None:
     """Await a borrowed firmware method's result when it is a coroutine."""
     if hasattr(result, "__await__"):
@@ -2262,6 +2299,13 @@ class HostedVirtualPeripheralAdapter(VirtualPeripheralHostProtocol):
         if host is None:
             self._instance = None
             return
+        await _run_bounded(
+            self._close_host(host),
+            _HOSTED_CLOSE_TIMEOUT_S,
+            f"closing hosted virtual peripheral {self._spec.peripheral_id}",
+        )
+
+    async def _close_host(self, host: Any) -> None:
         try:
             from peripherals.lib.peripheral_service.conditional_peripheral_host import (
                 ConditionalPeripheralHost,

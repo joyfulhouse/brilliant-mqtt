@@ -1723,6 +1723,41 @@ class TestPartialStartupUnwind:
 
         _assert_unwound(harness, adapter)
 
+    async def test_unanswered_start_fails_and_releases_the_bus(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#391: a bus that never answers must end the session, not silence it."""
+        monkeypatch.setattr(bus_mod, "_START_TIMEOUT_S", 0.05)
+        harness = _StartHarness(monkeypatch, block_proc_start=True)
+        adapter = RpcBusAdapter()
+
+        with pytest.raises(TimeoutError, match="connection start"):
+            await asyncio.wait_for(adapter.start(), timeout=5)
+
+        _assert_unwound(harness, adapter)
+        await _settle()
+        assert adapter._resource_close_tasks == set()
+
+    @pytest.mark.parametrize("stage", ["proc_start", "obs_start", "own-device", "ble_mesh"])
+    async def test_start_call_ignoring_cancellation_fences_the_next_start(
+        self, monkeypatch: pytest.MonkeyPatch, stage: str
+    ) -> None:
+        monkeypatch.setattr(bus_mod, "_START_TIMEOUT_S", 0.05)
+        harness = _StartHarness(monkeypatch, wedge_at=stage)
+        adapter = RpcBusAdapter(extra_device_ids=("ble_mesh",))
+        try:
+            with pytest.raises(TimeoutError, match="did not finish in time"):
+                await asyncio.wait_for(adapter.start(), timeout=5)
+            _assert_unwound(harness, adapter)
+            with pytest.raises(bus_mod.BusStartFencedError):
+                await RpcBusAdapter().start()
+        finally:
+            harness.shutdown_release.set()
+            await _settle(5)
+        assert adapter._resource_close_tasks == set()
+        await adapter.start()
+        await adapter.shutdown()
+
     async def test_three_failed_starts_do_not_accumulate(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

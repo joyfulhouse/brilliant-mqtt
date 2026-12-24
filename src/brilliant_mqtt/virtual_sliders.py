@@ -68,6 +68,9 @@ _DEFAULT_SETTLE_S = 0.40
 # A later event waits at most this long for an earlier one still writing its
 # spring-back, so one wedged hosted write cannot silence the slider.
 _EMIT_ORDER_WAIT_S = 5.0
+# How long shutdown waits for cancelled timers and notifications. A hosted
+# write may ignore cancellation and must not hold up session teardown (#391).
+_SHUTDOWN_WAIT_S = 5.0
 
 _TAP_COUNT_NAMES: dict[int, str] = {
     1: "single_tap",
@@ -419,7 +422,14 @@ class _SliderClassifier:
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            done, pending = await asyncio.wait(tasks, timeout=_SHUTDOWN_WAIT_S)
+            await asyncio.gather(*done, return_exceptions=True)
+            if pending:
+                logger.error(
+                    "virtual slider %s: %d task(s) did not stop in time; closing anyway",
+                    self._spec.slider_id,
+                    len(pending),
+                )
 
     def cancel(self, *, preserve_contact: bool = False) -> None:
         """Cancel any pending tap-window or intensity settle timer."""

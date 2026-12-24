@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The agent no longer stays offline when the panel's own message bus never
+  answers while the agent connects to it. After 30 seconds it closes the session
+  and tries again. Before, it waited without a limit: the process kept running,
+  **Repair bridge** could not help, and only a restart of the service or the panel
+  did.
+- Closing a virtual slider that never finishes no longer keeps the agent offline
+  ([#391](https://github.com/joyfulhouse/brilliant-mqtt/issues/391)). This affects
+  only panels that use virtual sliders.
+
+Both problems were found by reading the code and confirmed in local tests, not
+on a real panel.
+
 ## [0.18.6] - 2026-12-24
 
 Integration and panel agent 0.18.6 use ordinal 21. Voice stays at 0.1.1

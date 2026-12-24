@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
 import types
@@ -11,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from brilliant_mqtt import bus as bus_module
 from brilliant_mqtt import virtual_sliders as virtual_sliders_module
 from brilliant_mqtt.bus import HostedVirtualPeripheralAdapter
 from brilliant_mqtt.commands import VarSet
@@ -1798,6 +1800,62 @@ async def test_shutdown_joins_in_flight_spring_back_publication(
     assert rig.host.variables["intensity"] == 500
     await ctrl.shutdown()
     assert stopped.is_set()
+
+
+async def _ignore_cancellation_until(release: asyncio.Event) -> None:
+    while not release.is_set():
+        with contextlib.suppress(asyncio.CancelledError):
+            await release.wait()
+
+
+async def test_hosted_device_that_never_closes_does_not_block_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#391: the session must end and the unfinished close fences the next start."""
+    monkeypatch.setattr(bus_module, "_HOSTED_CLOSE_TIMEOUT_S", 0.05)
+    release = asyncio.Event()
+
+    async def ignore(_name: str, _value: Any) -> None:
+        pass
+
+    adapter = HostedVirtualPeripheralAdapter(
+        VirtualPeripheralSpec("vs_test", "Test", 27, {"on": 1}, frozenset({"on"})), ignore
+    )
+    adapter._host = types.SimpleNamespace(shutdown=lambda: _ignore_cancellation_until(release))
+    try:
+        with pytest.raises(TimeoutError, match="vs_test did not finish in time"):
+            await asyncio.wait_for(adapter.shutdown(), timeout=5)
+        with pytest.raises(bus_module.BusStartFencedError):
+            bus_module.RpcBusAdapter()._begin_session()
+    finally:
+        release.set()
+        await _settle()
+    bus_module.RpcBusAdapter()._begin_session()
+
+
+async def test_hosted_write_ignoring_cancellation_does_not_block_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(virtual_sliders_module, "_SHUTDOWN_WAIT_S", 0.05)
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("gesture_50")
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def wedged(_name: str, _value: Any) -> None:
+        entered.set()
+        await _ignore_cancellation_until(release)
+
+    monkeypatch.setattr(rig.host, "set_variable", wedged)
+    await rig.host.simulate_bus_write("intensity", 880)
+    await rig.sleep.release_all()
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    try:
+        await asyncio.wait_for(ctrl.shutdown(), timeout=5)
+        assert rig.host.stopped
+    finally:
+        release.set()
+        await _settle()
 
 
 async def test_live_modes_migrate_legacy_cancel_timers_and_restore(tmp_path: Path) -> None:

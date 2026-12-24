@@ -9,6 +9,7 @@ runs deterministically without real sleeps.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 import threading
 import types
@@ -633,6 +634,7 @@ class _StartHarness:
         *,
         fail_at: str | tuple[str, str] | None = None,
         block_proc_start: bool = False,
+        wedge_at: str | None = None,
         gated_writes: bool = False,
         obs_shutdown_raises: BaseException | None = None,
         hang_obs_shutdown: bool = False,
@@ -640,6 +642,9 @@ class _StartHarness:
     ) -> None:
         self.fail_at = fail_at
         self.block_proc_start = block_proc_start
+        # "proc_start", "obs_start" or a subscribed device id: that call ignores
+        # cancellation and returns only after shutdown_release is set.
+        self.wedge_at = wedge_at
         self.gated_writes = gated_writes
         # When set, the observer's shutdown() raises this (e.g. CancelledError)
         # to prove _close_bus_resources still closes the processor afterwards.
@@ -663,6 +668,11 @@ class _StartHarness:
         self._proc_start_gate = asyncio.Event()
         self._install(monkeypatch)
 
+    async def wedge(self, stage: str) -> None:
+        while self.wedge_at == stage and not self.shutdown_release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.shutdown_release.wait()
+
     @property
     def live_procs(self) -> list[Any]:
         return [p for p in self.procs if not p.shut_down]
@@ -684,6 +694,7 @@ class _StartHarness:
             async def start(self, proc: Any, _extra: Any) -> None:
                 if harness.fail_at == "obs_start":
                     raise RuntimeError("obs start boom")
+                await harness.wedge("obs_start")
                 self.started = True
 
             def get_owning_device_id(self) -> str:
@@ -692,6 +703,7 @@ class _StartHarness:
             async def subscribe(self, request: Any) -> None:
                 device_id = str(request.device_id)
                 harness.subscribed.append(device_id)
+                await harness.wedge(device_id)
                 if harness.fail_at == "own_sub" and device_id == "own-device":
                     raise RuntimeError("own subscribe boom")
                 if harness.fail_at == ("extra_sub", device_id):
@@ -753,6 +765,7 @@ class _StartHarness:
             async def start(self) -> None:
                 if harness.fail_at == "proc_start":
                     raise RuntimeError("proc start boom")
+                await harness.wedge("proc_start")
                 if harness.block_proc_start:
                     await harness._proc_start_gate.wait()
                 self.started = True
