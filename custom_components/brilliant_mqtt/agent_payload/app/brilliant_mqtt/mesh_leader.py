@@ -123,7 +123,8 @@ class MeshLeader:
         # While leader: since when the mesh is unreadable, and the claim silent.
         self._blind_since: float | None = None
         self._silent_since: float | None = None
-        # When this panel last made room; -inf once it knows that it was blind.
+        # When this panel last made room; -inf once a check confirms that it is
+        # blind, because then the next good check can be trusted.
         self._made_room_at: float | None = None
         self._next_check = 0.0
 
@@ -216,14 +217,13 @@ class MeshLeader:
                 # claimant will do: step down. The retained claim is
                 # deliberately NOT cleared or republished — the new claimant
                 # overwrites it with its own.
-                made_room = self._silent_since is not None
+                if self._silent_since is not None:
+                    self._made_room_at = now
                 self._is_leader = False
                 self._offline_seen = False
                 self._blind_since = self._silent_since = None
                 await self._invoke("on_lose", self._on_lose)
                 logger.warning("lost mesh leadership to panel %s (priority %d)", other[1], other[0])
-                if made_room:
-                    self._made_room_at = now if await self._sees_mesh() else -math.inf
                 return
             # Before the claim publish: a better claim could arrive during that
             # await, and the check above would be out of date.
@@ -260,13 +260,9 @@ class MeshLeader:
 
         # STANDBY: claim unless somebody better is demonstrably alive.
         if (other is None or mine < other) and await self._may_claim(now):
-            # The check can take seconds, so look again.
-            other = self._live_other()
-            if other is not None and other < mine:
-                return
-            now = self._clock()
             await self._publish_claim()
-            self._pending_since = now
+            # Not *now*: the check before the claim can take seconds.
+            self._pending_since = self._clock()
             logger.info(
                 "claiming mesh leadership as panel %s (priority %d)",
                 self._panel,

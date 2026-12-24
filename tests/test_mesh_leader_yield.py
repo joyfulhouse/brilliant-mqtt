@@ -283,6 +283,7 @@ async def test_blind_panel_joining_with_a_better_rank_interrupts_nobody() -> Non
     await best.leader.start()
     await broker.run(HOUR)
     assert broker.changes == ["b"]
+    assert best.checks <= HOUR / MESH_CHECK_SECONDS + 1
     # It is back to normal once it sees the mesh.
     best.sees = True
     await broker.run(MESH_CHECK_SECONDS + 2 * HB)
@@ -351,6 +352,25 @@ async def test_a_panel_that_only_seems_to_see_the_mesh_does_not_block_the_others
     assert broker.changes[-1] == "c"
 
 
+async def test_blind_time_starts_anew_with_each_leadership() -> None:
+    broker = _Broker()
+    best = _Panel(broker, "a", 1, sees=True)
+    second = _Panel(broker, "b", 2, sees=True)
+    best.up = False
+    await _goes_blind(broker, second)
+    await broker.run(MESH_YIELD_SECONDS / 2)
+    best.up = True
+    await best.leader.start()
+    await broker.run(2 * HB)
+    assert broker.leaders == ["a"]
+    best.up = False
+    await broker.run(HOUR)
+    assert broker.changes == ["b", "a", "b"]
+    lines = [p for p in second.mqtt.published if p[0] == MESH_LEADER_TOPIC]
+    # Two leaderships of 12 to 13 heartbeats each, the first one cut short.
+    assert len(lines) >= 1.5 * MESH_YIELD_SECONDS / HB
+
+
 @pytest.mark.parametrize("old_rank", [1, 3])
 async def test_blind_old_agent_does_not_make_leadership_bounce(old_rank: int) -> None:
     broker = _Broker()
@@ -389,6 +409,39 @@ async def test_refused_availability_watch_does_not_interrupt_the_serving_panel()
     first.sees = True
     await broker.run(24 * HOUR, step=5)
     assert broker.changes == ["a", "b"]
+
+
+async def test_recovered_panel_helps_when_its_successor_goes_blind_too() -> None:
+    broker = _Broker()
+    first = _Panel(broker, "a", 1, sees=True)
+    second = _Panel(broker, "b", 2, sees=True)
+    await _goes_blind(broker, first)
+    await broker.run(LIMIT)
+    assert broker.leaders == ["b"]
+    second.sees = False
+    first.sees = True
+    await broker.run(STEP)
+    assert await broker.outage() <= LIMIT
+    assert broker.leaders == ["a"]
+
+
+async def test_slow_check_does_not_shorten_the_time_to_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = _Broker()
+    panel = _Panel(broker, "b", 2, sees=True)
+
+    async def slow() -> bool:
+        broker.clock.advance(HB + STEP)
+        return True
+
+    monkeypatch.setattr(panel.leader, "_can_read", slow)
+    await _fleet(broker)
+    await broker.run(STEP)  # claims after the check
+    await broker.run(STEP)
+    assert not panel.leader.is_leader
+    await broker.run(HB)
+    assert panel.leader.is_leader
 
 
 async def test_failing_check_counts_as_blind(monkeypatch: pytest.MonkeyPatch) -> None:
