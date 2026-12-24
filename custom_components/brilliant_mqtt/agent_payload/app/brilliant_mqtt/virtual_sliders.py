@@ -40,7 +40,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from brilliant_mqtt.bus import fence_bus_start
+from brilliant_mqtt.bus_fence import fence_bus_start
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import atomic_write_json
 from brilliant_mqtt.discovery import availability_topic, device_block, state_topic

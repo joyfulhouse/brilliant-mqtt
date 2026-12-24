@@ -27,6 +27,7 @@ from brilliant_mqtt.bridge import Bridge
 from brilliant_mqtt.bus import RpcBusAdapter, _session_client_name
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import DesiredState
+from brilliant_mqtt.heartbeat import DEAD_WRITER_RETENTION_S
 from brilliant_mqtt.mapping import EntityDescriptor
 from brilliant_mqtt.model import BrilliantDevice, CaptureProvenance, DeviceKind, Variable
 from brilliant_mqtt.mqttio import _InboundMessage, _TopicDispatcher
@@ -1728,10 +1729,11 @@ class TestPartialStartupUnwind:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """#391: a bus that never answers must end the session, not silence it."""
+        monkeypatch.setattr(bus_mod, "_START_TIMEOUT_S", 0.05)
         harness = _StartHarness(monkeypatch, block_proc_start=True)
-        adapter = RpcBusAdapter(start_timeout_s=0.05)
+        adapter = RpcBusAdapter()
 
-        with pytest.raises(bus_mod.PanelCallTimeoutError, match="connection start"):
+        with pytest.raises(TimeoutError, match="connection start"):
             await finishes(adapter.start())
 
         _assert_unwound(harness, adapter)
@@ -1742,10 +1744,11 @@ class TestPartialStartupUnwind:
     async def test_start_call_ignoring_cancellation_fences_the_next_start(
         self, monkeypatch: pytest.MonkeyPatch, stage: str
     ) -> None:
+        monkeypatch.setattr(bus_mod, "_START_TIMEOUT_S", 0.05)
         harness = _StartHarness(monkeypatch, wedge_at=stage)
-        adapter = RpcBusAdapter(extra_device_ids=("ble_mesh",), start_timeout_s=0.05)
+        adapter = RpcBusAdapter(extra_device_ids=("ble_mesh",))
         try:
-            with pytest.raises(bus_mod.PanelCallTimeoutError, match="did not finish in time"):
+            with pytest.raises(TimeoutError, match="did not finish in time"):
                 await finishes(adapter.start())
             _assert_unwound(harness, adapter)
             with pytest.raises(bus_mod.BusStartFencedError):
@@ -1762,6 +1765,10 @@ class TestPartialStartupUnwind:
         adapter = RpcBusAdapter()
         await adapter.start()
         await adapter.shutdown()
+
+    def test_start_limit_leaves_room_for_the_watchdog_history(self) -> None:
+        """The failure record expires between two attempts if this limit grows."""
+        assert 2 * bus_mod._START_TIMEOUT_S <= DEAD_WRITER_RETENTION_S
 
     async def test_three_failed_starts_do_not_accumulate(
         self, monkeypatch: pytest.MonkeyPatch

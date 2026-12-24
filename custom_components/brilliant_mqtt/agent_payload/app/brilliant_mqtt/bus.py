@@ -26,6 +26,8 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
+from brilliant_mqtt.bus_fence import RESOURCE_CLOSE_TASKS as _RESOURCE_CLOSE_TASKS
+from brilliant_mqtt.bus_fence import fence_bus_start
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.diagnostics import ResponseDiagnostics, WriteOutcome
 from brilliant_mqtt.model import (
@@ -57,10 +59,6 @@ class BusStartFencedError(RuntimeError):
     """A prior resource close is unresolved, so allocating a new peer is unsafe."""
 
 
-class PanelCallTimeoutError(TimeoutError):
-    """A call into the panel library did not return within its limit."""
-
-
 logger = logging.getLogger(__name__)
 
 # Path to the panel's message-bus unix socket (poc-findings §2).
@@ -71,9 +69,11 @@ _CONNECT_TIMEOUT_S = 10.0
 _CONNECT_POLL_S = 0.25
 # One total limit for a bus start. The panel library's own start and subscribe
 # calls have none, and a call that never returned left the agent connected to
-# the broker but silent (#391). Healthy connects take under a second. The
-# supervisor raises the limit after each timeout, so a slow panel still starts.
-BUS_START_TIMEOUT_S = 30.0
+# the broker but silent (#391). Healthy connects take under a second. The limit
+# is generous because a panel that always needed longer could never start. It
+# must stay well below heartbeat.DEAD_WRITER_RETENTION_S, or the bus watchdog
+# would lose the failure history between two attempts.
+_START_TIMEOUT_S = 120.0
 # Last-resort RPC backstops. Healthy panel calls complete in tens of
 # milliseconds; these only prevent a wedged bus request from holding its
 # caller forever. ``asyncio.wait_for`` preserves the TimeoutError surface that
@@ -110,9 +110,6 @@ _PENDING_SETTLE_TIMEOUT_S = 2.0
 _RESOURCE_CLOSE_TIMEOUT_S = 2.0
 # How long closing one hosted virtual peripheral may hold up session teardown.
 _HOSTED_CLOSE_TIMEOUT_S = 5.0
-# Process-wide because the supervisor constructs a fresh adapter per retry.
-# Also holds one guard per stuck panel-library call (fence_bus_start).
-_RESOURCE_CLOSE_TASKS: set[asyncio.Task[None]] = set()
 # Upper bound on the normalized set-variables receipt (issue #46): the RPC
 # response type is closed-source and undocumented, so only a bounded repr
 # string ever crosses the adapter boundary.
@@ -653,10 +650,8 @@ class RpcBusAdapter:
         extra_device_ids: tuple[str, ...] = (),
         clock: Callable[[], float] = time.monotonic,
         diagnostics: ResponseDiagnostics | None = None,
-        start_timeout_s: float = BUS_START_TIMEOUT_S,
     ) -> None:
         self._diagnostics = diagnostics
-        self._start_timeout_s = start_timeout_s
         # A UNIQUE name per session (see _session_client_name): the bus peer key
         # is <owning_device_id>.<my_name>, so a constant name lets a half-bound
         # ghost registration lock the bridge out forever with NameInUseError.
@@ -980,7 +975,7 @@ class RpcBusAdapter:
 
         loop = asyncio.get_running_loop()
         session = self._begin_session()
-        start_deadline = loop.time() + self._start_timeout_s
+        start_deadline = loop.time() + _START_TIMEOUT_S
 
         async def step(call: Awaitable[Any], label: str, resource: Any = None) -> None:
             await _run_bounded(
@@ -2139,28 +2134,6 @@ class RpcBusAdapter:
         await self._close_bus_resources()
 
 
-def fence_bus_start(
-    task: asyncio.Task[Any], late_close: Callable[[], Awaitable[None]] | None = None
-) -> None:
-    """Block the next bus start until a stuck *task* has settled.
-
-    A call that finishes after its session was closed may have reopened its
-    resource, so *late_close* runs before the block is lifted.
-    """
-
-    async def settle() -> None:
-        await asyncio.wait({task})
-        if task.cancelled():
-            return
-        task.exception()
-        if late_close is not None:
-            await late_close()
-
-    guard = asyncio.create_task(settle(), name=f"fence-{task.get_name()}")
-    _RESOURCE_CLOSE_TASKS.add(guard)
-    guard.add_done_callback(_RESOURCE_CLOSE_TASKS.discard)
-
-
 async def _run_bounded(
     call: Awaitable[Any],
     timeout_s: float,
@@ -2176,7 +2149,7 @@ async def _run_bounded(
     try:
         await asyncio.wait({task}, timeout=timeout_s)
         if not task.done():
-            raise PanelCallTimeoutError(f"{label} did not finish in time")
+            raise TimeoutError(f"{label} did not finish in time")
         return task.result()
     finally:
         if not task.done():

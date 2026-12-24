@@ -32,10 +32,8 @@ from brilliant_mqtt.atmosphere import (
 )
 from brilliant_mqtt.bridge import Bridge, HotPollReadTimeout, WriteThrottle
 from brilliant_mqtt.bus import (
-    BUS_START_TIMEOUT_S,
     BusStartFencedError,
     HostedVirtualPeripheralAdapter,
-    PanelCallTimeoutError,
     RpcBusAdapter,
 )
 from brilliant_mqtt.config import Settings
@@ -89,11 +87,6 @@ class MqttConnectError(RuntimeError):
 class _SessionProgress:
     connect_failures: int = 0
     fenced_starts: int = 0
-    bus_start_timeouts: int = 0
-
-    def bus_start_timeout_s(self) -> float:
-        """30, 60, 120, then 240 s: a slow but healthy panel must not retry forever."""
-        return BUS_START_TIMEOUT_S * 2.0 ** min(self.bus_start_timeouts, 3)
 
     def reconciled(self) -> None:
         self.connect_failures = 0
@@ -236,11 +229,7 @@ async def _run_session(
     participating = settings.mesh_priority >= 1
     mqtt = AioMqttAdapter(settings, diagnostics=diagnostics)
     bus = RpcBusAdapter(
-        extra_device_ids=(_MESH_DEVICE_ID,) if participating else (),
-        diagnostics=diagnostics,
-        start_timeout_s=(
-            BUS_START_TIMEOUT_S if progress is None else progress.bus_start_timeout_s()
-        ),
+        extra_device_ids=(_MESH_DEVICE_ID,) if participating else (), diagnostics=diagnostics
     )
     panel_bridge: Bridge | None = None
     mesh_bridge: Bridge | None = None
@@ -414,20 +403,13 @@ async def _run_session(
             await bus.start()
         except BusStartFencedError:
             raise
-        except Exception as error:
+        except Exception:
             if progress is not None:
                 progress.bus_started()
-                if isinstance(error, PanelCallTimeoutError):
-                    progress.bus_start_timeouts += 1
-                    log.warning(
-                        "bus start timed out; next attempt gets %.0fs",
-                        progress.bus_start_timeout_s(),
-                    )
             raise
         else:
             if progress is not None:
                 progress.bus_started()
-                progress.bus_start_timeouts = 0
         await panel_bridge.reconcile()
         if progress is not None:
             progress.reconciled()

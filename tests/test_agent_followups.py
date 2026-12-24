@@ -12,7 +12,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import NoReturn
 from unittest.mock import patch
 
 import aiomqtt
@@ -20,7 +20,7 @@ import pytest
 
 from brilliant_mqtt import __main__ as runner
 from brilliant_mqtt import mqttio
-from brilliant_mqtt.bus import BusStartFencedError, PanelCallTimeoutError
+from brilliant_mqtt.bus import BusStartFencedError
 from brilliant_mqtt.config import Settings
 from brilliant_mqtt.discovery import config_payload, config_topic
 from brilliant_mqtt.mapping import EntityDescriptor
@@ -95,38 +95,6 @@ async def test_real_session_reports_precise_startup_progress(
     assert isinstance(caught.value, runner.MqttConnectError) == (outcome == "connect")
     assert progress.connect_failures == (0 if outcome == "healthy" else 4)
     assert progress.fenced_starts == (2 if outcome in ("connect", "fenced") else 0)
-
-
-async def test_each_timed_out_bus_start_raises_the_next_limit_until_one_succeeds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A panel that needs longer than the first limit must not retry forever."""
-    harness = _SessionHarness(
-        monkeypatch, bridge_poll_effects={"panel": [asyncio.CancelledError()]}
-    )
-    limits: list[float] = []
-
-    def build(**kwargs: Any) -> Any:
-        limits.append(kwargs["start_timeout_s"])
-        return harness.bus
-
-    async def time_out() -> None:
-        raise PanelCallTimeoutError("start")
-
-    healthy_start = harness.bus.start
-    monkeypatch.setattr(runner, "RpcBusAdapter", build)
-    monkeypatch.setattr(harness.bus, "start", time_out)
-    progress = runner._SessionProgress(fenced_starts=2)
-    for _ in range(5):
-        with pytest.raises(PanelCallTimeoutError):
-            await runner._run_session(_settings(), None, None, progress=progress)
-    assert progress.fenced_starts == 0
-    monkeypatch.setattr(harness.bus, "start", healthy_start)
-    for _ in range(2):
-        with pytest.raises(asyncio.CancelledError):
-            await runner._run_session(_settings(), None, None, progress=progress)
-        harness.bridge_poll_effects["panel"] = [asyncio.CancelledError()]
-    assert limits == [30, 60, 120, 240, 240, 240, 30]
 
 
 def test_mesh_mapping_names_primary_and_aux_devices_consistently() -> None:

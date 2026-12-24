@@ -20,9 +20,8 @@ and confirmed in local tests. None of the fixes has been tested on a real panel.
 ### Fixed
 
 - **Agent:** it no longer stays offline when the panel's own message bus does not
-  answer while the agent connects to it. After 30 seconds it closes the session
-  and tries again, with up to 240 seconds for later attempts so that a slow panel
-  can still start. Before, it waited without a limit: its process kept running, so
+  answer while the agent connects to it. After 120 seconds it closes the session
+  and tries again. Before, it waited without a limit: its process kept running, so
   **Repair bridge** could not help. Only restarting the service or the panel did,
   or the bus watchdog, if enabled, by rebooting the panel after about 30 minutes.
 - **Agent:** closing a virtual slider that never finishes no longer keeps the
