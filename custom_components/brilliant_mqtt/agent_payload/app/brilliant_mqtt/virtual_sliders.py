@@ -40,6 +40,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from brilliant_mqtt.bus_fence import fence_bus_start
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import atomic_write_json
 from brilliant_mqtt.discovery import availability_topic, device_block, state_topic
@@ -68,6 +69,9 @@ _DEFAULT_SETTLE_S = 0.40
 # A later event waits at most this long for an earlier one still writing its
 # spring-back, so one wedged hosted write cannot silence the slider.
 _EMIT_ORDER_WAIT_S = 5.0
+# How long shutdown waits for cancelled timers and notifications. A hosted
+# write may ignore cancellation and must not hold up session teardown (#391).
+_SHUTDOWN_WAIT_S = 5.0
 
 _TAP_COUNT_NAMES: dict[int, str] = {
     1: "single_tap",
@@ -365,6 +369,7 @@ class _SliderClassifier:
         self._mode_epoch = 0
         self._position_epoch = 0
         self._tasks: set[asyncio.Task[None]] = set()
+        self._closed = False
         self._tap_timer: asyncio.Task[None] | None = None
         self._intensity_timer: asyncio.Task[None] | None = None
         self._last_Tap_ts: float = 0.0
@@ -396,6 +401,10 @@ class _SliderClassifier:
                     self._spec.slider_id,
                     event,
                 )
+        if self._closed:
+            # A stuck write returned late. Its state is older than what the
+            # next session may have saved.
+            return
         self._state.last_event = event
         self._state.event_seq += 1
         await self._on_classified(settled if settled is not None else replace(self._state))
@@ -414,12 +423,22 @@ class _SliderClassifier:
 
     async def shutdown(self) -> None:
         """Stop pending timers and any notifications still being published."""
+        self._closed = True
         self._mode_epoch += 1
         tasks = tuple(self._tasks)
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            done, pending = await asyncio.wait(tasks, timeout=_SHUTDOWN_WAIT_S)
+            await asyncio.gather(*done, return_exceptions=True)
+            if pending:
+                logger.error(
+                    "virtual slider %s: %d task(s) did not stop in time; closing anyway",
+                    self._spec.slider_id,
+                    len(pending),
+                )
+            for task in pending:
+                fence_bus_start(task)
 
     def cancel(self, *, preserve_contact: bool = False) -> None:
         """Cancel any pending tap-window or intensity settle timer."""
