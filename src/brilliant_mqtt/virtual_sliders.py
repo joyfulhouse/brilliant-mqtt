@@ -670,6 +670,7 @@ class VirtualSliderController:
         self._hosts: dict[str, VirtualPeripheralHostProtocol] = {}
         self._classifiers: dict[str, _SliderClassifier] = {}
         self._last_exec_scene_ts: int | None = None
+        self._exec_seed_failed = False
         self._callbacks_registered = False
         self._last_persisted_snapshot: dict[str, Any] | None = None
 
@@ -822,6 +823,7 @@ class VirtualSliderController:
             try:
                 exec_dev = await self._bus.get_peripheral(dev_id, "execution_peripheral")
             except Exception:
+                self._exec_seed_failed = True
                 continue
             if exec_dev is not None and "last_executed_scene_id" in exec_dev.variables:
                 self._last_exec_scene_ts = exec_dev.variables["last_executed_scene_id"].timestamp_ms
@@ -1225,7 +1227,11 @@ class VirtualSliderController:
             self._last_exec_scene_ts is not None and var.timestamp_ms <= self._last_exec_scene_ts
         ):
             return
+        unseeded = self._exec_seed_failed and self._last_exec_scene_ts is None
         self._last_exec_scene_ts = var.timestamp_ms
+        if unseeded:
+            # The start could not read the last scene, so this may be an old one.
+            return
 
         scene_id = var.value
         for sid, spec in self._specs.items():

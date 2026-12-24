@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.7] - 2026-12-24
+
+Integration and panel agent 0.18.7 use ordinal 22. Voice stays at 0.1.1
+and the separate preview client stays at 0.1.1. On the panel the bridge itself
+changes; the bus watchdog, Wi-Fi watchdog and other components are unchanged.
+In Home Assistant only the version changes.
+
+Both problems were found in a simulation in which the panel's message bus goes
+silent. They are older than 0.18.6. The fixes have not been tested on a real
+panel.
+
+### Fixed
+
+- **Agent:** with the scene bridge on, it no longer stops updating while it still
+  shows as online when the message bus does not answer the request for the scene
+  or mode list at the start of a session. The read now has a time limit, the rest
+  of the agent goes on, and the lists are read again every 30 seconds until that
+  works. The scene bridge is off by default.
+- **Agent:** a message bus read that never ends, even after the agent has given
+  up on it, no longer blocks the agent while it still shows as online. The agent
+  usually goes offline within a minute and reconnects. If the old read still does not
+  end, the agent's process restarts. It does not send the same read again while
+  the old one is open.
+
 ## [0.18.6] - 2026-12-24
 
 Integration and panel agent 0.18.6 use ordinal 21. Voice stays at 0.1.1
@@ -2016,7 +2040,8 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.6...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.7...HEAD
+[0.18.7]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.6...v0.18.7
 [0.18.6]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.5...v0.18.6
 [0.18.5]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.4...v0.18.5
 [0.18.4]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.3...v0.18.4

@@ -94,6 +94,7 @@ _SCENE_WATERMARK_LIMIT = SCENE_WATERMARK_LIMIT
 _MODE_WATERMARK_LIMIT = MODE_WATERMARK_LIMIT
 _RESULT_EXPIRY_MS = 10 * 60 * 1_000
 _RESULT_RETRY_SECONDS = 1.0
+_CATALOG_RETRY_SECONDS = 30.0
 _SHUTDOWN_DRAIN_SECONDS = 0.05
 _DROP_EVIDENCE_DRAIN_SECONDS = 2.0
 _UNSUBSCRIBE_TIMEOUT_SECONDS = 0.05
@@ -239,6 +240,8 @@ class SceneBridge:
         self._scene_execution_healthy = True
         self._mode_catalog_healthy = True
         self._mode_execution_healthy = True
+        self._catalog_timed_out = False
+        self._catalog_retry_task: asyncio.Task[None] | None = None
         self._stopping = False
         self._epoch = 0
         self._operation_generation = 0
@@ -618,6 +621,10 @@ class SceneBridge:
         if epoch != self._epoch or self._stopping:
             return
         scene_ids, scene_healthy, mode_ids, mode_healthy = await self._async_read_catalogs(epoch)
+        if self._catalog_timed_out and (
+            self._catalog_retry_task is None or self._catalog_retry_task.done()
+        ):
+            self._catalog_retry_task = self._track_task(self._async_retry_catalogs(epoch))
         # None = stale reconcile or absent peripheral; narrows the processing call below.
         fingerprint: dict[str, str] | None = None
         async with self._lock:
@@ -679,10 +686,24 @@ class SceneBridge:
         await self._async_health_status("scene")
         await self._async_health_status("mode")
 
+    async def _async_retry_catalogs(self, epoch: int) -> None:
+        """Read the catalogs again after a timeout; nothing else would until a reconnect."""
+        while True:
+            await self._sleep(_CATALOG_RETRY_SECONDS)
+            if epoch != self._epoch or self._stopping:
+                return
+            try:
+                await self.async_reconcile()
+            except Exception as error:
+                logger.warning("scene catalog retry failed: %s", type(error).__name__)
+            if self._scene_catalog_healthy and self._mode_catalog_healthy:
+                return
+
     async def _async_read_catalogs(
         self,
         epoch: int,
     ) -> tuple[frozenset[str], bool, frozenset[str], bool]:
+        timed_out = False
         scene_ids: frozenset[str] = frozenset()
         scene_healthy = False
         try:
@@ -716,6 +737,9 @@ class SceneBridge:
             scene_healthy = True
         except asyncio.CancelledError:
             raise
+        except (TimeoutError, asyncio.TimeoutError):
+            timed_out = True
+            logger.warning("scene catalog read timed out; trying again later")
         except Exception:
             logger.exception("malformed scene catalog")
 
@@ -750,8 +774,12 @@ class SceneBridge:
             mode_healthy = True
         except asyncio.CancelledError:
             raise
+        except (TimeoutError, asyncio.TimeoutError):
+            timed_out = True
+            logger.warning("mode catalog read timed out; trying again later")
         except Exception:
             logger.exception("malformed mode catalog")
+        self._catalog_timed_out = timed_out
         return scene_ids, scene_healthy, mode_ids, mode_healthy
 
     async def _async_bus_change(self, device: BrilliantDevice) -> None:

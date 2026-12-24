@@ -3743,3 +3743,65 @@ async def test_old_epoch_persist_cannot_change_current_durability_or_trust(
         assert bridge._state_reason == reason
     finally:
         await bridge.async_shutdown()
+
+
+@pytest.mark.parametrize("retry_error", [None, "read", "snapshot"])
+@pytest.mark.parametrize("silent", ["scene_configuration", "mode_configuration"])
+async def test_catalog_timeout_does_not_stop_the_start_and_is_retried(
+    tmp_path: Path, silent: str, retry_error: str | None
+) -> None:
+    class SilentCatalogBus(FakeBus):
+        silent: str | None = None
+        broken: str | None = None
+
+        async def get_all(self) -> list[BrilliantDevice]:
+            if self.broken == "snapshot":
+                raise ConnectionError
+            return await super().get_all()
+
+        async def get_peripheral(
+            self, device_id: str, peripheral_id: str
+        ) -> BrilliantDevice | None:
+            if peripheral_id == self.silent:
+                raise ConnectionError if self.broken == "read" else TimeoutError
+            return await super().get_peripheral(device_id, peripheral_id)
+
+    bus = SilentCatalogBus(
+        [_execution()], scoped_devices=[_scene_catalog("all_off"), _mode_catalog("away")]
+    )
+    bus.silent = silent
+    mqtt = FakeMqtt()
+    clock = FakeClockMs(_NOW_MS)
+    bridge = SceneBridge(bus, mqtt, _PANEL, tmp_path / "watermarks.json", clock)
+    topic = (scene_catalog_topic if silent.startswith("scene") else mode_catalog_topic)(_PANEL)
+
+    await bridge.async_start()
+    assert _published(mqtt, topic) == []
+    bus.broken = retry_error
+    await clock.advance_ms(30_000)  # still failing, not always with a timeout
+    assert _published(mqtt, topic) == []
+    bus.silent = bus.broken = None
+    await clock.advance_ms(30_000)
+    assert len(_published(mqtt, topic)) == 1
+    await clock.advance_ms(60_000)  # healthy again: no further reads
+    assert len(_published(mqtt, topic)) == 1
+
+    await bridge.async_shutdown()
+
+
+async def test_catalog_retry_ends_with_the_session(tmp_path: Path) -> None:
+    class DeadCatalogBus(FakeBus):
+        async def get_peripheral(
+            self, device_id: str, peripheral_id: str
+        ) -> BrilliantDevice | None:
+            self.scoped_reads.append((device_id, peripheral_id))
+            raise TimeoutError
+
+    bus = DeadCatalogBus([_execution()])
+    clock = FakeClockMs(_NOW_MS)
+    bridge = SceneBridge(bus, FakeMqtt(), _PANEL, tmp_path / "watermarks.json", clock)
+    await bridge.async_start()
+    await bridge.async_shutdown()
+    await clock.advance_ms(30_000)
+
+    assert len(bus.scoped_reads) == 2

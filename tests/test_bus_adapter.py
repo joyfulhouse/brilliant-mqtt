@@ -25,6 +25,7 @@ import pytest
 from brilliant_mqtt import bus as bus_mod
 from brilliant_mqtt.bridge import Bridge
 from brilliant_mqtt.bus import RpcBusAdapter, _session_client_name
+from brilliant_mqtt.bus_fence import RESOURCE_CLOSE_TASKS
 from brilliant_mqtt.commands import VarSet
 from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.heartbeat import DEAD_WRITER_RETENTION_S
@@ -973,6 +974,35 @@ class _BlockingRpcObserver:
             raise
 
 
+class _DeafReadObserver:
+    """Reads stay unanswered until ``answer`` is set, by default even when cancelled."""
+
+    def __init__(
+        self, silent: tuple[str, ...] = ("own-device",), *, ignores_cancel: bool = True
+    ) -> None:
+        self.silent = silent
+        self.ignores_cancel = ignores_cancel
+        self.answer = asyncio.Event()
+        self.reads: list[str] = []
+
+    async def _wait(self, target: str) -> None:
+        self.reads.append(target)
+        while target in self.silent and not self.answer.is_set():
+            try:
+                await self.answer.wait()
+            except asyncio.CancelledError:
+                if not self.ignores_cancel:
+                    raise
+
+    async def get_device(self, device_id: str) -> _RawDevice:
+        await self._wait(device_id)
+        return await _DeviceReadObserver().get_device(device_id)
+
+    async def get_peripheral(self, device_id: str, peripheral_id: str) -> None:
+        del device_id
+        await self._wait(peripheral_id)
+
+
 class TestRpcDeadlines:
     def test_defaults_are_fixed_backstops(self) -> None:
         assert bus_mod._READ_DEADLINE_S == 5.0
@@ -993,6 +1023,73 @@ class TestRpcDeadlines:
             await adapter.get_all()
 
         assert observer.read_cancelled is True
+
+    async def test_peripheral_read_times_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(bus_mod, "_READ_DEADLINE_S", 0.01)
+        adapter = RpcBusAdapter()
+        adapter._obs = _DeafReadObserver(("scene_configuration",), ignores_cancel=False)
+        adapter._own_device_id = "own-device"
+
+        with pytest.raises(TimeoutError):
+            await finishes(adapter.get_peripheral("configuration", "scene_configuration"))
+
+        assert not adapter._stuck_reads
+        await _settle()
+        assert not RESOURCE_CLOSE_TASKS
+
+    async def test_read_that_ignores_cancellation_is_left_behind_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(bus_mod, "_READ_DEADLINE_S", 0.01)
+        monkeypatch.setattr(bus_mod, "_READ_SETTLE_S", 0.01)
+        adapter = RpcBusAdapter()
+        observer = _DeafReadObserver()
+        adapter._obs = observer
+        adapter._own_device_id = "own-device"
+
+        for _ in range(3):
+            with pytest.raises(TimeoutError):
+                await finishes(adapter.get_all())
+        assert observer.reads == ["own-device"]
+        # The next session must not start while the call may still be running.
+        assert len(RESOURCE_CLOSE_TASKS) == 1
+        _StartHarness(monkeypatch)
+        with pytest.raises(bus_mod.BusStartFencedError):
+            await RpcBusAdapter().start()
+
+        observer.answer.set()
+        await _settle(6)
+        assert not RESOURCE_CLOSE_TASKS
+        assert [device.device_id for device in await adapter.get_all()] == ["own-device"]
+
+    async def test_stuck_read_does_not_block_other_reads(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(bus_mod, "_READ_DEADLINE_S", 0.01)
+        monkeypatch.setattr(bus_mod, "_READ_SETTLE_S", 0.01)
+        adapter = RpcBusAdapter()
+        observer = _DeafReadObserver(("scene_configuration",))
+        adapter._obs = observer
+        adapter._own_device_id = "own-device"
+
+        with pytest.raises(TimeoutError):
+            await finishes(adapter.get_peripheral("configuration", "scene_configuration"))
+        assert await finishes(adapter.get_all())
+        observer.answer.set()
+        await _settle(6)
+
+    async def test_late_answer_of_a_read_that_ignores_cancellation_counts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(bus_mod, "_READ_DEADLINE_S", 0.01)
+        adapter = RpcBusAdapter()
+        observer = _DeafReadObserver()
+        adapter._obs = observer
+        adapter._own_device_id = "own-device"
+        asyncio.get_running_loop().call_later(0.1, observer.answer.set)
+
+        assert await finishes(adapter.get_all())
+        assert not RESOURCE_CLOSE_TASKS
 
     async def test_set_variables_deadline_detaches_without_cancelling_rpc(
         self,
