@@ -460,6 +460,7 @@ class SceneBridge:
         await asyncio.sleep(0)
 
     async def _reconnect_callback(self) -> None:
+        self._catalog_failures.clear()
         task = self._spawn_callback(self.async_reconcile())
         if task is not None:
             await asyncio.wait((task,), timeout=_SHUTDOWN_DRAIN_SECONDS)
@@ -618,6 +619,8 @@ class SceneBridge:
             if epoch != self._epoch or self._stopping:
                 return
             generation = self._operation_generation
+        # An attempt that fails before the lists are read must not keep the long wait.
+        self._catalog_malformed = False
         devices = await self._bus.get_all()
         execution = next(
             (device for device in devices if device.peripheral_id == _EXECUTION_PERIPHERAL_ID),
@@ -706,7 +709,6 @@ class SceneBridge:
                 await self.async_reconcile()
                 self._catalog_failures.pop("retry", None)
             except Exception as error:
-                self._catalog_malformed = False
                 self._log_catalog_failure(
                     "retry", f"scene catalog retry failed: {type(error).__name__}"
                 )
@@ -720,7 +722,7 @@ class SceneBridge:
             )
 
     def _log_catalog_failure(self, key: str, message: str, error: Exception | None = None) -> None:
-        """Log a failure, but only at debug level while a retry just repeats it."""
+        """Log a failure, at debug level if it repeats the last one since a reconnect."""
         failure = f"{message}: {error!r}"
         level = logging.WARNING if error is None else logging.ERROR
         if self._catalog_failures.get(key) == failure:

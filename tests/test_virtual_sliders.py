@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import sys
+import time
 import types
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -639,10 +640,16 @@ class TestVirtualSliderController:
         await ctrl2.shutdown()
 
     @pytest.mark.parametrize("other_device_ms", [None, 100])
-    @pytest.mark.parametrize("tapped_after_start", [False, True])
+    @pytest.mark.parametrize("panel_time_s", [0.1, 0.9, 5.0])  # behind, right, ahead
     async def test_failed_scene_seed_does_not_replay_an_old_tap(
-        self, tmp_path: Path, other_device_ms: int | None, tapped_after_start: bool
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        other_device_ms: int | None,
+        panel_time_s: float,
     ) -> None:
+        monkeypatch.setattr(time, "time", lambda: panel_time_s)
+
         def executed(timestamp_ms: int) -> BrilliantDevice:
             scene = Variable("last_executed_scene_id", "scene-1tap", timestamp_ms=timestamp_ms)
             return BrilliantDevice(
@@ -685,15 +692,14 @@ class TestVirtualSliderController:
             state_path=tmp_path / "sliders.json",
             clock=FakeClock(),
             sleep=sleeper,
-            clock_ms=lambda: 900,
         )
         await ctrl.start()
         mqtt.published.clear()
 
-        if not tapped_after_start:
-            await ctrl.on_bus_device_change(executed(500))
-            await sleeper.release_all()
-            assert [p for p in mqtt.published if p[0].endswith("/event")] == []
+        # The first push may repeat an old tap, so it never counts.
+        await ctrl.on_bus_device_change(executed(500))
+        await sleeper.release_all()
+        assert [p for p in mqtt.published if p[0].endswith("/event")] == []
 
         await ctrl.on_bus_device_change(executed(1000))
         await sleeper.release_all()

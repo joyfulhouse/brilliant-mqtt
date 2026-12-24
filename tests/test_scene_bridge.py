@@ -3873,6 +3873,35 @@ async def test_malformed_catalog_is_read_and_logged_less_often(
     await bridge.async_shutdown()
 
 
+async def test_reconnect_with_a_silent_snapshot_brings_back_the_short_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    bus = _CatalogBus()
+    bus.scene = TimeoutError()
+    clock = FakeClockMs(_NOW_MS)
+    bridge = SceneBridge(bus, FakeMqtt(), _PANEL, tmp_path / "watermarks.json", clock)
+    await bridge.async_start()
+    bus.scene = _BROKEN_SCENES
+    assert await _read_times(clock, bus, 960) == [30, 90, 210, 450, 930]
+
+    async def silent() -> list[BrilliantDevice]:
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bus, "get_all", silent)
+        with pytest.raises(TimeoutError):
+            await bridge.async_reconcile()
+    assert await _read_times(clock, bus, 60) == [30]
+
+    # A failure that a reconnect finds is worth a log entry of its own.
+    caplog.clear()
+    await bus.fire_reconnect()
+    assert [r.message for r in caplog.records if r.levelno >= logging.WARNING] == [
+        "malformed scene catalog"
+    ]
+    await bridge.async_shutdown()
+
+
 @pytest.mark.parametrize("unavailable", ["mode_timeout", "mode_error", "snapshot"])
 async def test_unanswered_read_next_to_a_malformed_catalog_keeps_the_short_interval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unavailable: str
