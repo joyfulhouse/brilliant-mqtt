@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from dataclasses import replace
@@ -14,6 +15,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.brilliant_mqtt import fleet_manager, panel_ops
@@ -173,13 +175,23 @@ async def test_removed_panel_in_soak_can_be_added_again(
 
 
 @pytest.mark.allow_lingering_timers
-@pytest.mark.parametrize("case", ["new_fleet", "only_panel", "scene_owner", "other_owner"])
+@pytest.mark.parametrize(
+    ("case", "slow"),
+    [
+        ("new_fleet", False),
+        ("new_fleet", True),
+        ("only_panel", False),
+        ("scene_owner", False),
+        ("other_owner", False),
+    ],
+)
 async def test_fleet_loads_and_rolls_back_a_panel_that_was_added_again(
     hass: HomeAssistant,
     mqtt_mock: Any,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
+    slow: bool,
 ) -> None:
     """A fleet refuses to load without its scene owner, which may be the removed panel."""
     entry, shell, retained = await _installed_soak(hass, tmp_path)
@@ -207,6 +219,14 @@ async def test_fleet_loads_and_rolls_back_a_panel_that_was_added_again(
         entries.async_add_subentry(entry, other)
     loads = case in {"new_fleet", "other_owner"}
     assert await entries.async_setup(entry.entry_id) is loads
+    if slow:
+        load = ProvisioningJournal.async_load
+
+        async def slow_load(self: ProvisioningJournal) -> Any:
+            await asyncio.sleep(0.05)
+            return await load(self)
+
+        monkeypatch.setattr(ProvisioningJournal, "async_load", slow_load)
 
     form = await _start_readd(hass, entry)
     await entries.subentries.async_configure(
@@ -218,6 +238,11 @@ async def test_fleet_loads_and_rolls_back_a_panel_that_was_added_again(
     owner = "panel-kitchen" if case == "other_owner" else panel_id
     assert entry.data[CONF_SCENE_PANEL] == owner != FLEET_SCENE_OWNER_UNASSIGNED
     assert entry.state is ConfigEntryState.LOADED
+    registry = er.async_get(hass)
+    entities = er.async_entries_for_config_entry(registry, entry.entry_id)
+    assert {"button", "update"} <= {
+        entity.domain for entity in entities if entity.config_subentry_id == panel_id
+    }
     assert await entries.async_reload(entry.entry_id)
     manager = entry.runtime_data.panels[panel_id]
     await manager.async_canary_operation("rollback", str(retained.record.transaction_id))

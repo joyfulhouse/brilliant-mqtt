@@ -209,7 +209,8 @@ class PanelSubentryFlow(ConfigSubentryFlow, _PanelOnboardingMixin):
             entries.async_update_entry(
                 entry, data={**entry.data, CONF_SCENE_PANEL: panel.subentry_id}
             )
-        if entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY):
+        if entry.state is not ConfigEntryState.NOT_LOADED:
+            # Only a full setup creates the panel's entities.
             entries.async_schedule_reload(entry.entry_id)
         return self.async_abort(
             reason="panel_reattached", description_placeholders={"panel_name": panel.title}
