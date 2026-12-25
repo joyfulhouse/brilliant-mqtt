@@ -302,6 +302,9 @@ class _PanelOnboardingMixin:
     ) -> _OnboardingResult:
         raise NotImplementedError
 
+    def _finish_panel_reattach(self, data: dict[str, Any]) -> _OnboardingResult:
+        raise NotImplementedError
+
     def _abort_onboarding(self, abort: _OnboardingAbort) -> _OnboardingResult:
         flow = cast(_FlowSurface, self)
         record_add_panel_failure(flow.hass, abort.reason)
