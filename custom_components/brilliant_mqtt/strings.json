@@ -357,6 +357,17 @@
             "confirm_finalize": "I confirm permanent removal of this restored rollback baseline"
           }
         },
+        "panel_reattach": {
+          "title": "Add the installed panel again",
+          "description": "This panel still runs the agent that Home Assistant installed as `{panel}`, but its entry was removed. Host: {host}. Pinned SSH fingerprint: {fingerprint}. Retained transaction: {transaction}. Confirming creates only the entry again. It does not install, update or restart anything on the panel, and it keeps the rollback baseline. Afterwards you can finalize or roll back that baseline with the panel's canary actions. Feature overrides, a voice satellite, Hue CA recovery and a watchdog that was added later are shown as off, even if the panel still runs them; turn on again what you use.",
+          "data": {
+            "name": "Panel name",
+            "confirm_reattach": "I confirm that this panel should be managed here again"
+          },
+          "data_description": {
+            "name": "A friendly name used in Home Assistant. The panel keeps its MQTT slug."
+          }
+        },
         "panel_discard_unactivated": {
           "title": "Remove unactivated onboarding baseline",
           "description": "An interrupted setup left a rollback baseline for {panel} with no panel entry or active provisioning journal. Host: {host}. Pinned SSH fingerprint: {fingerprint}. Transaction: {transaction}. Confirming checks that the panel still matches that capture and that this transaction's release directory is absent, then deletes only that capture and the Home Assistant baseline. It does not install a release. If the check fails, both records stay in place.",
@@ -464,7 +475,7 @@
         "service_crash_looping": "The earlier bridge (or a watchdog) kept restarting during the check (crash-looping), so no safe rollback baseline can be taken. No agent code, unit or configuration was changed. Likely causes: missing or changed broker credentials, or an unreachable broker. Restore the old bridge so it stays up. After recovery is settled and retained baselines are finalized after sign-off, an existing HA panel owner can turn off both watchdog switches and use brilliant_mqtt.uninstall, then re-add. Without an HA panel owner, preserve the installation and collect redacted diagnostics; see docs/TROUBLESHOOTING.md. If it was a one-off restart and the service now stays up, simply retry. If the release needed an explicit override, that override was consumed and a retry needs a fresh approval.",
         "baseline_capture_interrupted": "Baseline capture was interrupted and a rollback baseline may remain on the panel. Preserve any journal and baseline, and follow docs/canary-rollback.md before retrying.",
         "baseline_retirement_blocked": "Could not verify a single matching rollback capture. Keep the retained record and all panel artifacts. See docs/canary-rollback.md.",
-        "ownerless_recovery_unavailable": "This retained baseline is owned, still in use, or not verified restored. Preserve the journal and baseline. Finish recovery or use the owning panel's canary actions; do not delete private storage to retry.",
+        "ownerless_recovery_unavailable": "This retained baseline is owned, still in use, or not verified restored. Preserve the journal and baseline. Finish recovery or use the owning panel's canary actions; do not delete private storage to retry. If the panel's entry was removed, see `Adding a removed panel again` in docs/canary-rollback.md.",
         "ownerless_finalize_reauthentication_required": "Retained baseline cleanup requires fresh authentication. Start Add Brilliant panel again with the panel address and root password, verify its pinned identity, and explicitly confirm cleanup. Interrupted cleanup remains retained.",
         "aarch64_opt_in_required": "Check the box to continue with this experimental i350 / aarch64 panel, or go back to cancel.",
         "canary_owner_changed": "The panel owner, address, identity, or login changed during this action, or more than one owner matches. Keep the baseline and repair; verify the panel configuration before retrying.",
@@ -480,6 +491,7 @@
         "panel_slug_conflict": "Another panel claimed slug `{panel}` while onboarding was in progress. The new panel was rolled back.",
         "mesh_priority_conflict": "Another panel claimed mesh priority `{mesh_priority}` while onboarding was in progress. The new panel was rolled back.",
         "recovery_failed": "The panel could not be rolled back automatically. Follow the provisioning recovery instructions before retrying.",
+        "panel_reattached": "Panel `{panel_name}` was added again. Nothing was changed on the panel.",
         "reconfigure_successful": "The panel settings were updated successfully.",
         "component_ca_missing": "Set a public diyHue CA certificate in the fleet settings or panel overrides before installing Hue CA recovery. No panel changes were made.",
         "component_identity_changed": "The SSH identity has changed. Verify the panel and its address before retrying.",

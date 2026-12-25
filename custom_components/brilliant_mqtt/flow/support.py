@@ -169,6 +169,7 @@ _PRE_PROVISION_STEPS = frozenset(
         "panel_confirm",
         "panel_discard_unactivated",
         "panel_finalize_retained",
+        "panel_reattach",
         "panel_recover_journal",
     }
 )

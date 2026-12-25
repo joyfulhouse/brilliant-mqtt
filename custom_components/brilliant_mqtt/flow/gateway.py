@@ -94,6 +94,57 @@ async def async_ownerless_recovery_candidate(
     return retained
 
 
+async def async_ownerless_reattach_candidate(
+    hass: HomeAssistant,
+    entry: ConfigEntry[Any] | None,
+    host: str,
+    identity: HostIdentity,
+) -> RetainedRollback | None:
+    """Select the running install of a panel that was only removed in HA (#226).
+
+    Its rollback baseline is still in soak, so neither a new install nor the canary
+    actions of the missing owner are possible. Anything else stays with the other
+    candidate checks, which refuse what they can't recover.
+    """
+    from ..fleet_manager import _async_retained_owner_exists, _matches_record_fleet
+
+    journal = ProvisioningJournal(hass)
+    matches = [
+        item
+        for item in await journal.async_retained_records()
+        if item.record.panel_request.host == host
+        or item.record.panel_request.fingerprint == identity.fingerprint
+        or item.record.panel_request.public_key == identity.public_key
+    ]
+    if len(matches) != 1 or matches[0].state != "soak":
+        return None
+    retained = matches[0]
+    request = retained.record.panel_request
+    if (
+        request.public_key != identity.public_key
+        or request.fingerprint != identity.fingerprint
+        or await journal.async_load() is not None
+        or await _async_retained_owner_exists(hass, retained)
+        or entry is None
+        or not _matches_record_fleet(entry, retained.record)
+    ):
+        return None
+    return retained
+
+
+async def async_read_installed_env(
+    hass: HomeAssistant, host: str, root_password: str, identity: HostIdentity
+) -> dict[str, str]:
+    """Read the installed agent's settings from the pinned panel."""
+    async with _fleet_lock(hass):
+        shell = FleetAsyncsshShell(host, root_password, identity.public_key)
+        try:
+            await shell.connect()
+            return await panel_ops.read_env(shell)
+        finally:
+            await _async_close_inspection_shell(shell)
+
+
 async def async_ownerless_unactivated_candidate(
     hass: HomeAssistant, host: str, identity: HostIdentity
 ) -> RetainedRollback | None:

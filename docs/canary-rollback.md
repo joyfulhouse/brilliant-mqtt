@@ -435,6 +435,30 @@ Brilliant panel again, authenticate freshly and confirm again. Unmarked older
 `finalizing` records are not accepted through this path because their original
 state cannot be proven; preserve those records for investigation.
 
+## Adding a removed panel again during its soak
+
+Deleting a panel in Home Assistant leaves its agent running and its `soak`
+baseline in place. A new installation is refused while that baseline exists, and
+the canary actions need the panel's entry. **Add Brilliant panel** therefore offers
+to add the installed panel again. It asks for a name and an explicit confirmation,
+and creates only the missing entry. It writes nothing to the panel, keeps the MQTT
+slug and the installed mesh priority (also `0`, but not one that another panel uses),
+and leaves the baseline and its record unchanged. If the removed panel was the fleet's
+default scene panel, or the fleet has none, the panel gets that role.
+
+Home Assistant doesn't know what else you had set up. Feature overrides and your own
+`hot_poll_seconds` or `resync_seconds` are not restored. A voice satellite, Hue CA
+recovery and a watchdog that was added after the baseline keep running on the panel but
+are shown as off. Set again what you use.
+
+Home Assistant offers this only if exactly one retained record matches the pinned
+SSH identity, its state is `soak`, no provisioning journal is active, no entry owns
+the panel, and the broker is the same. Right before it creates the entry it checks
+that again, and that the panel's environment file names the same deployment and
+slug. Otherwise it refuses with `ownerless_recovery_unavailable`; keep the baseline
+and report the case, because there is no other supported way out yet. Afterwards,
+finalize or roll back the baseline with the panel's canary actions as usual.
+
 ## Rollback inventory
 
 Before a fresh named retirement at either address, HA requires a single
