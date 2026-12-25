@@ -355,6 +355,11 @@ async def _run_session(
                 on_offline=mesh_bridge_instance.repair_mesh_availability,
                 failed_reads=mesh_bridge_instance.mesh_failed_reads,
                 can_read=bus.mesh_readable,
+                read_seconds=(
+                    settings.hot_poll_seconds
+                    if settings.hot_poll_seconds > 0
+                    else settings.resync_seconds
+                ),
             )
 
         scene_bridge = (
