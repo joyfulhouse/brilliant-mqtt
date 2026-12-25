@@ -36,7 +36,7 @@ from brilliant_mqtt.bus import (
     HostedVirtualPeripheralAdapter,
     RpcBusAdapter,
 )
-from brilliant_mqtt.bus_fence import run_bounded
+from brilliant_mqtt.bus_fence import RESOURCE_CLOSE_TASKS, run_bounded
 from brilliant_mqtt.config import Settings
 from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.diagnostics import ResponseDiagnostics, SessionRebuildReason
@@ -58,6 +58,8 @@ log = logging.getLogger(__name__)
 
 # Backoff before reconnecting after a failed/ended session.
 _BACKOFF_S = 5
+# After this many failed Atmosphere starts in a row, a session goes on without it.
+_ATMOSPHERE_START_ATTEMPTS = 3
 # A ledger failure requires operator action (repair the file/filesystem), not a
 # hot reconnect loop. Keep retrying so recovery is automatic, but slowly enough
 # that one affected panel cannot churn the broker.
@@ -93,6 +95,7 @@ class MqttConnectError(RuntimeError):
 class _SessionProgress:
     connect_failures: int = 0
     fenced_starts: int = 0
+    atmosphere_failures: int = 0
 
     def reconciled(self) -> None:
         self.connect_failures = 0
@@ -547,9 +550,29 @@ async def _run_session(
                     privacy_epoch=panel_bridge.camera_privacy_epoch,
                 )
                 await atmosphere_controller.start()
-            except Exception:
-                log.exception("atmosphere controller startup failed; rebuilding session")
+                if progress is not None:
+                    progress.atmosphere_failures = 0
+            except RetainedLedgerError:
                 raise
+            except Exception:
+                if progress is None:
+                    raise
+                progress.atmosphere_failures += 1
+                # A start that is still stuck would block the next bus start too.
+                if (
+                    progress.atmosphere_failures < _ATMOSPHERE_START_ATTEMPTS
+                    and not RESOURCE_CLOSE_TASKS
+                ):
+                    log.exception("atmosphere controller startup failed; rebuilding session")
+                    raise
+                log.exception(
+                    "atmosphere controller startup failed; continuing without it until the "
+                    "next bus or MQTT session"
+                )
+                if atmosphere_controller is not None:
+                    await atmosphere_controller.shutdown()
+                atmosphere_controller = None
+                await retire_atmosphere_topics(mqtt, settings.panel, owned_topics)
         else:
             await retire_atmosphere_topics(mqtt, settings.panel, owned_topics)
 
