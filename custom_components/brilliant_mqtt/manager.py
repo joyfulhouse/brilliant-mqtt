@@ -1996,8 +1996,8 @@ class PanelManager:
 
     def _require_healthy_soak(self, version: str, deployment: str) -> None:
         # Both topics are republished at resync, so a healthy panel's last report can
-        # be that old. A recent retained delivery is useful after HA restart only
-        # alongside live process proof.
+        # be that old, as far as the entry knows the interval. A recent retained
+        # delivery is useful after HA restart only alongside live process proof.
         resync = self.store.data.get(CONF_RESYNC_SECONDS) or _DEFAULT_RESYNC_SECONDS
         max_age = 60 + min(max(resync, _DEFAULT_RESYNC_SECONDS), _MAX_REPORT_RESYNC_SECONDS)
         if self._broker_available() is not True or self.availability != AVAILABILITY_ONLINE:

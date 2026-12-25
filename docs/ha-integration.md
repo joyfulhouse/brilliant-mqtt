@@ -559,8 +559,9 @@ For a retained rollback, review the [canary procedure](canary-rollback.md)
 and preserve the backup. The outcome remains visible until the next install
 or reload. A Home Assistant restart or a reload of the integration drops waiting
 installs, and nothing continues them. The entity then shows `update_outcome:
-dropped` for an install that was still waiting, or `interrupted` for one that was
-running. After an interrupted install, check Repairs first.
+dropped` for an install that was last seen waiting, or `interrupted` for one that
+was running, until the next install, restart or reload. In both cases check the
+installed version and Repairs before you request it again.
 
 ### Detached input sliders
 

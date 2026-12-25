@@ -340,6 +340,18 @@ async def test_reports_may_be_as_old_as_the_panels_own_resync(
             manager._require_healthy_soak(version, deployment)
 
 
+@pytest.mark.parametrize("old", ["_online_seen", "_meta_seen"])
+async def test_each_report_must_be_recent(run: _Run, soak: list[str], old: str) -> None:
+    manager = run.manager
+    now = time.monotonic()
+    manager._online_seen = manager._meta_seen = now
+    setattr(manager, old, now - 361)
+    assert manager.meta is not None
+    version, deployment = manager.meta["agent_version"], manager.meta["deployment_id"]
+    with pytest.raises(PanelOpError, match="baseline_health_unconfirmed"):
+        manager._require_healthy_soak(version, deployment)
+
+
 async def test_lost_mqtt_during_connect_backoff_preserves_rollback(
     run: _Run, soak: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

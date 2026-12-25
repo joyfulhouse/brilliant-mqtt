@@ -50,7 +50,8 @@ recovery, a healthy named `soak` and a different bridge digest with both a
 higher release ordinal and a higher three-part version. It checks broker
 connectivity, online status and matching version and deployment metadata
 received within the panel's resync interval plus one minute. The interval is five
-minutes unless you set `resync_seconds` for the panel. The check accepts at most
+minutes unless `resync_seconds` is set for the panel in Home Assistant; a different
+value that is only on the panel doesn't count. The check accepts at most
 an hour and a minute, so a panel with a longer interval can only be updated within
 an hour of its last report, for example after its bridge restarted. After an HA restart, retained messages alone cannot
 authorize retirement. The live bridge must also match the installed code,

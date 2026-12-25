@@ -13,7 +13,6 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import BrilliantMqttConfigEntry, manager
 from .const import DOMAIN
@@ -104,7 +103,7 @@ async def async_setup_entry(
             async_add_entities(entities, config_subentry_id=subentry_id)
 
 
-class AgentUpdate(BrilliantPanelEntity, UpdateEntity, RestoreEntity):
+class AgentUpdate(BrilliantPanelEntity, UpdateEntity):
     _attr_supported_features = UpdateEntityFeature.INSTALL | UpdateEntityFeature.PROGRESS
     _attr_translation_key = "bridge"
     _attr_title = "brilliant-mqtt agent"
@@ -133,20 +132,22 @@ class AgentUpdate(BrilliantPanelEntity, UpdateEntity, RestoreEntity):
         return self._turn is not None
 
     async def async_added_to_hass(self) -> None:
-        """Say so if a restart or reload dropped an update; never continue it (#219)."""
+        """Say once if a restart or reload dropped an update; never continue it (#219)."""
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
         if last is None:
             return
         outcome = last.attributes.get("update_outcome")
-        if outcome not in {"waiting", "running", "dropped", "interrupted"}:
-            return
-        if outcome in {"waiting", "dropped"}:
+        if outcome == "waiting":
+            # After a crash this state can be up to 15 minutes old.
             outcome = "dropped"
             message = (
-                "This update was waiting when Home Assistant restarted or reloaded the "
-                "integration. It did not start. Request it again if you still want it."
+                "This update was last seen waiting before Home Assistant restarted or "
+                "reloaded the integration. Check the installed version and Repairs, and "
+                "request it again if you still need it."
             )
+        elif outcome != "running":
+            return
         else:
             outcome = "interrupted"
             message = (

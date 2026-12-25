@@ -245,8 +245,10 @@ async def test_quiet_stage_elapsed_time(
 @pytest.mark.parametrize(
     ("before", "after", "text"),
     [
-        ("waiting", "dropped", "did not start"),
-        ("dropped", "dropped", "did not start"),
+        ("waiting", "dropped", "last seen waiting"),
+        # Shown once: with the latest version installed nothing else could clear it.
+        ("dropped", None, None),
+        ("interrupted", None, None),
         ("running", "interrupted", "Check the installed version"),
         ("finished", None, None),
         (None, None, None),
