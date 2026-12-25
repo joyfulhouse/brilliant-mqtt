@@ -765,6 +765,7 @@ async def test_session_rebuilds_after_atmosphere_start_failure_and_retires_when_
         ("stuck", [True] * 4),
         # A panel that is still booting gets more than three attempts.
         ("short", [False] * 4),
+        ("long", [True] * 4),
     ],
 )
 async def test_session_goes_on_without_an_atmosphere_that_never_starts(
@@ -785,7 +786,7 @@ async def test_session_goes_on_without_an_atmosphere_that_never_starts(
         polled.set()
 
     monkeypatch.setattr(harness.bridge_type, "poll_once", poll_once)
-    if fault != "short":
+    if fault not in {"short", "long"}:
         monkeypatch.setattr(main_mod, "_ATMOSPHERE_START_PATIENCE_S", 0.0)
     if fault == "stuck":
         monkeypatch.setattr(main_mod, "_ATMOSPHERE_LATE_START_S", 0.01)
@@ -818,6 +819,10 @@ async def test_session_goes_on_without_an_atmosphere_that_never_starts(
     object.__setattr__(settings, "atmosphere_enabled", True)
     object.__setattr__(settings, "retained_topics_file", str(tmp_path / "ledger.json"))
     progress = main_mod._SessionProgress()
+    if fault == "long":
+        progress = main_mod._SessionProgress(
+            atmosphere_failures=2, atmosphere_failing_since=loop.time() - 150
+        )
 
     async def session() -> bool:
         """Whether the session gets as far as its regular work."""
