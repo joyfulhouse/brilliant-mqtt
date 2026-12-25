@@ -1,6 +1,6 @@
 repair:
   name: Repair bridge
-  description: Restore the unit/env from known-good sources and start the agent.
+  description: Restore the unit/env from known-good sources and start the agent, or restart one that is running but offline.
   target:
     entity:
       integration: brilliant_mqtt

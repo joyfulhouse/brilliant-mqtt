@@ -3269,6 +3269,11 @@ async def restart(shell: PanelShell) -> None:
     await _checked(shell, f"systemctl restart {SERVICE_NAME}")
 
 
+async def restart_running(shell: PanelShell) -> None:
+    """Restart the bridge, but don't start one that was stopped in the meantime."""
+    await _checked(shell, f"systemctl try-restart {SERVICE_NAME}")
+
+
 def journal_command(lines: int) -> str:
     return f"journalctl -u {SERVICE_NAME} -n {lines} --no-pager"
 

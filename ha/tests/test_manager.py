@@ -919,7 +919,7 @@ async def test_fleet_custom_ca_is_staged_and_exact_returned_path_is_rendered(
         ),
         patch(
             "custom_components.brilliant_mqtt.manager.panel_ops.inspect_panel",
-            new=AsyncMock(return_value=SimpleNamespace(payload_present=True)),
+            new=AsyncMock(return_value=SimpleNamespace(payload_present=True, active=False)),
         ),
         patch.object(
             manager,
