@@ -202,8 +202,13 @@ class MeshLeader:
             # restart from re-claiming, so own-panel claims carry no signal.
             return
         now = self._clock()
-        known = self._live_other()
-        if known is None or known[1] != panel:
+        if (
+            self._other_claim is None
+            or self._other_claim[0][1] != panel
+            # Without a hot poll a healthy leader ticks only every 30 s, so its
+            # heartbeats can arrive later than a claim counts as live.
+            or now - self._quiet_since >= 6 * self._heartbeat_seconds
+        ):
             self._other_since = now
         self._quiet_since = now
         self._other_claim = ((priority, panel), now)

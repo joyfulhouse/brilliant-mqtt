@@ -389,7 +389,9 @@ HA device — elected by `MESH_PRIORITY`.
     serve the mesh. In that case, if the other panel stops serving the mesh too,
     the remaining panels get a turn first. This takes up to about 200 seconds
     for each of them that can't serve the mesh either. With `HOT_POLL_SECONDS=0`
-    it is two resyncs plus 80 seconds.
+    it is two resyncs plus 80 seconds; set it on all panels or on none. If the
+    broker also hides `brilliant/mesh/availability`, such a panel takes the mesh
+    again after every wait, for as long as its check looks fine.
   - The other panels may run an older agent. But an older agent neither makes
     room nor checks the mesh before it claims.
 

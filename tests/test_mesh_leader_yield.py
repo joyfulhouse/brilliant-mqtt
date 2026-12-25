@@ -479,6 +479,30 @@ async def test_every_panel_gets_its_turn_if_the_mesh_is_read_rarely() -> None:
     assert broker.changes == ["a", "b", "c"]
 
 
+async def test_wait_behind_a_blind_old_agent_ends_with_slow_ticks() -> None:
+    """HOT_POLL_SECONDS=0 ticks every 30 s, so each heartbeat arrives a bit too late."""
+    broker = _Broker()
+    first = _Panel(broker, "a", 1, sees=False, looks_fine=True, read_every=300.0)
+    old = _Panel(broker, "b", 2, sees=False, old=True, read_every=300.0)
+    await _fleet(broker)
+
+    async def run(seconds: float) -> None:
+        end = broker.clock() + seconds
+        while broker.clock() < end:
+            # The panels don't tick at the same moment.
+            broker.clock.advance(20.0)
+            await first.step()
+            broker.clock.advance(10.0)
+            await old.step()
+
+    await run(HOUR)
+    assert broker.changes[:3] == ["a", "b", "a"]
+    first.sees = True
+    await run(2 * 300.0 + 12 * HB)
+    assert broker.online
+    assert first.leader.is_leader
+
+
 async def test_blind_time_starts_anew_with_each_leadership() -> None:
     broker = _Broker()
     best = _Panel(broker, "a", 1, sees=True)
