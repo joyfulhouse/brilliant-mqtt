@@ -1132,6 +1132,16 @@ def panel_finalize_retained_schema() -> vol.Schema:
     return vol.Schema({vol.Required("confirm_finalize", default=False): bool})
 
 
+def panel_reattach_schema(suggested_name: str) -> vol.Schema:
+    """Name the panel again and explicitly adopt its running install."""
+    return vol.Schema(
+        {
+            vol.Required(CONF_NAME, default=suggested_name): str,
+            vol.Required("confirm_reattach", default=False): bool,
+        }
+    )
+
+
 def panel_discard_unactivated_schema() -> vol.Schema:
     """Require an explicit choice before dropping an unactivated armed baseline."""
     return vol.Schema({vol.Required("confirm_discard", default=False): bool})

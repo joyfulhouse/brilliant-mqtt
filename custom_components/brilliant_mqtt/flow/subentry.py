@@ -29,6 +29,7 @@ from ..const import (
     CONF_FEATURE_OVERRIDES,
     CONF_HOST,
     CONF_HOT_POLL_SECONDS,
+    CONF_IDENTITY_FINGERPRINT,
     CONF_MESH_PRIORITY,
     CONF_PANEL,
     CONF_RESYNC_SECONDS,
@@ -192,6 +193,13 @@ class PanelSubentryFlow(ConfigSubentryFlow, _PanelOnboardingMixin):
             title=str(provisioned.panel_data[CONF_NAME]),
             data=provisioned.panel_data.as_dict(),
             unique_id=provisioned.identity.fingerprint,
+        )
+
+    def _finish_panel_reattach(self, data: dict[str, Any]) -> SubentryFlowResult:
+        return self.async_create_entry(
+            title=str(data[CONF_NAME]),
+            data=data,
+            unique_id=str(data[CONF_IDENTITY_FINGERPRINT]),
         )
 
     async def async_step_user(

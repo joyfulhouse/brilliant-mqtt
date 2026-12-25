@@ -13,18 +13,26 @@ from typing import Any, cast
 
 import asyncssh
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_NAME
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResultType, UnknownFlow
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 
+from .. import panel_ops
 from ..add_panel_status import clear_add_panel_failure, record_add_panel_failure
 from ..const import (
+    CONF_ALLOW_AARCH64,
+    CONF_COMPONENTS,
+    CONF_FEATURE_OVERRIDES,
     CONF_HOST,
+    CONF_IDENTITY_FINGERPRINT,
+    CONF_MANAGEMENT_ID,
     CONF_MESH_PRIORITY,
     CONF_PANEL,
     CONF_PROVISIONING_TRANSACTION_ID,
     CONF_ROOT_PASSWORD,
+    CONF_SSH_HOST_KEY,
     CONF_SSH_USERNAME,
     DOMAIN,
 )
@@ -60,6 +68,7 @@ from .schemas import (
     panel_connect_schema,
     panel_discard_unactivated_schema,
     panel_finalize_retained_schema,
+    panel_reattach_schema,
     panel_recover_journal_schema,
 )
 from .support import (
@@ -165,6 +174,7 @@ class _PanelOnboardingMixin:
     _release_override: Mapping[str, object] | None
     _identity_refusal: Mapping[str, object] | None
     _retained_finalize: RetainedRollback | None
+    _retained_reattach: RetainedRollback | None
     _unactivated_discard: RetainedRollback | None
     _journal_recover: ProvisioningRecord | None
     _aarch64_opt_in_required: bool
@@ -191,6 +201,7 @@ class _PanelOnboardingMixin:
         self._release_override = None
         self._identity_refusal = None
         self._retained_finalize = None
+        self._retained_reattach = None
         self._unactivated_discard = None
         self._journal_recover = None
         self._aarch64_opt_in_required = False
@@ -414,6 +425,7 @@ class _PanelOnboardingMixin:
         self._panel_root_password = root_password
         self._panel_ssh_username = normalized[CONF_SSH_USERNAME]
         self._retained_finalize = None
+        self._retained_reattach = None
         self._unactivated_discard = None
         self._journal_recover = None
         self._panel_facts = None
@@ -430,9 +442,12 @@ class _PanelOnboardingMixin:
                 if journal_record is not None
                 else await gateway.async_ownerless_unactivated_candidate(hass, host, identity)
             )
+            reattach = await gateway.async_ownerless_reattach_candidate(
+                hass, self._onboarding_parent_entry(), host, identity
+            )
             retained = (
                 None
-                if journal_record is not None or unactivated is not None
+                if journal_record is not None or unactivated is not None or reattach is not None
                 else await gateway.async_ownerless_recovery_candidate(hass, host, identity)
             )
             duplicate = _duplicate_panel(
@@ -443,6 +458,7 @@ class _PanelOnboardingMixin:
                 return {}, None, duplicate
             # Preserve pinned recovery authority across the architecture opt-in step.
             self._retained_finalize = retained
+            self._retained_reattach = reattach
             self._unactivated_discard = unactivated
             self._journal_recover = journal_record
             facts = await gateway._async_inspect_candidate(
@@ -495,6 +511,8 @@ class _PanelOnboardingMixin:
                     return await self.async_step_panel_recover_journal()
                 if self._unactivated_discard is not None:
                     return await self.async_step_panel_discard_unactivated()
+                if self._retained_reattach is not None:
+                    return await self.async_step_panel_reattach()
                 if self._retained_finalize is not None:
                     return await self.async_step_panel_finalize_retained()
                 return await self.async_step_panel_confirm()
@@ -556,6 +574,8 @@ class _PanelOnboardingMixin:
                     return await self.async_step_panel_recover_journal()
                 if self._unactivated_discard is not None:
                     return await self.async_step_panel_discard_unactivated()
+                if self._retained_reattach is not None:
+                    return await self.async_step_panel_reattach()
                 if self._retained_finalize is not None:
                     return await self.async_step_panel_finalize_retained()
                 return await self.async_step_panel_confirm()
@@ -800,6 +820,102 @@ class _PanelOnboardingMixin:
                 "host": host,
             },
         )
+
+    @_serialize_confirmation
+    async def async_step_panel_reattach(
+        self, user_input: dict[str, Any] | None = None
+    ) -> _OnboardingResult:
+        """Give the running install of a removed panel its owner back (#226)."""
+        flow = cast(_FlowSurface, self)
+        retained = self._retained_reattach
+        identity, host, password = self._panel_identity, self._panel_host, self._panel_root_password
+        if retained is None or identity is None or host is None or password is None:
+            return flow.async_abort(reason="invalid_flow_state")
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            try:
+                self._panel_name = normalize_panel_name(user_input)
+            except FlowInputError as error:
+                errors = dict(error.errors)
+            else:
+                if user_input.get("confirm_reattach") is not True:
+                    errors["base"] = "confirmation_required"
+            if not errors:
+                self._mark_submitted_operation()
+                try:
+                    data = await self._async_reattach_data(retained, host, password, identity)
+                except asyncio.CancelledError:
+                    self._retained_reattach = None
+                    self._panel_root_password = None
+                    raise
+                except Exception as error:
+                    self._retained_reattach = None
+                    self._panel_root_password = None
+                    self._panel_failure = _inspection_failure(error)
+                    return await self.async_step_panel_connect()
+                if not self._submitted_operation_owned():
+                    return flow.async_abort(reason="invalid_flow_state")
+                clear_add_panel_failure(flow.hass)
+                return self._finish_panel_reattach(data)
+        self._arm_preprovision_idle_timeout()
+        return flow.async_show_form(
+            step_id="panel_reattach",
+            data_schema=panel_reattach_schema(
+                self._panel_name or retained.record.panel_request.slug.replace("-", " ").title()
+            ),
+            errors=errors,
+            description_placeholders={
+                "transaction": str(retained.record.transaction_id),
+                "panel": retained.record.panel_request.slug,
+                "fingerprint": identity.fingerprint,
+                "host": host,
+            },
+        )
+
+    async def _async_reattach_data(
+        self, retained: RetainedRollback, host: str, password: str, identity: HostIdentity
+    ) -> dict[str, Any]:
+        """Prove that the panel still runs the retained install, and describe it."""
+        hass = cast(_FlowSurface, self).hass
+        request = retained.record.panel_request
+        env = await gateway.async_read_installed_env(hass, host, password, identity)
+        parent = self._onboarding_parent_entry()
+        # No await after this one: the checks below must match what is created.
+        current = await gateway.async_ownerless_reattach_candidate(hass, parent, host, identity)
+        if (
+            parent is None
+            or parent is not self._onboarding_parent_entry()
+            or current != retained
+            or env.get(panel_ops.ENV_DEPLOYMENT_ID) != retained.record.transaction_id.hex
+            or env.get(panel_ops.ENV_PANEL) != request.slug
+            or _duplicate_panel(parent, identity.fingerprint) is not None
+        ):
+            raise PanelProvisioningError("ownerless_recovery_unavailable")
+        others = _panel_subentries(parent)
+        if any(panel.data.get(CONF_PANEL) == request.slug for panel in others):
+            raise PanelProvisioningError("ownerless_recovery_unavailable")
+        used = {panel.data.get(CONF_MESH_PRIORITY) for panel in others}
+        installed = env.get(panel_ops.ENV_MESH_PRIORITY, "")
+        priority = int(installed) if installed.isascii() and installed.isdigit() else 0
+        if priority == 0 or priority in used:
+            priority = allocate_mesh_priority(item for item in used if type(item) is int)
+        return {
+            CONF_IDENTITY_FINGERPRINT: identity.fingerprint,
+            CONF_SSH_HOST_KEY: identity.public_key,
+            CONF_HOST: host,
+            CONF_SSH_USERNAME: self._panel_ssh_username,
+            CONF_ROOT_PASSWORD: password,
+            CONF_NAME: self._panel_name,
+            CONF_PANEL: request.slug,
+            CONF_MANAGEMENT_ID: identity.fingerprint,
+            CONF_COMPONENTS: {
+                component: component in request.selected_components
+                for component in _CORE_COMPONENTS
+            },
+            CONF_FEATURE_OVERRIDES: {},
+            CONF_MESH_PRIORITY: priority,
+            **({CONF_ALLOW_AARCH64: True} if self._allow_aarch64 else {}),
+        }
 
     @_serialize_confirmation
     async def async_step_panel_confirm(

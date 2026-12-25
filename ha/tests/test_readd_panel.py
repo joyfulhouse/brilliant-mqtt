@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -19,7 +20,6 @@ from custom_components.brilliant_mqtt.const import (
     CONF_HOST,
     CONF_MESH_PRIORITY,
     CONF_MQTT_HOST,
-    CONF_NAME,
     CONF_PANEL,
     CONF_PROVISIONING_TRANSACTION_ID,
     CONF_ROOT_PASSWORD,

@@ -357,6 +357,17 @@
             "confirm_finalize": "I confirm permanent removal of this restored rollback baseline"
           }
         },
+        "panel_reattach": {
+          "title": "Add the installed panel again",
+          "description": "This panel still runs the agent that Home Assistant installed as `{panel}`, but its entry was removed. Host: {host}. Pinned SSH fingerprint: {fingerprint}. Retained transaction: {transaction}. Confirming creates only the entry again. It does not install, update or restart anything on the panel, and it keeps the rollback baseline. Afterwards you can finalize or roll back that baseline with the panel's canary actions.",
+          "data": {
+            "name": "Panel name",
+            "confirm_reattach": "I confirm that this panel should be managed here again"
+          },
+          "data_description": {
+            "name": "A friendly name used in Home Assistant. The panel keeps its MQTT slug."
+          }
+        },
         "panel_discard_unactivated": {
           "title": "Remove unactivated onboarding baseline",
           "description": "An interrupted setup left a rollback baseline for {panel} with no panel entry or active provisioning journal. Host: {host}. Pinned SSH fingerprint: {fingerprint}. Transaction: {transaction}. Confirming checks that the panel still matches that capture and that this transaction's release directory is absent, then deletes only that capture and the Home Assistant baseline. It does not install a release. If the check fails, both records stay in place.",
@@ -640,11 +651,13 @@
       "dashboard_panel": {
         "title": "Choose a touchscreen",
         "description": "Assign one dashboard and view to one physical panel. Saving a plan does not install software or replace the stock display.",
-        "data": {"panel": "Panel"}
+        "data": {
+          "panel": "Panel"
+        }
       },
       "dashboard_assignment": {
         "title": "Dashboard for {panel}",
-        "description": "The trusted host renders a 360 × 640 view at 2× for the 720 × 1280 panel. Enter only a dashboard path, never a server address or credentials. This saves a plan in Home Assistant. Client activation requires separate approval under Managed plugins.",
+        "description": "The trusted host renders a 360 \u00d7 640 view at 2\u00d7 for the 720 \u00d7 1280 panel. Enter only a dashboard path, never a server address or credentials. This saves a plan in Home Assistant. Client activation requires separate approval under Managed plugins.",
         "data": {
           "path": "Dashboard and view path",
           "client": "Reviewed ARMv7 client",
@@ -667,7 +680,9 @@
       "plugin_action": {
         "title": "Manage a plugin on {panel}",
         "description": "Last verified state: {status}. Installed: {current}. Previous: {previous}. Updates are manual. Only one plugin may own this panel. Disable retains code and settings; remove cleans up code and credentials; purge also deletes preferences.",
-        "data": {"action": "Operation and reviewed release"}
+        "data": {
+          "action": "Operation and reviewed release"
+        }
       },
       "plugin_confirm": {
         "title": "Confirm {action}: {plugin} on {panel}",
