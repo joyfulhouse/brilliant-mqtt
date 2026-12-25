@@ -134,6 +134,7 @@ class _Panel:
             availability_topic=AVAILABILITY,
             failed_reads=None if self.old else lambda: self.failed,
             can_read=None if self.old else self.check,
+            read_seconds=self.read_every,
         )
 
     async def check(self) -> bool:
@@ -371,6 +372,27 @@ async def test_no_long_wait_after_a_check_that_only_looked_fine(
     assert broker.leaders == ["a"]
 
 
+async def test_a_recovered_panel_takes_over_from_a_dead_one_without_delay() -> None:
+    """Its check noticed the fault back then, so a good one counts now."""
+    broker = _Broker()
+    better = _Panel(broker, "a", 1, sees=True)
+    second = _Panel(broker, "b", 2, sees=False)
+    better.up = False
+    await second.leader.start()
+    await broker.run(MESH_YIELD_SECONDS + 8 * HB)
+    assert broker.leaders == ["b"]
+    better.up = True
+    await better.leader.start()
+    await broker.outage()
+    assert broker.leaders == ["a"]
+    second.sees = True
+    await broker.run(HOUR)
+    better.up = False
+    await better.mqtt.publish(AVAILABILITY, "offline", retain=True)
+    await broker.run(TAKEOVER)
+    assert second.leader.is_leader
+
+
 async def test_a_view_that_works_only_briefly_does_not_block_a_healthy_panel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -405,24 +427,56 @@ async def test_first_check_that_fails_costs_little_time() -> None:
     assert await broker.outage() <= 2 * HB + STEP
 
 
-async def test_leftover_online_is_replaced_without_the_availability_subscription(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.fixture
+def no_availability(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The broker refuses the subscription to the shared availability topic."""
+    subscribe = _Client.subscribe
+
+    async def refuse(self: _Client, topic: str) -> None:
+        if topic == AVAILABILITY:
+            raise CommandSubscribeError("refused")
+        await subscribe(self, topic)
+
+    monkeypatch.setattr(_Client, "subscribe", refuse)
+
+
+@pytest.mark.usefixtures("no_availability")
+async def test_leftover_online_is_replaced_without_the_availability_subscription() -> None:
     broker = _Broker()
     broker.retained[MESH_LEADER_TOPIC] = json.dumps({"panel": "z", "priority": 0})
     broker.retained[AVAILABILITY] = "online"
-    blind = _Panel(broker, "a", 1, sees=False)
-    subscribe = blind.mqtt.subscribe
-
-    async def refuse(topic: str) -> None:
-        if topic == AVAILABILITY:
-            raise CommandSubscribeError("refused")
-        await subscribe(topic)
-
-    monkeypatch.setattr(blind.mqtt, "subscribe", refuse)
+    _Panel(broker, "a", 1, sees=False)
+    _Panel(broker, "b", 2, sees=False)
     await _fleet(broker)
     await broker.run(TAKEOVER + 2 * HB)
     assert not broker.online
+    await broker.run(24 * HOUR, step=5)
+    assert len(broker.changes) <= 2, "blind panels swapped"
+
+
+@pytest.mark.usefixtures("no_availability")
+async def test_recovered_panel_replaces_a_blind_old_agent_without_the_subscription() -> None:
+    broker = _Broker()
+    first = _Panel(broker, "a", 1, sees=True)
+    second = _Panel(broker, "b", 2, sees=True, old=True)
+    await _goes_blind(broker, first)
+    await broker.run(STEP)
+    await broker.outage()
+    assert broker.leaders == ["b"]
+    second.sees = False
+    first.sees = True
+    assert await broker.outage() <= 3 * HB
+
+
+async def test_every_panel_gets_its_turn_if_the_mesh_is_read_rarely() -> None:
+    """HOT_POLL_SECONDS=0: a leader needs three resyncs to notice that it is blind."""
+    broker = _Broker()
+    for name, priority in (("a", 1), ("b", 2)):
+        _Panel(broker, name, priority, sees=False, looks_fine=True, read_every=300.0)
+    _Panel(broker, "c", 3, sees=True, read_every=300.0)
+    await _fleet(broker)
+    await broker.outage()
+    assert broker.changes == ["a", "b", "c"]
 
 
 async def test_blind_time_starts_anew_with_each_leadership() -> None:
@@ -471,17 +525,18 @@ async def test_dead_leader_does_not_leave_online_behind_when_only_blind_panels_r
     assert broker.changes == ["a", "b"]
 
 
-async def test_refused_availability_watch_does_not_interrupt_the_serving_panel() -> None:
+@pytest.mark.usefixtures("no_availability")
+async def test_without_the_subscription_a_recovered_panel_returns_once() -> None:
+    """It can't tell whether the other one still serves the mesh."""
     broker = _Broker()
     first = _Panel(broker, "a", 1, sees=True)
     _Panel(broker, "b", 2, sees=True)
     await _goes_blind(broker, first)
-    await first.mqtt.unsubscribe(AVAILABILITY)
-    first.leader._shared_online = None
     await broker.run(HOUR)
+    assert broker.changes == ["a", "b"]
     first.sees = True
     await broker.run(24 * HOUR, step=5)
-    assert broker.changes == ["a", "b"]
+    assert broker.changes == ["a", "b", "a"]
 
 
 async def test_recovered_panel_helps_when_its_successor_goes_blind_too() -> None:

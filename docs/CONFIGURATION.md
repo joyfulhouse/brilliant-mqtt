@@ -383,10 +383,13 @@ HA device — elected by `MESH_PRIORITY`.
     entities marked as available.
   - A panel that made room does not take the mesh back because of its better
     priority while the other panel serves it. Exceptions: its agent was
-    restarted, or its connection to the bus or the broker was set up again.
+    restarted, its connection to the bus or the broker was set up again, or the
+    broker does not let it read `brilliant/mesh/availability`.
   - After a panel made room, its check can look fine although it still can't
-    serve the mesh. So if the other panel stops serving the mesh too, every
-    other panel gets a turn first. This takes up to about 200 seconds.
+    serve the mesh. In that case, if the other panel stops serving the mesh too,
+    the remaining panels get a turn first. This takes up to about 200 seconds
+    for each of them that can't serve the mesh either. With `HOT_POLL_SECONDS=0`
+    it is two resyncs plus 80 seconds.
   - The other panels may run an older agent. But an older agent neither makes
     room nor checks the mesh before it claims.
 
