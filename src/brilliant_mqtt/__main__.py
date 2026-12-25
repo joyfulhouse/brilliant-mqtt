@@ -58,8 +58,12 @@ log = logging.getLogger(__name__)
 
 # Backoff before reconnecting after a failed/ended session.
 _BACKOFF_S = 5
-# After this many failed Atmosphere starts in a row, a session goes on without it.
+# A session goes on without Atmosphere after this many failed starts in a row, but not
+# before they have failed for this long: a panel that is still booting recovers.
 _ATMOSPHERE_START_ATTEMPTS = 3
+_ATMOSPHERE_START_PATIENCE_S = 120.0
+# How long a start that was cancelled may take to end before it counts as stuck.
+_ATMOSPHERE_LATE_START_S = 15.0
 # A ledger failure requires operator action (repair the file/filesystem), not a
 # hot reconnect loop. Keep retrying so recovery is automatic, but slowly enough
 # that one affected panel cannot churn the broker.
@@ -96,6 +100,7 @@ class _SessionProgress:
     connect_failures: int = 0
     fenced_starts: int = 0
     atmosphere_failures: int = 0
+    atmosphere_failing_since: float = 0.0
 
     def reconciled(self) -> None:
         self.connect_failures = 0
@@ -562,11 +567,16 @@ async def _run_session(
             except Exception:
                 if progress is None:
                     raise
+                now = asyncio.get_running_loop().time()
+                if progress.atmosphere_failures == 0:
+                    progress.atmosphere_failing_since = now
                 progress.atmosphere_failures += 1
+                if RESOURCE_CLOSE_TASKS:
+                    await asyncio.wait(set(RESOURCE_CLOSE_TASKS), timeout=_ATMOSPHERE_LATE_START_S)
                 # A start that is still stuck would block the next bus start too.
-                if (
+                if not RESOURCE_CLOSE_TASKS and (
                     progress.atmosphere_failures < _ATMOSPHERE_START_ATTEMPTS
-                    and not RESOURCE_CLOSE_TASKS
+                    or now - progress.atmosphere_failing_since < _ATMOSPHERE_START_PATIENCE_S
                 ):
                     log.exception("atmosphere controller startup failed; rebuilding session")
                     raise
