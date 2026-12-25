@@ -131,6 +131,33 @@ class AgentUpdate(BrilliantPanelEntity, UpdateEntity):
         # HA clears _attr_in_progress even when a duplicate install raises.
         return self._turn is not None
 
+    async def async_added_to_hass(self) -> None:
+        """Say once if a restart or reload dropped an update; never continue it (#219)."""
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if last is None:
+            return
+        outcome = last.attributes.get("update_outcome")
+        if outcome == "waiting":
+            # After a crash this state can be up to 15 minutes old.
+            outcome = "dropped"
+            message = (
+                "This update was last seen waiting before Home Assistant restarted or "
+                "reloaded the integration. Check the installed version and Repairs, and "
+                "request it again if you still need it."
+            )
+        elif outcome != "running":
+            return
+        else:
+            outcome = "interrupted"
+            message = (
+                "Home Assistant restarted or reloaded the integration during this update. "
+                "Check the installed version and Repairs before you update again."
+            )
+        # The entity's first state is written right after this method.
+        self._attr_release_summary = message
+        self._attr_extra_state_attributes = {"update_outcome": outcome}
+
     async def async_will_remove_from_hass(self) -> None:
         self._removed = True
         if self._timer:

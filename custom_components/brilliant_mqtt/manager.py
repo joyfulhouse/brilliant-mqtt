@@ -146,6 +146,10 @@ _BUS_LIB_DRIFT_SIGNATURE = re.compile(
     r"(?:ImportError|ModuleNotFoundError|AttributeError).*(?:message_bus_api|RPCObserver)"
 )
 _UNREACHABLE_RECHECK_SECONDS = 300.0
+# The agent's own default, and the longest resync interval whose last report still
+# counts as recent when an update retires the previous rollback point (#219).
+_DEFAULT_RESYNC_SECONDS = 300
+_MAX_REPORT_RESYNC_SECONDS = 3600
 _LEGACY_RETIRE_TIMEOUT_SECONDS = 30.0
 _SHELL_CLOSE_TIMEOUT_SECONDS = 5.0
 # One retry budget starts at first fleet SSH lock acquisition (#219). Connect
@@ -334,7 +338,8 @@ _SAFE_PANEL_OP_DETAILS["baseline_offline"] = (
 )
 _SAFE_PANEL_OP_DETAILS["baseline_health_unconfirmed"] = (
     "baseline_health_unconfirmed: check panel health and wait for fresh matching "
-    "version and deployment reports before retrying"
+    "version and deployment reports before retrying; a panel with a resync interval "
+    "over an hour must have reported within the last hour, so restart its bridge first"
 )
 _SAFE_PANEL_OP_DETAILS["provisioning_recovery_required"] = (
     "provisioning_recovery_required: an interrupted provisioning transaction "
@@ -1990,17 +1995,20 @@ class PanelManager:
             raise HomeAssistantError(f"{code}: see docs/canary-rollback.md") from None
 
     def _require_healthy_soak(self, version: str, deployment: str) -> None:
-        # Both topics are republished at resync (default 300s). A recent retained
+        # Both topics are republished at resync, so a healthy panel's last report can
+        # be that old, as far as the entry knows the interval. A recent retained
         # delivery is useful after HA restart only alongside live process proof.
+        resync = self.store.data.get(CONF_RESYNC_SECONDS) or _DEFAULT_RESYNC_SECONDS
+        max_age = 60 + min(max(resync, _DEFAULT_RESYNC_SECONDS), _MAX_REPORT_RESYNC_SECONDS)
         if self._broker_available() is not True or self.availability != AVAILABILITY_ONLINE:
             raise _SoakRetained("baseline_offline")
         now = time.monotonic()
         if not (
             not self.problem
             and self._online_seen is not None
-            and 0 <= now - self._online_seen <= 360
+            and 0 <= now - self._online_seen <= max_age
             and self._meta_seen is not None
-            and 0 <= now - self._meta_seen <= 360
+            and 0 <= now - self._meta_seen <= max_age
             and self.meta is not None
             and self.meta.get("agent_version") == version
             and self.meta.get("deployment_id") == deployment
