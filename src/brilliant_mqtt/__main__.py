@@ -36,7 +36,7 @@ from brilliant_mqtt.bus import (
     HostedVirtualPeripheralAdapter,
     RpcBusAdapter,
 )
-from brilliant_mqtt.bus_fence import run_bounded
+from brilliant_mqtt.bus_fence import RESOURCE_CLOSE_TASKS, run_bounded
 from brilliant_mqtt.config import Settings
 from brilliant_mqtt.desired_state import DesiredState
 from brilliant_mqtt.diagnostics import ResponseDiagnostics, SessionRebuildReason
@@ -58,6 +58,12 @@ log = logging.getLogger(__name__)
 
 # Backoff before reconnecting after a failed/ended session.
 _BACKOFF_S = 5
+# A session goes on without Atmosphere after this many failed starts in a row, but not
+# before they have failed for this long: a panel that is still booting recovers.
+_ATMOSPHERE_START_ATTEMPTS = 3
+_ATMOSPHERE_START_PATIENCE_S = 120.0
+# How long a start that was cancelled may take to end before it counts as stuck.
+_ATMOSPHERE_LATE_START_S = 15.0
 # A ledger failure requires operator action (repair the file/filesystem), not a
 # hot reconnect loop. Keep retrying so recovery is automatic, but slowly enough
 # that one affected panel cannot churn the broker.
@@ -93,6 +99,8 @@ class MqttConnectError(RuntimeError):
 class _SessionProgress:
     connect_failures: int = 0
     fenced_starts: int = 0
+    atmosphere_failures: int = 0
+    atmosphere_failing_since: float = 0.0
 
     def reconciled(self) -> None:
         self.connect_failures = 0
@@ -552,9 +560,34 @@ async def _run_session(
                     privacy_epoch=panel_bridge.camera_privacy_epoch,
                 )
                 await atmosphere_controller.start()
-            except Exception:
-                log.exception("atmosphere controller startup failed; rebuilding session")
+                if progress is not None:
+                    progress.atmosphere_failures = 0
+            except RetainedLedgerError:
                 raise
+            except Exception:
+                if progress is None:
+                    raise
+                now = asyncio.get_running_loop().time()
+                if progress.atmosphere_failures == 0:
+                    progress.atmosphere_failing_since = now
+                progress.atmosphere_failures += 1
+                if RESOURCE_CLOSE_TASKS:
+                    await asyncio.wait(set(RESOURCE_CLOSE_TASKS), timeout=_ATMOSPHERE_LATE_START_S)
+                # A start that is still stuck would block the next bus start too.
+                if not RESOURCE_CLOSE_TASKS and (
+                    progress.atmosphere_failures < _ATMOSPHERE_START_ATTEMPTS
+                    or now - progress.atmosphere_failing_since < _ATMOSPHERE_START_PATIENCE_S
+                ):
+                    log.exception("atmosphere controller startup failed; rebuilding session")
+                    raise
+                log.exception(
+                    "atmosphere controller startup failed; continuing without it until the "
+                    "next bus or MQTT session"
+                )
+                if atmosphere_controller is not None:
+                    await atmosphere_controller.shutdown()
+                atmosphere_controller = None
+                await retire_atmosphere_topics(mqtt, settings.panel, owned_topics)
         else:
             await retire_atmosphere_topics(mqtt, settings.panel, owned_topics)
 

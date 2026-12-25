@@ -41,9 +41,10 @@ from brilliant_mqtt.atmosphere import (
     retire_atmosphere_topics,
     slider_pct_to_delay_s,
 )
+from brilliant_mqtt.bus_fence import fence_bus_start
 from brilliant_mqtt.model import BrilliantDevice, DeviceKind, Variable
 from brilliant_mqtt.protocols import VirtualPeripheralSpec
-from brilliant_mqtt.retained_topics import RetainedTopicLedger
+from brilliant_mqtt.retained_topics import RetainedLedgerError, RetainedTopicLedger
 from tests.fakes import FakeBus, FakeMqtt, _settle, finishes
 
 
@@ -754,6 +755,145 @@ async def test_session_rebuilds_after_atmosphere_start_failure_and_retires_when_
         await asyncio.wait_for(main_mod._run_session(settings, None, None), 1)
     assert raised.value is error
     assert harness.events[-3:] == ["atmosphere_shutdown", "bus_shutdown", "mqtt_disconnect"]
+
+
+@pytest.mark.parametrize(
+    ("fault", "expected"),
+    [
+        ("fails", [False, False, True, True]),
+        ("ends_late", [False, False, True, True]),
+        ("stuck", [True] * 4),
+        # A panel that is still booting gets more than three attempts.
+        ("short", [False] * 4),
+        ("long", [True] * 4),
+    ],
+)
+async def test_session_goes_on_without_an_atmosphere_that_never_starts(
+    fault: str, expected: list[bool], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rebuilding again and again would keep the whole panel offline (#391)."""
+    import brilliant_mqtt.__main__ as main_mod
+    from tests import test_main as session_tests
+
+    harness = session_tests._SessionHarness(monkeypatch)
+    monkeypatch.setattr(harness.bridge_type, "is_privacy_off", lambda self: True, raising=False)
+    monkeypatch.setattr(
+        harness.bridge_type, "camera_privacy_epoch", lambda self: (1, -1, 0), raising=False
+    )
+    polled = asyncio.Event()
+
+    async def poll_once(self: object, devices: object = None) -> None:
+        polled.set()
+
+    monkeypatch.setattr(harness.bridge_type, "poll_once", poll_once)
+    if fault not in {"short", "long"}:
+        monkeypatch.setattr(main_mod, "_ATMOSPHERE_START_PATIENCE_S", 0.0)
+    if fault == "stuck":
+        monkeypatch.setattr(main_mod, "_ATMOSPHERE_LATE_START_S", 0.01)
+    works = False
+    loop = asyncio.get_running_loop()
+    never = loop.create_future()
+
+    class SlowAtmosphere:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def start(self) -> None:
+            harness.events.append("atmosphere_start")
+            if works:
+                return
+            # A start that hasn't ended blocks the next bus start.
+            if fault == "stuck":
+                fence_bus_start(never)
+            if fault == "ends_late":
+                late = loop.create_future()
+                loop.call_later(0.02, late.set_result, None)
+                fence_bus_start(late)
+            raise TimeoutError("atmosphere startup failed")
+
+        async def shutdown(self) -> None:
+            harness.events.append("atmosphere_shutdown")
+
+    monkeypatch.setattr(main_mod, "AtmosphereController", SlowAtmosphere)
+    settings = session_tests._settings()
+    object.__setattr__(settings, "atmosphere_enabled", True)
+    object.__setattr__(settings, "retained_topics_file", str(tmp_path / "ledger.json"))
+    progress = main_mod._SessionProgress()
+    if fault == "long":
+        progress = main_mod._SessionProgress(
+            atmosphere_failures=2, atmosphere_failing_since=loop.time() - 150
+        )
+
+    async def session() -> bool:
+        """Whether the session gets as far as its regular work."""
+        harness.events.clear()
+        polled.clear()
+        task = asyncio.create_task(main_mod._run_session(settings, None, None, None, progress))
+        poll = asyncio.create_task(polled.wait())
+        await asyncio.wait({task, poll}, return_when=asyncio.FIRST_COMPLETED)
+        poll.cancel()
+        assert harness.events.count("atmosphere_start") == 1
+        served = not task.done()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+            await task
+        assert harness.events.count("atmosphere_shutdown") == 1
+        return served
+
+    try:
+        served = [await asyncio.wait_for(session(), 5) for _ in range(4)]
+        assert served == expected
+    finally:
+        never.cancel()
+        await _settle(5)
+
+    # A start that works makes the next failure the first one again.
+    works = True
+    assert await asyncio.wait_for(session(), 5)
+    if fault != "stuck":
+        works = False
+        assert not await asyncio.wait_for(session(), 5)
+
+
+@pytest.mark.parametrize("fault", ["rollback", "discovery"])
+async def test_ledger_error_still_ends_a_session_without_atmosphere(
+    fault: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without its ledger a session couldn't remove the entities it leaves behind."""
+    import brilliant_mqtt.__main__ as main_mod
+    from tests import test_main as session_tests
+
+    harness = session_tests._SessionHarness(monkeypatch)
+    monkeypatch.setattr(harness.bridge_type, "is_privacy_off", lambda self: True, raising=False)
+    monkeypatch.setattr(
+        harness.bridge_type, "camera_privacy_epoch", lambda self: (1, -1, 0), raising=False
+    )
+
+    class BrokenAtmosphere:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def start(self) -> None:
+            raise RetainedLedgerError("disk full") if fault == "discovery" else TimeoutError
+
+        async def shutdown(self) -> None:
+            pass
+
+    async def retire(*args: object) -> None:
+        raise RetainedLedgerError("disk full")
+
+    monkeypatch.setattr(main_mod, "AtmosphereController", BrokenAtmosphere)
+    monkeypatch.setattr(main_mod, "retire_atmosphere_topics", retire)
+    monkeypatch.setattr(main_mod, "_ATMOSPHERE_START_PATIENCE_S", 0.0)
+    settings = session_tests._settings()
+    object.__setattr__(settings, "atmosphere_enabled", True)
+    object.__setattr__(settings, "retained_topics_file", str(tmp_path / "ledger.json"))
+    progress = main_mod._SessionProgress(atmosphere_failures=2)
+    with pytest.raises(RetainedLedgerError):
+        await asyncio.wait_for(
+            main_mod._run_session(settings, None, None, None, progress), timeout=5
+        )
+    assert progress.atmosphere_failures == (3 if fault == "rollback" else 2)
 
 
 async def test_retained_mqtt_commands_ignored_and_nonfinite_delay_rejected() -> None:
