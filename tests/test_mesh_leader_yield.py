@@ -20,10 +20,10 @@ from brilliant_mqtt.bus import RpcBusAdapter
 from brilliant_mqtt.mesh_leader import (
     MESH_CHECK_SECONDS,
     MESH_LEADER_TOPIC,
-    MESH_RETRY_SECONDS,
     MESH_YIELD_SECONDS,
     MeshLeader,
 )
+from brilliant_mqtt.protocols import CommandSubscribeError
 from tests.fakes import FakeClock, FakeMqtt, _RawDevice, _StartHarness
 from tests.test_main import _hot_poll_settings, _install_session_loop_clock, _SessionLoopClock
 from tests.test_mesh_capacity_removal import _load, _Rig, capacity_rig
@@ -344,12 +344,85 @@ async def test_a_panel_that_only_seems_to_see_the_mesh_does_not_block_the_others
     last = _Panel(broker, "c", 3, sees=False)
     await _fleet(broker)
     await broker.run(24 * HOUR, step=5)
-    # Each of the two tries again at most once per hour.
-    assert len(broker.changes) <= 2 * 24 * HOUR / MESH_RETRY_SECONDS + 2
     last.sees = True
     assert await broker.outage() <= 2 * LIMIT
     await broker.run(24 * HOUR, step=5)
     assert broker.changes[-1] == "c"
+
+
+@pytest.mark.parametrize("successor_is_old", [False, True])
+@pytest.mark.parametrize("served_for", [2 * STEP, 300.0])
+async def test_no_long_wait_after_a_check_that_only_looked_fine(
+    successor_is_old: bool, served_for: float
+) -> None:
+    """0.18.8 would simply have kept the first panel, which recovered."""
+    broker = _Broker()
+    first = _Panel(broker, "a", 1, sees=False, looks_fine=True)
+    second = _Panel(broker, "b", 2, sees=True, old=successor_is_old)
+    await _fleet(broker)
+    await broker.outage()
+    assert broker.leaders == ["b"]
+    first.sees = True
+    await broker.run(served_for)
+    second.sees = False
+    await broker.run(STEP)
+    # The successor's turn, and one takeover.
+    assert await broker.outage() <= MESH_YIELD_SECONDS + 9 * HB + 2 * STEP
+    assert broker.leaders == ["a"]
+
+
+async def test_a_view_that_works_only_briefly_does_not_block_a_healthy_panel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = _Broker()
+    brief = _Panel(broker, "a", 1, sees=True, looks_fine=True)
+    _Panel(broker, "b", 2, sees=True)
+    read = brief.read
+
+    async def one_good_read() -> None:
+        await read()
+        brief.sees = False
+
+    async def acquire() -> None:
+        broker.changes.append("a")
+        brief.sees = True
+        await one_good_read()
+
+    monkeypatch.setattr(brief, "read", one_good_read)
+    monkeypatch.setattr(brief.leader, "_on_acquire", acquire)
+    await _fleet(broker)
+    await broker.run(3 * HOUR)
+    assert broker.changes == ["a", "b"]
+    assert broker.online
+
+
+async def test_first_check_that_fails_costs_little_time() -> None:
+    broker = _Broker()
+    only = _Panel(broker, "a", 1, sees=False)
+    await _fleet(broker)
+    await broker.run(2 * STEP)
+    only.sees = True
+    assert await broker.outage() <= 2 * HB + STEP
+
+
+async def test_leftover_online_is_replaced_without_the_availability_subscription(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = _Broker()
+    broker.retained[MESH_LEADER_TOPIC] = json.dumps({"panel": "z", "priority": 0})
+    broker.retained[AVAILABILITY] = "online"
+    blind = _Panel(broker, "a", 1, sees=False)
+    subscribe = blind.mqtt.subscribe
+
+    async def refuse(topic: str) -> None:
+        if topic == AVAILABILITY:
+            raise CommandSubscribeError("refused")
+        await subscribe(topic)
+
+    monkeypatch.setattr(blind.mqtt, "subscribe", refuse)
+    await _fleet(broker)
+    await broker.run(TAKEOVER + 2 * HB)
+    assert not broker.online
 
 
 async def test_blind_time_starts_anew_with_each_leadership() -> None:

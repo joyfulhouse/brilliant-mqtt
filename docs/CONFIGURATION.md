@@ -377,15 +377,16 @@ HA device — elected by `MESH_PRIORITY`.
     one panel, or no other panel can see the mesh, it stays the leader and
     recovers by itself.
   - Before a standby claims the mesh, it checks whether it can read it. If it
-    can't, it checks again every 30 seconds and leaves the mesh to the others,
+    can't, it checks again every 10 seconds and leaves the mesh to the others,
     whatever its priority. It only claims without a view of the mesh if nobody
     leads and no other panel is known, or if a leader that is gone left the mesh
     entities marked as available.
   - A panel that made room does not take the mesh back because of its better
     priority while the other panel serves it. Exceptions: its agent was
     restarted, or its connection to the bus or the broker was set up again.
-  - If a panel's check looked fine, but it then never had a usable view while it
-    led, it waits an hour before it tries again.
+  - After a panel made room, its check can look fine although it still can't
+    serve the mesh. So if the other panel stops serving the mesh too, every
+    other panel gets a turn first. This takes up to about 200 seconds.
   - The other panels may run an older agent. But an older agent neither makes
     room nor checks the mesh before it claims.
 
