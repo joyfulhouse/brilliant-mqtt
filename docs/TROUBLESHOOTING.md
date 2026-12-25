@@ -185,7 +185,8 @@ Full steps: [install/mqtt-broker.md](install/mqtt-broker.md#broker-host-for-pane
   broker. systemd restarts it (`Restart=always`); check
   `journalctl -u brilliant-mqtt` for the crash cause.
 - If the agent is up but entities stay unavailable, the broker may have dropped
-  the retained `online` publish — restart the unit to re-reconcile.
+  the retained `online` publish — restart the unit to re-reconcile. **Repair
+  bridge** in Home Assistant does this if the panel shows `offline`.
 
 ### One panel times out connecting to the broker while others connect
 

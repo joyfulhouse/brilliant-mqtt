@@ -760,7 +760,7 @@
   "services": {
     "repair": {
       "name": "Repair bridge",
-      "description": "Restore the unit/env from known-good sources, install the agent if it's missing, and start it."
+      "description": "Restore the unit/env from known-good sources, install the agent if it's missing, and start it. An agent that is running but offline is restarted."
     },
     "redeploy": {
       "name": "Redeploy agent",
