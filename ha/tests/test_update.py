@@ -239,3 +239,50 @@ async def test_quiet_stage_elapsed_time(
     entity._sample(40)
     assert "stage_elapsed_seconds" not in entity.extra_state_attributes
     assert "elapsed" not in (entity.release_summary or "")
+
+
+@pytest.mark.allow_lingering_timers
+@pytest.mark.parametrize(
+    ("before", "after", "text"),
+    [
+        ("waiting", "dropped", "did not start"),
+        ("dropped", "dropped", "did not start"),
+        ("running", "interrupted", "Check the installed version"),
+        ("finished", None, None),
+        (None, None, None),
+    ],
+)
+async def test_update_that_a_restart_dropped_is_shown_but_not_continued(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,
+    payload_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before: str | None,
+    after: str | None,
+    text: str | None,
+) -> None:
+    """The queue is only in memory, so a restart lost it without a trace (#219)."""
+    from unittest.mock import AsyncMock
+
+    from homeassistant.core import State
+    from pytest_homeassistant_custom_component.common import mock_restore_cache
+
+    from custom_components.brilliant_mqtt.manager import PanelManager
+
+    install = AsyncMock()
+    monkeypatch.setattr(PanelManager, "async_update_agent", install)
+    attributes = {} if before is None else {"update_outcome": before, "update_stage": "queued"}
+    mock_restore_cache(hass, [State(UPDATE, "on", attributes)])
+    entry = MockConfigEntry(domain=DOMAIN, unique_id="office", data=ENTRY_DATA)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    state = hass.states.get(UPDATE)
+    assert state is not None
+    assert state.attributes.get("update_outcome") == after
+    assert (text or "") in (state.attributes["release_summary"] or "")
+    assert (state.attributes["release_summary"] is None) == (text is None)
+    assert not state.attributes["in_progress"]
+    install.assert_not_awaited()
+    assert await hass.config_entries.async_unload(entry.entry_id)

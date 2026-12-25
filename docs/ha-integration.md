@@ -557,7 +557,10 @@ Completion clears the bar. Check the installed version reported by the
 panel. On failure, follow the summary and inspect Repairs before retrying.
 For a retained rollback, review the [canary procedure](canary-rollback.md)
 and preserve the backup. The outcome remains visible until the next install
-or reload. Reloading drops waiting installs for the unloaded entities.
+or reload. A Home Assistant restart or a reload of the integration drops waiting
+installs, and nothing continues them. The entity then shows `update_outcome:
+dropped` for an install that was still waiting, or `interrupted` for one that was
+running. After an interrupted install, check Repairs first.
 
 ### Detached input sliders
 

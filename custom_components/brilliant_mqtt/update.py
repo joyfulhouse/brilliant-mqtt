@@ -13,6 +13,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import BrilliantMqttConfigEntry, manager
 from .const import DOMAIN
@@ -103,7 +104,7 @@ async def async_setup_entry(
             async_add_entities(entities, config_subentry_id=subentry_id)
 
 
-class AgentUpdate(BrilliantPanelEntity, UpdateEntity):
+class AgentUpdate(BrilliantPanelEntity, UpdateEntity, RestoreEntity):
     _attr_supported_features = UpdateEntityFeature.INSTALL | UpdateEntityFeature.PROGRESS
     _attr_translation_key = "bridge"
     _attr_title = "brilliant-mqtt agent"
@@ -130,6 +131,31 @@ class AgentUpdate(BrilliantPanelEntity, UpdateEntity):
     def in_progress(self) -> bool:
         # HA clears _attr_in_progress even when a duplicate install raises.
         return self._turn is not None
+
+    async def async_added_to_hass(self) -> None:
+        """Say so if a restart or reload dropped an update; never continue it (#219)."""
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if last is None:
+            return
+        outcome = last.attributes.get("update_outcome")
+        if outcome not in {"waiting", "running", "dropped", "interrupted"}:
+            return
+        if outcome in {"waiting", "dropped"}:
+            outcome = "dropped"
+            message = (
+                "This update was waiting when Home Assistant restarted or reloaded the "
+                "integration. It did not start. Request it again if you still want it."
+            )
+        else:
+            outcome = "interrupted"
+            message = (
+                "Home Assistant restarted or reloaded the integration during this update. "
+                "Check the installed version and Repairs before you update again."
+            )
+        # The entity's first state is written right after this method.
+        self._attr_release_summary = message
+        self._attr_extra_state_attributes = {"update_outcome": outcome}
 
     async def async_will_remove_from_hass(self) -> None:
         self._removed = True

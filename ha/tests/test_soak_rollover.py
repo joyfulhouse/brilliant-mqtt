@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 
@@ -12,10 +13,12 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.brilliant_mqtt.const import (
     CONF_IDENTITY_FINGERPRINT,
+    CONF_RESYNC_SECONDS,
     DATA_SSH_HOST_KEY,
     DOMAIN,
 )
 from custom_components.brilliant_mqtt.entry_data import FleetPanelStore
+from custom_components.brilliant_mqtt.panel_ops import PanelOpError
 from custom_components.brilliant_mqtt.shell import PanelProcess, RunResult
 from tests.fakes import FakePanelProcess
 from tests.test_canary_rollback import durable_store as durable_store
@@ -304,6 +307,37 @@ async def test_refuses_uncertain_rollover(
         assert manager.update_status["error"] == "baseline_health_unconfirmed"
     assert "finalize" not in soak and "capture" not in soak
     assert panel.captures == 1 and panel.baseline_retained
+
+
+@pytest.mark.parametrize(
+    ("resync", "age", "error"),
+    [
+        (None, 359, None),
+        (None, 361, "baseline_health_unconfirmed"),
+        (60, 359, None),
+        (900, 959, None),
+        (900, 961, "baseline_health_unconfirmed"),
+        (3600, 3659, None),
+        (86400, 3659, None),
+        (86400, 3661, "baseline_health_unconfirmed"),
+    ],
+)
+async def test_reports_may_be_as_old_as_the_panels_own_resync(
+    run: _Run, soak: list[str], resync: int | None, age: int, error: str | None
+) -> None:
+    """A panel that reports every 15 minutes could not be updated most of the time (#219)."""
+    manager = run.manager
+    if resync is not None:
+        manager.store.update_data({**manager.store.data, CONF_RESYNC_SECONDS: resync})
+    now = time.monotonic()
+    manager._online_seen = manager._meta_seen = now - age
+    assert manager.meta is not None
+    version, deployment = manager.meta["agent_version"], manager.meta["deployment_id"]
+    if error is None:
+        manager._require_healthy_soak(version, deployment)
+    else:
+        with pytest.raises(PanelOpError, match=error):
+            manager._require_healthy_soak(version, deployment)
 
 
 async def test_lost_mqtt_during_connect_backoff_preserves_rollback(
