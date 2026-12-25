@@ -132,6 +132,9 @@ class FakeBus:
 
         self._mesh_inventory_cbs.append(deliver)
 
+    async def mesh_readable(self) -> bool:
+        return any(device.device_id == "ble_mesh" for device in self._devices)
+
     async def get_peripheral(self, device_id: str, peripheral_id: str) -> BrilliantDevice | None:
         self.scoped_reads.append((device_id, peripheral_id))
         for device in self._devices + self._scoped_devices:

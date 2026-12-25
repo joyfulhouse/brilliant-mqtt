@@ -1037,6 +1037,35 @@ class TestRpcDeadlines:
         await _settle()
         assert not RESOURCE_CLOSE_TASKS
 
+    async def test_read_cancelled_by_the_panel_library_is_a_failed_read(self) -> None:
+        class CancellingObserver:
+            async def get_device(self, device_id: str) -> _RawDevice:
+                raise asyncio.CancelledError
+
+        adapter = RpcBusAdapter()
+        adapter._obs = CancellingObserver()
+        adapter._own_device_id = "own-device"
+
+        with pytest.raises(TimeoutError):
+            await finishes(adapter.get_all())
+        assert not adapter._stuck_reads
+
+    async def test_cancelled_caller_of_a_read_is_still_cancelled(self) -> None:
+        adapter = RpcBusAdapter()
+        observer = _DeafReadObserver(ignores_cancel=False)
+        adapter._obs = observer
+        adapter._own_device_id = "own-device"
+        caller = asyncio.create_task(adapter.get_all())
+        await _settle()
+        assert observer.reads == ["own-device"]
+
+        caller.cancel()
+        await asyncio.wait({caller}, timeout=5)
+        assert caller.cancelled()
+        await _settle(6)
+        assert not adapter._stuck_reads
+        assert not RESOURCE_CLOSE_TASKS
+
     async def test_read_that_ignores_cancellation_is_left_behind_once(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

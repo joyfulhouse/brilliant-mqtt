@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import json
 import sys
+import time
 import types
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -637,7 +639,17 @@ class TestVirtualSliderController:
         ]
         await ctrl2.shutdown()
 
-    async def test_failed_scene_seed_does_not_replay_an_old_tap(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("other_device_ms", [None, 100])
+    @pytest.mark.parametrize("panel_time_s", [0.1, 0.9, 5.0])  # behind, right, ahead
+    async def test_failed_scene_seed_does_not_replay_an_old_tap(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        other_device_ms: int | None,
+        panel_time_s: float,
+    ) -> None:
+        monkeypatch.setattr(time, "time", lambda: panel_time_s)
+
         def executed(timestamp_ms: int) -> BrilliantDevice:
             scene = Variable("last_executed_scene_id", "scene-1tap", timestamp_ms=timestamp_ms)
             return BrilliantDevice(
@@ -653,7 +665,9 @@ class TestVirtualSliderController:
                 self, device_id: str, peripheral_id: str
             ) -> BrilliantDevice | None:
                 if peripheral_id == "execution_peripheral":
-                    raise TimeoutError
+                    if device_id == PANEL_DEV_ID or other_device_ms is None:
+                        raise TimeoutError
+                    return executed(other_device_ms)
                 return await super().get_peripheral(device_id, peripheral_id)
 
         mqtt = FakeMqtt()
@@ -682,6 +696,7 @@ class TestVirtualSliderController:
         await ctrl.start()
         mqtt.published.clear()
 
+        # The first push may repeat an old tap, so it never counts.
         await ctrl.on_bus_device_change(executed(500))
         await sleeper.release_all()
         assert [p for p in mqtt.published if p[0].endswith("/event")] == []
@@ -1887,6 +1902,144 @@ async def test_hosted_device_that_never_closes_does_not_block_shutdown(
     bus_module.RpcBusAdapter()._begin_session()
 
 
+def _install_hosting_modules(
+    monkeypatch: pytest.MonkeyPatch, host_start: Callable[[], Awaitable[None]], log: list[str]
+) -> None:
+    """Fake only the panel-library names HostedVirtualPeripheralAdapter imports."""
+
+    class Host:
+        def __init__(self, **_kwargs: Any) -> None:
+            log.append("create")
+
+        async def start(self) -> None:
+            await host_start()
+            log.append("started")
+
+        async def shutdown(self) -> None:
+            log.append("closed")
+
+    class ConditionalHost:
+        def delete_peripheral(self, name: str, _deletion_time_ms: int) -> None:
+            log.append(f"deleted {name}")
+
+    service = "peripherals.lib.peripheral_service"
+    for name, attributes in (
+        ("lib.startables.startable", {"HostedStartableSpec": lambda *args: args}),
+        (f"{service}.peripheral", {"Peripheral": object, "VariableSpec": lambda *args: args}),
+        (
+            f"{service}.peripheral_host",
+            {"PeripheralConfig": lambda *args: args, "PeripheralHost": Host},
+        ),
+        (
+            f"{service}.conditional_peripheral_host",
+            {"ConditionalPeripheralHost": ConditionalHost},
+        ),
+    ):
+        parts = name.split(".")
+        for end in range(1, len(parts)):
+            package = ".".join(parts[:end])
+            monkeypatch.setitem(sys.modules, package, types.ModuleType(package))
+        module = types.ModuleType(name)
+        module.__dict__.update(attributes)
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+async def test_hosted_start_that_never_finishes_is_given_up_and_closed_when_late(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#391: a late start must not leave its device behind for the next session."""
+    monkeypatch.setattr(bus_module, "_HOSTED_START_TIMEOUT_S", 0.05)
+    release = asyncio.Event()
+    log: list[str] = []
+    _install_hosting_modules(monkeypatch, lambda: _ignore_cancellation_until(release), log)
+
+    async def ignore(_name: str, _value: Any) -> None:
+        pass
+
+    adapter = HostedVirtualPeripheralAdapter(
+        VirtualPeripheralSpec("vs_test", "Test", 27, {"on": 1}, frozenset({"on"})), ignore
+    )
+    try:
+        with pytest.raises(TimeoutError, match="vs_test did not finish in time"):
+            await finishes(adapter.start())
+        assert log == ["create", "deleted vs_test", "closed"]
+        with pytest.raises(bus_module.BusStartFencedError):
+            bus_module.RpcBusAdapter()._begin_session()
+    finally:
+        release.set()
+        await _settle(10)
+    assert log[3:] == ["started", "deleted vs_test", "closed"]
+    bus_module.RpcBusAdapter()._begin_session()
+
+
+async def test_first_hosted_write_that_never_finishes_does_not_block_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(virtual_sliders_module, "_HOSTED_WRITE_TIMEOUT_S", 0.05)
+    release = asyncio.Event()
+    hosts: list[FakeVirtualPeripheralHost] = []
+
+    class StuckHost(FakeVirtualPeripheralHost):
+        async def start(self) -> None:
+            hosts.append(self)
+
+        async def set_variable(self, name: str, value: Any) -> None:
+            await _ignore_cancellation_until(release)
+
+    rig = _RecoveryRig(tmp_path / "state.json")
+    ctrl = rig.controller(("left", 0), ("right", 1))
+    ctrl._host_factory = StuckHost
+    try:
+        with pytest.raises(TimeoutError, match="did not finish in time"):
+            await finishes(ctrl.start())
+    finally:
+        release.set()
+        await _settle(10)
+    # The late write must not carry on with the start: no second device, no binding.
+    assert [host.stopped for host in hosts] == [True]
+    assert not rig.bus.commands
+
+
+@pytest.mark.parametrize(
+    ("command", "payload", "key", "value"),
+    [
+        ("set_mode", "stepped", "virtual_mode", "stepped"),
+        ("set_brightness", "77", "brightness", 77),
+    ],
+)
+async def test_choice_is_saved_before_its_hosted_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    payload: str,
+    key: str,
+    value: str | int,
+) -> None:
+    """#391: a stuck command keeps its choice and cannot undo a newer one later."""
+    rig = _InputRig(tmp_path / "state.json")
+    ctrl = await rig.start("gesture_50" if command == "set_mode" else "virtual")
+    release = asyncio.Event()
+
+    async def stuck(_name: str, _value: Any) -> None:
+        await release.wait()
+
+    monkeypatch.setattr(rig.host, "set_variable", stuck)
+    pending = asyncio.create_task(ctrl.on_mqtt_command(_INPUT_TOPIC + command, payload))
+    await _settle(10)
+    try:
+        assert json.loads(rig.path.read_text())["fan"][key] == value
+        await ctrl.shutdown()
+        newer = _InputRig(rig.path)
+        newer_ctrl = await newer.start()
+        await newer_ctrl.on_mqtt_command(_INPUT_TOPIC + "set_mode", "passthrough")
+        saved = rig.path.read_text()
+    finally:
+        release.set()
+        await pending
+    assert rig.path.read_text() == saved
+    await newer_ctrl.shutdown()
+
+
 async def test_hosted_write_ignoring_cancellation_does_not_block_shutdown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2369,3 +2522,82 @@ async def test_ble_replay_ignored_and_double_scene_plus_raw_tap(tmp_path: Path) 
     await sleeper.release_all()
     assert ctrl.state_for("fan").last_event == "triple_tap"
     await ctrl.shutdown()
+
+
+class _SlowlyClosedHost(FakeVirtualPeripheralHost):
+    """Stays in its close until released, and counts the closes."""
+
+    closing: asyncio.Event
+    release: asyncio.Event
+    made: list[_SlowlyClosedHost]
+
+    def __init__(self, spec: VirtualPeripheralSpec, on_external_set: Any) -> None:
+        super().__init__(spec, on_external_set)
+        self.closes = 0
+        self.made.append(self)
+
+    async def shutdown(self) -> None:
+        self.closes += 1
+        self.closing.set()
+        await self.release.wait()
+        await super().shutdown()
+
+
+def _slowly_closed_hosts() -> type[_SlowlyClosedHost]:
+    class Host(_SlowlyClosedHost):
+        closing = asyncio.Event()
+        release = asyncio.Event()
+        made: list[_SlowlyClosedHost] = []
+
+    return Host
+
+
+async def test_overlapping_shutdowns_close_every_host_once(tmp_path: Path) -> None:
+    ctrl = _RecoveryRig(tmp_path / "state.json").controller(("left", 0), ("right", 1))
+    hosts = _slowly_closed_hosts()
+    ctrl._host_factory = hosts
+    await ctrl.start()
+
+    closers = [asyncio.create_task(ctrl.shutdown()) for _ in range(2)]
+    await hosts.closing.wait()
+    await _settle()
+    # A start that goes on after it was given up can still add a slider.
+    late = hosts(hosts.made[0].spec, hosts.made[0].on_external_set)
+    ctrl._hosts["late"] = late
+    hosts.release.set()
+    await asyncio.gather(*closers)
+
+    assert [host.closes for host in hosts.made] == [1, 1, 1]
+    assert ctrl._hosts == {}
+
+
+async def test_start_that_ends_cancelled_after_the_shutdown_closes_its_late_slider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _RecoveryRig(tmp_path / "state.json")
+    ctrl = rig.controller(("left", 0), ("right", 1))
+    hosts = _slowly_closed_hosts()
+    hosts.release.set()
+    ctrl._host_factory = hosts
+    waiting, answer = asyncio.Event(), asyncio.Event()
+
+    async def subscribe(topic: str) -> None:
+        if len(hosts.made) == 2:
+            raise asyncio.CancelledError
+        waiting.set()
+        try:
+            await answer.wait()
+        except asyncio.CancelledError:
+            await answer.wait()  # the cancellation is lost, as in wait_for on Python 3.10
+
+    monkeypatch.setattr(rig.mqtt, "subscribe", subscribe)
+    start = asyncio.create_task(ctrl.start())
+    await waiting.wait()
+    start.cancel()
+    await _settle()
+    await ctrl.shutdown()
+    answer.set()
+    await asyncio.wait({start}, timeout=5)
+
+    assert start.cancelled()
+    assert [host.closes for host in hosts.made] == [1, 1]

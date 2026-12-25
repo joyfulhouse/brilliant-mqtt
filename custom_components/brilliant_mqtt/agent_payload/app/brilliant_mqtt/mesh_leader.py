@@ -23,12 +23,22 @@ A panel that cannot hear the leader's heartbeats elects itself. If its session
 then dies, it can leave a retained ``offline`` on the shared availability topic
 that the healthy leader never published. The leader therefore also watches that
 topic and corrects it on its next tick instead of at its next resync (#390).
+
+A panel that cannot read the mesh is no use as its leader (#390):
+
+- A leader that has been blind for a while stops renewing its claim. To every
+  other panel, older agents included, it then looks silent. It keeps leading and
+  reading until somebody claims, so a home without a better panel loses nothing.
+- A standby reads the mesh once before it claims. If it is blind, it leaves the
+  mesh to the others. So leadership does not move at all between blind panels,
+  and rank never keeps the one panel that can see the mesh from its turn.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable
 
@@ -38,6 +48,15 @@ logger = logging.getLogger(__name__)
 
 # Retained leadership claim topic, shared by every participating panel.
 MESH_LEADER_TOPIC = "brilliant/mesh/leader"
+
+# How long a leader stays blind before it makes room. With the hot poll off,
+# minutes pass between two reads, so time alone would not be enough.
+MESH_YIELD_SECONDS = 120.0
+MESH_YIELD_MIN_FAILED_READS = 3
+# How often a blind standby that would like to claim reads the mesh again.
+MESH_CHECK_SECONDS = 30.0
+# If that read looked fine, but leading never worked, the next try waits.
+MESH_RETRY_SECONDS = 3600.0
 
 
 class MeshLeader:
@@ -51,7 +70,8 @@ class MeshLeader:
       before taking over (keeps a simultaneous fleet start from flapping
       ownership).
     - LEADER: owns the mesh namespace; republishes the retained claim every
-      heartbeat and steps down the moment a better fresh claim appears.
+      heartbeat and steps down the moment a better fresh claim appears. Once
+      blind for long, it is silent and steps down for any claim.
 
     All timing derives from the injectable *clock* (monotonic seconds), so the
     machine is fully deterministic under test and indifferent to tick cadence.
@@ -69,6 +89,8 @@ class MeshLeader:
         claim_topic: str = MESH_LEADER_TOPIC,
         availability_topic: str | None = None,
         on_offline: Callable[[], None] | None = None,
+        failed_reads: Callable[[], int | None] | None = None,
+        can_read: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self._mqtt = mqtt
         self._panel = panel
@@ -80,6 +102,10 @@ class MeshLeader:
         self._claim_topic = claim_topic
         self._availability_topic = availability_topic
         self._on_offline = on_offline
+        # While leader: failed mesh reads in a row; 0 = usable, None = not known.
+        self._failed_reads = failed_reads
+        # While standby: whether this panel could read the mesh right now.
+        self._can_read = can_read
         # Someone put "offline" on the shared topic since the last leader tick.
         self._offline_seen = False
 
@@ -90,6 +116,20 @@ class MeshLeader:
         self._last_beat = 0.0
         # Freshest claim seen from ANOTHER panel: ((priority, panel), received_at).
         self._other_claim: tuple[tuple[int, str], float] | None = None
+        # Since when no other panel has been heard.
+        self._quiet_since = 0.0
+        # Last value on the shared availability topic.
+        self._shared_online: bool | None = None
+        # While leader: since when the mesh is unreadable, and the claim silent.
+        self._blind_since: float | None = None
+        self._silent_since: float | None = None
+        # Claimed because its own check looked fine, but has not yet led with a
+        # usable view.
+        self._unproven = False
+        # When this panel last made room; -inf if its next good check can be
+        # trusted, because leading worked before or a check confirmed it is blind.
+        self._made_room_at: float | None = None
+        self._next_check = 0.0
 
     @property
     def is_leader(self) -> bool:
@@ -108,6 +148,7 @@ class MeshLeader:
         # Register BEFORE subscribing so the retained claim the broker
         # delivers on subscribe cannot race past us.
         self._mqtt.on_command(self._on_message)
+        self._quiet_since = self._clock()
         await self._mqtt.subscribe(self._claim_topic)
         if self._availability_topic is not None:
             try:
@@ -124,6 +165,7 @@ class MeshLeader:
         callbacks, so anything off these topics is ignored here.
         """
         if topic == self._availability_topic:
+            self._shared_online = payload == "online"
             # Answered by tick(), once it is clear that no better panel leads.
             # "online" is never answered, so two leaders cannot keep triggering
             # each other.
@@ -155,7 +197,8 @@ class MeshLeader:
             # process. A dead leader's retained ghost must never block its own
             # restart from re-claiming, so own-panel claims carry no signal.
             return
-        self._other_claim = ((priority, panel), self._clock())
+        self._quiet_since = self._clock()
+        self._other_claim = ((priority, panel), self._quiet_since)
 
     async def tick(self) -> None:
         """Advance the election state machine (call every couple of seconds).
@@ -171,12 +214,17 @@ class MeshLeader:
         mine = (self._priority, self._panel)
 
         if self._is_leader:
-            if other is not None and other < mine:
-                # A better claimant is alive: step down. The retained claim is
-                # deliberately NOT cleared or republished — the better
-                # claimant overwrites it with its own.
+            self._check_view(now)
+            if other is not None and (other < mine or self._claimed_since_silent()):
+                # A better claimant is alive, or this panel is blind and any
+                # claimant will do: step down. The retained claim is
+                # deliberately NOT cleared or republished — the new claimant
+                # overwrites it with its own.
+                if self._silent_since is not None:
+                    self._made_room_at = now if self._unproven else -math.inf
                 self._is_leader = False
                 self._offline_seen = False
+                self._blind_since = self._silent_since = None
                 await self._invoke("on_lose", self._on_lose)
                 logger.warning("lost mesh leadership to panel %s (priority %d)", other[1], other[0])
                 return
@@ -186,7 +234,7 @@ class MeshLeader:
                 self._offline_seen = False
                 if self._on_offline is not None:
                     self._on_offline()
-            if now - self._last_beat >= self._heartbeat_seconds:
+            if self._silent_since is None and now - self._last_beat >= self._heartbeat_seconds:
                 await self._publish_claim()
                 self._last_beat = now
             return
@@ -202,6 +250,7 @@ class MeshLeader:
                 # confirmation publish doubles as the first heartbeat.
                 self._pending_since = None
                 self._is_leader = True
+                self._made_room_at = None
                 await self._publish_claim()
                 self._last_beat = now
                 await self._invoke("on_acquire", self._on_acquire)
@@ -213,14 +262,82 @@ class MeshLeader:
             return
 
         # STANDBY: claim unless somebody better is demonstrably alive.
-        if other is None or mine < other:
+        if (other is None or mine < other) and await self._may_claim(now):
             await self._publish_claim()
-            self._pending_since = now
+            # Not *now*: the check before the claim can take seconds.
+            self._pending_since = self._clock()
             logger.info(
                 "claiming mesh leadership as panel %s (priority %d)",
                 self._panel,
                 self._priority,
             )
+
+    def _check_view(self, now: float) -> None:
+        """Stop or resume renewing the claim, depending on this leader's mesh view."""
+        failed = self._failed_reads() if self._failed_reads is not None else None
+        if failed is None:
+            return
+        if failed == 0:
+            if self._silent_since is not None:
+                logger.info("mesh is readable again; keeping mesh leadership")
+            self._blind_since = self._silent_since = None
+            self._unproven = False
+            return
+        if self._blind_since is None:
+            self._blind_since = now
+        if (
+            self._silent_since is None
+            and failed >= MESH_YIELD_MIN_FAILED_READS
+            and now - self._blind_since >= MESH_YIELD_SECONDS
+        ):
+            self._silent_since = now
+            logger.warning(
+                "no usable view of the mesh for %.0f s; any panel that has one may take it over",
+                now - self._blind_since,
+            )
+
+    def _claimed_since_silent(self) -> bool:
+        return (
+            self._silent_since is not None
+            and self._other_claim is not None
+            and self._other_claim[1] >= self._silent_since
+        )
+
+    async def _may_claim(self, now: float) -> bool:
+        """Whether this standby, which rank would let claim, is any use as leader."""
+        if self._can_read is None:
+            return True
+        if (
+            self._made_room_at is not None
+            and self._live_other() is not None
+            and self._shared_online is not False
+        ):
+            # Made room once: do not interrupt a panel that serves the mesh.
+            return False
+        if now >= self._next_check:
+            if not await self._sees_mesh():
+                if self._made_room_at is not None:
+                    self._made_room_at = -math.inf
+            elif self._made_room_at is None or now - self._made_room_at >= MESH_RETRY_SECONDS:
+                self._unproven = True
+                return True
+            self._next_check = now + MESH_CHECK_SECONDS
+        # Blind. Lead only if no panel that can see the mesh came forward, and
+        # only where it is of use: nobody else takes part, or a leader that is
+        # gone left "online" behind.
+        self._unproven = False
+        return now - self._quiet_since >= 4 * self._heartbeat_seconds and (
+            self._other_claim is None or self._shared_online is True
+        )
+
+    async def _sees_mesh(self) -> bool:
+        if self._can_read is None:
+            return True
+        try:
+            return await self._can_read()
+        except Exception as error:
+            logger.debug("mesh check failed: %s", error)
+            return False
 
     def _live_other(self) -> tuple[int, str] | None:
         """The freshest other-panel claim's rank, or None when absent/stale.

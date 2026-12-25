@@ -137,7 +137,10 @@ bidirectional control.
   (Brilliant plug-in switches/mesh dimmers, whole-home) is published under the
   reserved `mesh` pseudo-panel by exactly one panel, elected via a retained
   MQTT claim + heartbeat (`MESH_PRIORITY`, lower wins; stale after 3×
-  heartbeat → failover; higher priority preempts on return). The namespace
+  heartbeat → failover; higher priority preempts on return). A leader without a
+  usable mesh view stops its heartbeat until it recovers or any panel takes over.
+  A standby claims only after a read showed that it can see the mesh, apart from
+  the cases listed in `MeshLeader._may_claim`. The namespace
   never references the publishing panel, so HA sees one stable set of
   entities regardless of which panel serves them. In-process this is a second
   `Bridge` instance (panel slug `mesh`) gated by an include predicate that
