@@ -10,6 +10,7 @@ import asyncssh
 import voluptuous as vol
 from homeassistant.config_entries import (
     ConfigEntry,
+    ConfigEntryState,
     ConfigSubentry,
     ConfigSubentryFlow,
     SubentryFlowResult,
@@ -29,11 +30,11 @@ from ..const import (
     CONF_FEATURE_OVERRIDES,
     CONF_HOST,
     CONF_HOT_POLL_SECONDS,
-    CONF_IDENTITY_FINGERPRINT,
     CONF_MESH_PRIORITY,
     CONF_PANEL,
     CONF_RESYNC_SECONDS,
     CONF_ROOT_PASSWORD,
+    CONF_SCENE_PANEL,
     CONF_VOICE_HA_HOST,
     CONF_VOICE_WAKE_WORD,
     DEFAULT_VOICE_WAKE_WORD,
@@ -195,11 +196,23 @@ class PanelSubentryFlow(ConfigSubentryFlow, _PanelOnboardingMixin):
             unique_id=provisioned.identity.fingerprint,
         )
 
-    def _finish_panel_reattach(self, data: dict[str, Any]) -> SubentryFlowResult:
-        return self.async_create_entry(
-            title=str(data[CONF_NAME]),
-            data=data,
-            unique_id=str(data[CONF_IDENTITY_FINGERPRINT]),
+    def _finish_panel_reattach(self, panel: ConfigSubentry) -> SubentryFlowResult:
+        """Add the panel here, because the fleet may need its ID as the scene owner.
+
+        A fleet doesn't load if its scene owner is missing. A new install hands that
+        over through its journal, but this one has none.
+        """
+        entry = self._get_entry()
+        entries = self.hass.config_entries
+        entries.async_add_subentry(entry, panel)
+        if entry.data[CONF_SCENE_PANEL] not in entry.subentries:
+            entries.async_update_entry(
+                entry, data={**entry.data, CONF_SCENE_PANEL: panel.subentry_id}
+            )
+        if entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY):
+            entries.async_schedule_reload(entry.entry_id)
+        return self.async_abort(
+            reason="panel_reattached", description_placeholders={"panel_name": panel.title}
         )
 
     async def async_step_user(

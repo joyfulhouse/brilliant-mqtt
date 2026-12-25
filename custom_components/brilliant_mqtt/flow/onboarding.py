@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from functools import wraps
@@ -12,7 +13,7 @@ from types import MappingProxyType
 from typing import Any, cast
 
 import asyncssh
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import CONF_NAME
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResultType, UnknownFlow
@@ -35,8 +36,9 @@ from ..const import (
     CONF_SSH_HOST_KEY,
     CONF_SSH_USERNAME,
     DOMAIN,
+    SUBENTRY_TYPE_PANEL,
 )
-from ..entry_data import FleetConfig
+from ..entry_data import FleetConfig, PanelConfig
 from ..panel_inspection import PanelCompatibilityError, PanelFacts
 from ..panel_provisioner import (
     PanelInstallRequest,
@@ -302,7 +304,7 @@ class _PanelOnboardingMixin:
     ) -> _OnboardingResult:
         raise NotImplementedError
 
-    def _finish_panel_reattach(self, data: dict[str, Any]) -> _OnboardingResult:
+    def _finish_panel_reattach(self, panel: ConfigSubentry) -> _OnboardingResult:
         raise NotImplementedError
 
     def _abort_onboarding(self, abort: _OnboardingAbort) -> _OnboardingResult:
@@ -401,8 +403,10 @@ class _PanelOnboardingMixin:
             self._retained_finalize is not None
             or self._journal_recover is not None
             or self._unactivated_discard is not None
+            or self._retained_reattach is not None
         ):
             self._retained_finalize = None
+            self._retained_reattach = None
             self._unactivated_discard = None
             self._journal_recover = None
             self._panel_root_password = None
@@ -846,7 +850,7 @@ class _PanelOnboardingMixin:
             if not errors:
                 self._mark_submitted_operation()
                 try:
-                    data = await self._async_reattach_data(retained, host, password, identity)
+                    panel = await self._async_reattached_panel(retained, host, password, identity)
                 except asyncio.CancelledError:
                     self._retained_reattach = None
                     self._panel_root_password = None
@@ -859,7 +863,7 @@ class _PanelOnboardingMixin:
                 if not self._submitted_operation_owned():
                     return flow.async_abort(reason="invalid_flow_state")
                 clear_add_panel_failure(flow.hass)
-                return self._finish_panel_reattach(data)
+                return self._finish_panel_reattach(panel)
         self._arm_preprovision_idle_timeout()
         return flow.async_show_form(
             step_id="panel_reattach",
@@ -875,9 +879,9 @@ class _PanelOnboardingMixin:
             },
         )
 
-    async def _async_reattach_data(
+    async def _async_reattached_panel(
         self, retained: RetainedRollback, host: str, password: str, identity: HostIdentity
-    ) -> dict[str, Any]:
+    ) -> ConfigSubentry:
         """Prove that the panel still runs the retained install, and describe it."""
         hass = cast(_FlowSurface, self).hass
         request = retained.record.panel_request
@@ -898,11 +902,12 @@ class _PanelOnboardingMixin:
         if any(panel.data.get(CONF_PANEL) == request.slug for panel in others):
             raise PanelProvisioningError("ownerless_recovery_unavailable")
         used = {panel.data.get(CONF_MESH_PRIORITY) for panel in others}
-        installed = env.get(panel_ops.ENV_MESH_PRIORITY, "")
-        priority = int(installed) if installed.isascii() and installed.isdigit() else 0
-        if priority == 0 or priority in used:
+        # Like the agent itself, take a missing priority as 0: never publish the mesh.
+        installed = env.get(panel_ops.ENV_MESH_PRIORITY, "0")
+        priority = int(installed) if re.fullmatch("[0-9]{1,2}", installed) else None
+        if priority is None or (priority > 0 and priority in used):
             priority = allocate_mesh_priority(item for item in used if type(item) is int)
-        return {
+        data = {
             CONF_IDENTITY_FINGERPRINT: identity.fingerprint,
             CONF_SSH_HOST_KEY: identity.public_key,
             CONF_HOST: host,
@@ -919,6 +924,14 @@ class _PanelOnboardingMixin:
             CONF_MESH_PRIORITY: priority,
             **({CONF_ALLOW_AARCH64: True} if self._allow_aarch64 else {}),
         }
+        panel = ConfigSubentry(
+            data=MappingProxyType(data),
+            subentry_type=SUBENTRY_TYPE_PANEL,
+            title=str(self._panel_name),
+            unique_id=identity.fingerprint,
+        )
+        PanelConfig.from_subentry(panel)
+        return panel
 
     @_serialize_confirmation
     async def async_step_panel_confirm(

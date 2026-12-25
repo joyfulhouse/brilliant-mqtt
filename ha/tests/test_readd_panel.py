@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -23,6 +25,8 @@ from custom_components.brilliant_mqtt.const import (
     CONF_PANEL,
     CONF_PROVISIONING_TRANSACTION_ID,
     CONF_ROOT_PASSWORD,
+    CONF_SCENE_PANEL,
+    FLEET_SCENE_OWNER_UNASSIGNED,
     SUBENTRY_TYPE_PANEL,
 )
 from custom_components.brilliant_mqtt.entry_data import FleetConfig, FleetPanelStore, PanelConfig
@@ -139,7 +143,7 @@ async def test_removed_panel_in_soak_can_be_added_again(
         form["flow_id"], {CONF_NAME: "Hallway", "confirm_reattach": True}
     )
 
-    assert created["type"] is FlowResultType.CREATE_ENTRY
+    assert (created["type"], created["reason"]) == (FlowResultType.ABORT, "panel_reattached")
     (panel,) = entry.subentries.values()
     config = PanelConfig.from_subentry(panel)
     assert (config.name, config.host, config.panel) == ("Hallway", host, "office")
@@ -166,6 +170,86 @@ async def test_removed_panel_in_soak_can_be_added_again(
     )
     assert await journal.async_retained_records() == ()
     assert not await panel_ops.baseline_retained(shell)
+
+
+@pytest.mark.allow_lingering_timers
+@pytest.mark.parametrize("case", ["new_fleet", "only_panel", "scene_owner", "other_owner"])
+async def test_fleet_loads_and_rolls_back_a_panel_that_was_added_again(
+    hass: HomeAssistant,
+    mqtt_mock: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """A fleet refuses to load without its scene owner, which may be the removed panel."""
+    entry, shell, retained = await _installed_soak(hass, tmp_path)
+    monkeypatch.setattr(gateway, "FleetAsyncsshShell", lambda *_args: shell)
+    monkeypatch.setattr(fleet_manager, "AsyncsshShell", lambda *_args: shell)
+    monkeypatch.setattr(
+        fleet_manager, "async_verify_host_identity", AsyncMock(return_value=_identity())
+    )
+    entries = hass.config_entries
+    if case == "new_fleet":
+        assert await entries.async_remove(entry.entry_id)
+        entry = _fleet_entry(hass)
+    else:
+        # Removing a panel leaves the fleet's scene owner as it was.
+        owner = "panel-kitchen" if case == "other_owner" else "panel-office"
+        entries.async_update_entry(entry, data={**entry.data, CONF_SCENE_PANEL: owner})
+    if case in {"scene_owner", "other_owner"}:
+        other = _subentry(
+            slug="kitchen",
+            fingerprint=_OTHER_FINGERPRINT,
+            public_key=_OTHER_PUBLIC_KEY,
+            priority=2,
+            subentry_id="panel-kitchen",
+        )
+        entries.async_add_subentry(entry, other)
+    loads = case in {"new_fleet", "other_owner"}
+    assert await entries.async_setup(entry.entry_id) is loads
+
+    form = await _start_readd(hass, entry)
+    await entries.subentries.async_configure(
+        form["flow_id"], {CONF_NAME: "Office", "confirm_reattach": True}
+    )
+    await hass.async_block_till_done()
+
+    (panel_id,) = (p.subentry_id for p in entry.subentries.values() if p.title == "Office")
+    owner = "panel-kitchen" if case == "other_owner" else panel_id
+    assert entry.data[CONF_SCENE_PANEL] == owner != FLEET_SCENE_OWNER_UNASSIGNED
+    assert entry.state is ConfigEntryState.LOADED
+    assert await entries.async_reload(entry.entry_id)
+    manager = entry.runtime_data.panels[panel_id]
+    await manager.async_canary_operation("rollback", str(retained.record.transaction_id))
+    (after,) = await ProvisioningJournal(hass).async_retained_records()
+    assert after.state == "restored"
+    assert await entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize(
+    ("installed", "expected"),
+    [("MESH_PRIORITY=0", 0), ("", 0), ("MESH_PRIORITY=7", 7), ("MESH_PRIORITY=99999999", 1)],
+)
+async def test_added_panel_keeps_its_installed_mesh_priority(
+    hass: HomeAssistant,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    installed: str,
+    expected: int,
+) -> None:
+    """0 means that the panel must never publish the mesh."""
+    entry, shell, _retained = await _installed_soak(hass, tmp_path)
+    monkeypatch.setattr(gateway, "FleetAsyncsshShell", lambda *_args: shell)
+    env = shell.root / "etc/brilliant-mqtt.env"
+    text, count = re.subn(r"(?m)^MESH_PRIORITY=.*$", installed, env.read_text())
+    assert count == 1
+    env.write_text(text)
+    form = await _start_readd(hass, entry)
+    await hass.config_entries.subentries.async_configure(
+        form["flow_id"], {CONF_NAME: "Office", "confirm_reattach": True}
+    )
+    (panel,) = entry.subentries.values()
+    assert panel.data[CONF_MESH_PRIORITY] == expected
 
 
 @pytest.mark.parametrize("change", ["deployment", "slug", "journal", "state", "owner", "broker"])
@@ -225,7 +309,7 @@ async def test_reattach_never_duplicates_a_slug_or_mesh_priority(
     created = await hass.config_entries.subentries.async_configure(
         form["flow_id"], {CONF_NAME: "Office", "confirm_reattach": True}
     )
-    assert created["type"] is FlowResultType.CREATE_ENTRY
+    assert created["reason"] == "panel_reattached"
     priorities = [panel.data[CONF_MESH_PRIORITY] for panel in entry.subentries.values()]
     assert len(set(priorities)) == 2
 
