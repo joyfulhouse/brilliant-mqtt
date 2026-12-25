@@ -327,7 +327,8 @@ rehearsal temporarily returns that panel to its predecessor release.
    `brilliant_mqtt.repair` action (including against the fleet entity, which
    selects every panel), post-OTA refresh and watchdog enablement never install
    or replace its bridge or watchdog code. They may still restore the installed
-   release's units, configuration and services. Where code would be needed they
+   release's units, configuration and services, and a manual repair may restart the
+   running bridge of an `offline` panel. Where code would be needed they
    refuse with `baseline_retained_finalize_first`. Repair never upgrades installed
    code without a baseline either. Automatic repair can still restart services
    during the rehearsal, so turning it off on that panel until step 6 keeps

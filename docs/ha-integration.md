@@ -499,7 +499,7 @@ Assistant control** option is on (production default: off):
 |---|---|
 | `update.brilliant_<panel>_bridge` | Agent **update** entity. Installed version comes from the panel's retained bridge-meta (`agent_version`); latest from the bundled payload's `VERSION`. Installing updates the panel and checks the selected watchdogs. A watchdog whose code already matches the bundle can keep its earlier version and release ordinal. |
 | `binary_sensor.brilliant_<panel>_bridge_health` | Bridge **health** (device class `problem`). `on` = needs attention (offline past grace with auto-repair off, a repair step failed, or a repair ran but the bridge stayed offline). Attributes: `reason`, `availability`. |
-| `button.brilliant_<panel>_repair_bridge` | **Manual repair** — restores the unit/env and starts the agent (installs agent code first if missing), bypassing the auto-repair cooldown. It never replaces installed code; see [Repair never changes installed code](#repair-never-changes-installed-code). |
+| `button.brilliant_<panel>_repair_bridge` | **Manual repair** — restores the unit/env and starts the agent (installs agent code first if missing), bypassing the auto-repair cooldown. If the agent is running but the panel is still `offline`, it also [restarts the agent](#manual-repair-restarts-a-stuck-agent). It never replaces installed code; see [Repair never changes installed code](#repair-never-changes-installed-code). |
 | `button.brilliant_<panel>_reboot_panel` | **Reboot panel** (device class `restart`) — captures a secret-safe diagnostics summary over SSH, then reboots the panel. Typed service-journal categories and probe metrics are saved before volatile logs disappear; raw log text is never persisted. |
 | `switch.brilliant_<panel>_voice_satellite` | **Voice satellite** — enable installs and starts the satellite; disable uninstalls it. |
 | `select.brilliant_<panel>_wake_word` | **Wake word** — choose `okay_nabu` (default), `hey_jarvis`, or `hey_mycroft`; changing it restarts the satellite. |
@@ -645,7 +645,7 @@ fan out across every targeted panel:
 
 | Service | What it does |
 |---|---|
-| `brilliant_mqtt.repair` | Restore unit/env from known-good sources and start the agent (same as the repair button). Failures are escalated per panel, not raised. |
+| `brilliant_mqtt.repair` | Restore unit/env from known-good sources and start the agent, or restart one that is running but `offline` (same as the repair button). Failures are escalated per panel, not raised. |
 | `brilliant_mqtt.redeploy` | Install the bundled agent payload when its release identity is admitted, then restart; identical code preserves the installed selection. |
 | `brilliant_mqtt.uninstall` | Stop, disable, and **remove** the agent from the panel (explicit only — never on entry removal). |
 
@@ -966,6 +966,21 @@ service → wait for LWT to flip back online → `repair_succeeded` or
   never read back from the panel — so a repair also heals config drift.
 - A firmware change on the bridge-meta topic fires `panel_updated` and
   re-stages the config copies under `/var`.
+
+<a id="manual-repair-restarts-a-stuck-agent"></a>
+**Only a manual repair restarts a running agent.** `enable --now` starts a
+stopped agent but does nothing to one that is running and stuck. The **Repair
+bridge** button and the `brilliant_mqtt.repair` action therefore also restart the
+agent's service, never the panel, if all of this is true:
+- The agent was already running when the repair began.
+- The panel's availability is `offline`, not `online` or unknown.
+- Home Assistant is connected to the MQTT broker.
+
+The last two are checked again right before the restart. Pressing the button again
+while the panel is still `offline` restarts the agent again, so give it a minute or
+two to connect. Automatic repair never restarts a running agent: the panel may be
+offline only because it can't reach the broker, and the agent keeps retrying that
+by itself.
 
 **Caveat — repair can't fix bus-lib drift.** Repair restores configuration and
 the unit; it does not change the agent code. If a firmware OTA changed the

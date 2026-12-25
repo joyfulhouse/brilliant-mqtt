@@ -1744,6 +1744,14 @@ class PanelManager:
             self.panel,
         )
 
+    def _bridge_seems_stuck(self) -> bool:
+        """Whether a running bridge is confirmed offline, seen from a connected broker."""
+        return (
+            not self._shutting_down
+            and self.availability == AVAILABILITY_OFFLINE
+            and self._broker_available() is True
+        )
+
     async def async_repair(self, trigger: str = "manual") -> None:
         """Restore unit/env + enable; recovery is confirmed by the availability LWT."""
         if self._repairing:
@@ -1854,6 +1862,9 @@ class PanelManager:
                             )
                         await panel_ops.ensure_configs(shell, unit, env)
                         await panel_ops.enable_now(shell)
+                        if trigger != "auto" and state.active and self._bridge_seems_stuck():
+                            # enable --now does nothing to a bridge that runs (#391).
+                            await panel_ops.restart_running(shell)
                         if voice_tarball is not None:
                             try:
                                 await self._deploy_voice(shell, voice_tarball)
