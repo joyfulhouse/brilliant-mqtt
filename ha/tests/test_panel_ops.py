@@ -3283,6 +3283,69 @@ async def test_snapshot_panel_attaches_bounded_probe_detail() -> None:
         step="environment", exit_status=42, reason="file_invalid"
     )
 
+    # Trailing allowlisted reason after a benign shell/locale warning line is accepted.
+    warn_shell = await _connected(
+        FakeShell(
+            responses={
+                panel_ops.SNAPSHOT_LAYOUT_COMMAND: RunResult(
+                    45, "", "sh: warning: setlocale: LC_ALL\nsystemctl_show_failed\n"
+                )
+            }
+        )
+    )
+    with pytest.raises(panel_ops.PanelOpError, match="^snapshot_probe_failed$") as raised_warn:
+        await panel_ops.snapshot_panel(warn_shell)
+    assert raised_warn.value.probe_detail == panel_ops.SnapshotProbeDetail(
+        step="layout", exit_status=45, reason="systemctl_show_failed"
+    )
+
+
+def test_is_snapshot_timing_retryable_accepts_timing_tokens_and_rejects_arbitrary_stderr(
+    tmp_path: Path,
+) -> None:
+    """#219/#406: exit 46 with call_timeout/sample_gap retries; arbitrary stderr refuses."""
+    for stderr in ("", "call_timeout\n", "sample_gap\n"):
+        assert panel_ops.is_snapshot_timing_retryable(
+            RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", stderr)
+        )
+    for bad in (
+        RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", "unexpected traceback\n"),
+        RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", "warning\ncall_timeout\n"),
+        RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "out", "call_timeout\n"),
+        RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", "call_timeout\n", interrupted=True),
+        RunResult(45, "", "call_timeout\n"),
+    ):
+        assert not panel_ops.is_snapshot_timing_retryable(bad)
+
+    # Real generated layout probe hitting call_timeout must stay retryable.
+    stub = tmp_path / "systemctl"
+    stub.write_text("#!/bin/sh\nsleep 2\n")
+    stub.chmod(0o755)
+    fast_sampling = panel_ops.SnapshotSampling(
+        window_seconds=0.2,
+        minimum_samples=2,
+        interval_seconds=0.05,
+        deadline_seconds=5.0,
+        call_timeout_seconds=0.1,
+        maximum_rounds=10,
+    )
+    command = panel_ops._layout_probe_command(fast_sampling).replace(
+        panel_ops._PANEL_PYTHON, shlex.quote(sys.executable)
+    )
+    proc = subprocess.run(
+        ["/bin/sh", "-c", command],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert proc.returncode == panel_ops.SNAPSHOT_TIMING_EXIT
+    assert proc.stderr.strip() == "call_timeout"
+    assert panel_ops.is_snapshot_timing_retryable(
+        RunResult(proc.returncode, proc.stdout, proc.stderr)
+    )
+
 
 def _layout_payload(**changes: object) -> RunResult:
     value: dict[str, object] = {

@@ -806,10 +806,24 @@ class SnapshotProbeDetail:
         }
 
 
+_SNAPSHOT_TIMING_REASONS = frozenset({"call_timeout", "sample_gap"})
+
+
 def _parse_probe_reason(stderr: str) -> str | None:
-    """Accept only an exact allowlisted probe token; discard arbitrary stderr."""
-    token = stderr.strip()
+    """Accept only an exact allowlisted final probe token; discard arbitrary stderr."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not lines:
+        return None
+    token = lines[-1]
     return token if token in _SNAPSHOT_PROBE_REASONS else None
+
+
+def is_snapshot_timing_retryable(result: RunResult) -> bool:
+    """Return True only for a clean layout-timing exit eligible for #219 retry."""
+    if result.interrupted or result.exit_status != SNAPSHOT_TIMING_EXIT or result.stdout != "":
+        return False
+    stripped = result.stderr.strip()
+    return stripped == "" or stripped in _SNAPSHOT_TIMING_REASONS
 
 
 class SnapshotProbeUnsettled(PanelOpError):
