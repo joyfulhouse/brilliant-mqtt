@@ -521,7 +521,9 @@ exec({body!r})
     )
 
     assert result.returncode == 45, result.stdout + result.stderr
-    assert json.loads(result.stderr) == [0, 5.65]
+    lines = result.stderr.splitlines()
+    assert lines[0] == "sample_gap"
+    assert json.loads(lines[1]) == [0, 5.65]
     assert result.stdout == ""
 
 
