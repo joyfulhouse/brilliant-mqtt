@@ -552,6 +552,17 @@ calls, then reads the agent's environment, version and unit files:
 | `exit -1` | The command was interrupted before it finished. |
 | `<component> <ActiveState>/<SubState>` | That unit (`bridge`, `wifi_watchdog` or `bus_watchdog`) was still starting, stopping or `unknown` at the end of the sampling window. |
 
+On a fresh onboarding (`Add Brilliant panel`) refusal with `snapshot_probe_failed`,
+Home Assistant logs one secret-free warning naming the allowlisted probe `step`
+(`layout`, `environment`, `version`, `bridge_unit`, `wifi_unit`, or `bus_unit`),
+`exit_status`, `transport_error`, and `reason` (`not_symlink`,
+`is_enabled_unexpected`, `systemctl_show_failed`, `systemctl_show_malformed`,
+`deadline_exceeded`, `call_timeout`, `sample_gap`, `file_invalid`,
+`file_short_read`, `file_grew`, or `unsettled_service`), and records the same
+bounded object under `add_panel_blockers.last_failure.probe_detail` in
+diagnostics (#406). No addresses, credentials, or raw command output are
+exported.
+
 If Add Brilliant panel is interrupted after activation but before Home Assistant
 created the panel entry, the execution journal stays at an onboarding phase such
 as `pending_config_commit` with an `armed` baseline. Automatic recovery rolls it

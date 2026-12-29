@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Integration:** when fresh onboarding (`Add Brilliant panel`) refuses with
+  `snapshot_probe_failed`, log a secret-free warning and record the allowlisted
+  refusing branch (`step`, `exit_status`, `transport_error`, and `reason`) under
+  `add_panel_blockers.last_failure.probe_detail` in diagnostics, matching the
+  level of detail already provided for discard proofs (#406).
+
 ## [0.18.8] - 2026-12-24
 
 Integration and panel agent 0.18.8 use ordinal 23. Voice stays at 0.1.1

@@ -64,6 +64,7 @@ from .panel_ops import (
     ReleaseAdmission,
     ReleaseIdentityBlocked,
     ServiceSnapshot,
+    SnapshotProbeDetail,
     SnapshotProbeUnsettled,
     UnsettledService,
     check_rollback_slot,
@@ -326,6 +327,7 @@ class PanelProvisioningError(RuntimeError):
         "cleanup_code",
         "code",
         "detail",
+        "probe_detail",
         "release_override",
         "service_state",
         "storage_reason",
@@ -341,6 +343,7 @@ class PanelProvisioningError(RuntimeError):
         release_override: Mapping[str, object] | None = None,
         storage_reason: str | None = None,
         service_state: UnsettledService | None = None,
+        probe_detail: SnapshotProbeDetail | None = None,
     ) -> None:
         valid_toolchain_capability = (
             isinstance(capability, str) and capability in PANEL_TOOLCHAIN_CAPABILITIES
@@ -359,6 +362,10 @@ class PanelProvisioningError(RuntimeError):
             and capability is not None
             or service_state is not None
             and (code != "snapshot_probe_failed" or not isinstance(service_state, UnsettledService))
+            or probe_detail is not None
+            and (
+                code != "snapshot_probe_failed" or not isinstance(probe_detail, SnapshotProbeDetail)
+            )
         ):
             raise ValueError("invalid_panel_provisioning_error_code")
         self.release_override = release_override
@@ -368,6 +375,7 @@ class PanelProvisioningError(RuntimeError):
         self.capability = capability
         self.storage_reason = storage_reason if isinstance(storage_reason, str) else None
         self.service_state = service_state
+        self.probe_detail = probe_detail
         super().__init__(code)
         self.__suppress_context__ = True
 
@@ -381,6 +389,8 @@ class PanelProvisioningError(RuntimeError):
             fields.append(f"storage_reason={self.storage_reason!r}")
         if self.service_state is not None:
             fields.append(f"service_state={self.service_state!r}")
+        if self.probe_detail is not None:
+            fields.append(f"probe_detail={self.probe_detail!r}")
         return f"PanelProvisioningError({', '.join(fields)})"
 
 
@@ -1236,11 +1246,36 @@ class PanelProvisioner:
                 actionable = code in _ACTIONABLE_SNAPSHOT_CODES
                 if state.failure_code != "snapshot_failed" or not actionable:
                     code = state.failure_code
+                service_state = (
+                    error.service
+                    if isinstance(error, SnapshotProbeUnsettled) and code == "snapshot_probe_failed"
+                    else None
+                )
+                probe_detail = (
+                    error.probe_detail
+                    if code == "snapshot_probe_failed"
+                    and isinstance(error.probe_detail, SnapshotProbeDetail)
+                    else None
+                )
+                if code == "snapshot_probe_failed":
+                    _LOGGER.warning(
+                        "Panel onboarding refused with snapshot_probe_failed "
+                        "(step=%s, exit_status=%s, transport_error=%s, reason=%s, service=%s)",
+                        probe_detail.step if probe_detail is not None else None,
+                        probe_detail.exit_status if probe_detail is not None else None,
+                        probe_detail.transport_error if probe_detail is not None else None,
+                        probe_detail.reason if probe_detail is not None else None,
+                        (
+                            f"{service_state.component}:{service_state.active_state}/"
+                            f"{service_state.sub_state}"
+                            if service_state is not None
+                            else None
+                        ),
+                    )
                 primary = PanelProvisioningError(
                     code,
-                    service_state=error.service
-                    if isinstance(error, SnapshotProbeUnsettled) and code == "snapshot_probe_failed"
-                    else None,
+                    service_state=service_state,
+                    probe_detail=probe_detail,
                 )
             except OperationError as error:
                 if (
@@ -1296,6 +1331,7 @@ class PanelProvisioner:
                         cleanup_code="cleanup_failed",
                         capability=primary.capability,
                         service_state=primary.service_state,
+                        probe_detail=primary.probe_detail,
                     )
 
             shell_outcome = await _settle_close(
