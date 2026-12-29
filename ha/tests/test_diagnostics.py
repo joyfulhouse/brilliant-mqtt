@@ -848,3 +848,38 @@ async def test_add_panel_blockers_survive_unreadable_journal(
     assert section["unfinished_journal"] is None
     assert section["retained_baselines"] is None
     assert section["blockers"] == ["journal_unreadable"]
+
+
+async def test_add_panel_blockers_export_snapshot_probe_detail(hass: HomeAssistant) -> None:
+    """#406: diagnostics include the bounded refusing branch for snapshot_probe_failed."""
+    from custom_components.brilliant_mqtt.add_panel_status import record_add_panel_failure
+    from custom_components.brilliant_mqtt.panel_ops import SnapshotProbeDetail
+
+    entry = _blocker_entry(hass)
+    detail = SnapshotProbeDetail(
+        step="layout", exit_status=None, transport_error="TimeoutError", reason=None
+    )
+    record_add_panel_failure(hass, "snapshot_probe_failed", probe_detail=detail)
+
+    section = (await async_get_config_entry_diagnostics(hass, entry))["add_panel_blockers"]
+    assert section["last_failure"] == {
+        "code": "snapshot_probe_failed",
+        "condition": "snapshot_probe_failed",
+        "service": None,
+        "probe_detail": {
+            "step": "layout",
+            "exit_status": None,
+            "transport_error": "TimeoutError",
+            "reason": None,
+        },
+    }
+    _assert_no_identifiers(section)
+
+    # Non-snapshot refusals drop probe_detail cleanly.
+    record_add_panel_failure(hass, "stage_failed", probe_detail=detail)
+    section2 = (await async_get_config_entry_diagnostics(hass, entry))["add_panel_blockers"]
+    assert section2["last_failure"] == {
+        "code": "stage_failed",
+        "condition": None,
+        "service": None,
+    }

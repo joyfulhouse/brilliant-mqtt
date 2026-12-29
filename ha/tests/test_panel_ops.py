@@ -2955,6 +2955,7 @@ def test_snapshot_layout_probe_fails_closed_without_is_active_stdout(
     )
 
     assert result.returncode == 45
+    assert result.stderr.strip() == "systemctl_show_failed"
 
 
 def test_disabled_state_command_accepts_is_enabled_without_stdout(tmp_path: Path) -> None:
@@ -3218,6 +3219,132 @@ async def test_snapshot_panel_refuses_unsettled_final_state(state: str) -> None:
     active, sub, _restarts = state.split("|")
     assert isinstance(raised.value, panel_ops.SnapshotProbeUnsettled)
     assert raised.value.service == panel_ops.UnsettledService(COMPONENT_WIFI_WATCHDOG, active, sub)
+    assert raised.value.probe_detail == panel_ops.SnapshotProbeDetail(
+        step="layout",
+        reason="unsettled_service",
+    )
+
+
+async def test_snapshot_panel_attaches_bounded_probe_detail() -> None:
+    """#406: snapshot_panel records allowlisted step/exit/transport/reason without raw stderr."""
+    # Layout probe exit 45 with allowlisted reason
+    shell = await _connected(
+        FakeShell(
+            responses={
+                panel_ops.SNAPSHOT_LAYOUT_COMMAND: RunResult(45, "", "systemctl_show_failed\n")
+            }
+        )
+    )
+    with pytest.raises(panel_ops.PanelOpError, match="^snapshot_probe_failed$") as raised:
+        await panel_ops.snapshot_panel(shell)
+    assert raised.value.probe_detail == panel_ops.SnapshotProbeDetail(
+        step="layout", exit_status=45, reason="systemctl_show_failed"
+    )
+
+    # Arbitrary/secret stderr must not leak into probe_detail.reason
+    secret_shell = await _connected(
+        FakeShell(
+            responses={
+                panel_ops.SNAPSHOT_LAYOUT_COMMAND: RunResult(
+                    46, "", "SECRET_TOKEN 192.0.2.55 traceback"
+                )
+            }
+        )
+    )
+    with pytest.raises(panel_ops.PanelOpError, match="^snapshot_probe_failed$") as raised_secret:
+        await panel_ops.snapshot_panel(secret_shell)
+    assert raised_secret.value.probe_detail == panel_ops.SnapshotProbeDetail(
+        step="layout", exit_status=46, reason=None
+    )
+
+    # Transport exception names only class/allowlisted guard code
+    class _TimeoutShell(FakeShell):
+        async def run(self, command: str) -> RunResult:
+            if command == panel_ops.SNAPSHOT_LAYOUT_COMMAND:
+                raise TimeoutError("192.0.2.55 timed out")
+            return await super().run(command)
+
+    timeout_shell = await _connected(_TimeoutShell(responses={}))
+    with pytest.raises(panel_ops.PanelOpError, match="^snapshot_probe_failed$") as raised_to:
+        await panel_ops.snapshot_panel(timeout_shell)
+    assert raised_to.value.probe_detail == panel_ops.SnapshotProbeDetail(
+        step="layout", exit_status=None, transport_error="TimeoutError", reason=None
+    )
+
+    # File probe refusal names the specific file step
+    file_responses = _snapshot_responses()
+    file_responses[panel_ops.SNAPSHOT_FILE_COMMANDS["environment"]] = RunResult(
+        42, "", "file_invalid\n"
+    )
+    file_shell = await _connected(FakeShell(responses=file_responses))
+    with pytest.raises(panel_ops.PanelOpError, match="^snapshot_probe_failed$") as raised_file:
+        await panel_ops.snapshot_panel(file_shell)
+    assert raised_file.value.probe_detail == panel_ops.SnapshotProbeDetail(
+        step="environment", exit_status=42, reason="file_invalid"
+    )
+
+    # Trailing allowlisted reason after a benign shell/locale warning line is accepted.
+    warn_shell = await _connected(
+        FakeShell(
+            responses={
+                panel_ops.SNAPSHOT_LAYOUT_COMMAND: RunResult(
+                    45, "", "sh: warning: setlocale: LC_ALL\nsystemctl_show_failed\n"
+                )
+            }
+        )
+    )
+    with pytest.raises(panel_ops.PanelOpError, match="^snapshot_probe_failed$") as raised_warn:
+        await panel_ops.snapshot_panel(warn_shell)
+    assert raised_warn.value.probe_detail == panel_ops.SnapshotProbeDetail(
+        step="layout", exit_status=45, reason="systemctl_show_failed"
+    )
+
+
+def test_is_snapshot_timing_retryable_accepts_timing_tokens_and_rejects_arbitrary_stderr(
+    tmp_path: Path,
+) -> None:
+    """#219/#406: exit 46 with call_timeout/sample_gap retries; arbitrary stderr refuses."""
+    for stderr in ("", "call_timeout\n", "sample_gap\n"):
+        assert panel_ops.is_snapshot_timing_retryable(
+            RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", stderr)
+        )
+    for bad in (
+        RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", "unexpected traceback\n"),
+        RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", "warning\ncall_timeout\n"),
+        RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "out", "call_timeout\n"),
+        RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", "call_timeout\n", interrupted=True),
+        RunResult(45, "", "call_timeout\n"),
+    ):
+        assert not panel_ops.is_snapshot_timing_retryable(bad)
+
+    # Real generated layout probe hitting call_timeout must stay retryable.
+    stub = tmp_path / "systemctl"
+    stub.write_text("#!/bin/sh\nsleep 2\n")
+    stub.chmod(0o755)
+    fast_sampling = panel_ops.SnapshotSampling(
+        window_seconds=0.2,
+        minimum_samples=2,
+        interval_seconds=0.05,
+        deadline_seconds=5.0,
+        call_timeout_seconds=0.1,
+        maximum_rounds=10,
+    )
+    command = panel_ops._layout_probe_command(fast_sampling).replace(
+        panel_ops._PANEL_PYTHON, shlex.quote(sys.executable)
+    )
+    proc = subprocess.run(
+        ["/bin/sh", "-c", command],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert proc.returncode == panel_ops.SNAPSHOT_TIMING_EXIT
+    assert proc.stderr.strip() == "call_timeout"
+    assert panel_ops.is_snapshot_timing_retryable(
+        RunResult(proc.returncode, proc.stdout, proc.stderr)
+    )
 
 
 def _layout_payload(**changes: object) -> RunResult:

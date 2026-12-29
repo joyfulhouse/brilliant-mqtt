@@ -76,6 +76,7 @@ class _Panel(FakeShell):
         self.hass = hass
         self.release_identities["bridge"] = _INCUMBENT.as_dict()
         self.faults: set[str] = set()
+        self.layout_stderr = ""
         self.captures = 0
         self.restores = 0
         self.transactions: list[UUID] = []
@@ -86,7 +87,7 @@ class _Panel(FakeShell):
     async def run(self, command: str) -> RunResult:
         if command == panel_ops.SNAPSHOT_LAYOUT_COMMAND and "layout" in self.faults:
             self.faults.remove("layout")
-            return RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", "")
+            return RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", self.layout_stderr)
         result = await super().run(command)
         if "BRILLIANT_RELEASE_IDENTITY_WRITE" in command and "auto-admit-" in command:
             self.audits.append(json.loads(self.identity_uploads[-1][1])["transaction"])
@@ -304,6 +305,27 @@ async def test_one_budget_across_connect_layout_and_archive(run: _Run, stop: str
         assert not run.panel.bridge_publications
         assert _RESTART not in run.panel.commands and 100 not in run.progress
         assert run.panel.restores == 1 and row.state == "restored"
+
+
+@pytest.mark.parametrize("stderr", ["call_timeout\n", "sample_gap\n"])
+async def test_layout_timing_reason_token_still_retries(run: _Run, stderr: str) -> None:
+    """#219/#406: allowlisted exit-46 timing tokens on stderr trigger the layout retry."""
+    run.panel.faults.add("layout")
+    run.panel.layout_stderr = stderr
+    await run.update()
+    assert run.waits == [("baseline", 5.0)]
+    assert run.panel.commands.count(panel_ops.SNAPSHOT_LAYOUT_COMMAND) == 2
+
+
+async def test_layout_exit_46_with_arbitrary_stderr_does_not_retry(run: _Run) -> None:
+    """Exit 46 with unexpected stderr must still fail closed without retrying."""
+    run.panel.faults.add("layout")
+    run.panel.layout_stderr = "unexpected traceback\n"
+    with pytest.raises(HomeAssistantError):
+        await run.update()
+    assert "layout" not in run.panel.faults
+    assert run.waits == []
+    assert panel_ops.SNAPSHOT_LAYOUT_COMMAND not in run.panel.commands
 
 
 @pytest.mark.parametrize("fault", ["audit", "capture"])

@@ -1976,6 +1976,36 @@ async def test_add_panel_refusal_is_recorded_for_diagnostics(
     assert last_add_panel_failure(hass) == AddPanelFailure("snapshot_probe_failed", service)
 
 
+async def test_add_panel_refusal_records_snapshot_probe_detail_for_diagnostics(
+    hass: HomeAssistant,
+) -> None:
+    """#406: fresh onboarding refusal preserves bounded snapshot probe detail."""
+    from custom_components.brilliant_mqtt.add_panel_status import (
+        AddPanelFailure,
+        last_add_panel_failure,
+    )
+    from custom_components.brilliant_mqtt.panel_ops import SnapshotProbeDetail
+
+    detail = SnapshotProbeDetail(step="layout", exit_status=45, reason="systemctl_show_failed")
+    confirm = await _start_initial_confirm(hass)
+    provisioner = _FakeProvisioner(
+        _identity(),
+        error=PanelProvisioningError("snapshot_probe_failed", probe_detail=detail),
+        gate=asyncio.Event(),
+    )
+
+    with patch.object(flow_gateway, "_get_panel_provisioner", return_value=provisioner):
+        await hass.config_entries.subentries.async_configure(
+            confirm["flow_id"], {CONF_NAME: "Office"}
+        )
+        assert provisioner.gate is not None
+        provisioner.gate.set()
+        result = await _drain_progress(hass.config_entries.subentries, confirm["flow_id"])
+
+    assert result["errors"] == {"base": "snapshot_probe_failed"}
+    assert last_add_panel_failure(hass) == AddPanelFailure("snapshot_probe_failed", None, detail)
+
+
 @pytest.mark.parametrize("unchanged", [False, True])
 async def test_onboarding_identity_outcome_requires_explicit_override(
     hass: HomeAssistant,

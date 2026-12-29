@@ -302,7 +302,7 @@ class AuthorizedShell:
         self._authorize()
         if (
             retry is not None
-            and result == RunResult(panel_ops.SNAPSHOT_TIMING_EXIT, "", "")
+            and panel_ops.is_snapshot_timing_retryable(result)
             and self._intent.data["stage"] == "baseline"
             and self._active is None
         ):

@@ -1135,7 +1135,7 @@ class _PanelOnboardingMixin:
         except asyncio.CancelledError:
             raise
         except PanelProvisioningError as error:
-            record_add_panel_failure(flow.hass, error.code, error.service_state)
+            record_add_panel_failure(flow.hass, error.code, error.service_state, error.probe_detail)
             if error.code in {"journal_failed", "baseline_retained_finalize_first"}:
                 # Reconnecting re-runs retained/journal lookup before another capture.
                 next_step = "panel_connect"

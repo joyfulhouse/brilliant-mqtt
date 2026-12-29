@@ -112,6 +112,8 @@ class PanelOpError(RuntimeError):
     # A fixed, secret-free name for the transport or guard error that replaced a
     # command's exit status (``_provisioning_run``), for diagnostics only.
     transport_error: str | None = None
+    # Allowlisted, secret-free probe branch for ``snapshot_probe_failed`` (#406).
+    probe_detail: SnapshotProbeDetail | None = None
 
     def __init__(
         self,
@@ -748,12 +750,89 @@ class UnsettledService:
             raise ValueError("invalid_unsettled_service")
 
 
+_SNAPSHOT_PROBE_STEPS = frozenset(
+    {"layout", "environment", "version", "bridge_unit", "wifi_unit", "bus_unit"}
+)
+_SNAPSHOT_PROBE_REASONS = frozenset(
+    {
+        "not_symlink",
+        "is_enabled_unexpected",
+        "systemctl_show_failed",
+        "systemctl_show_malformed",
+        "deadline_exceeded",
+        "call_timeout",
+        "sample_gap",
+        "file_invalid",
+        "file_short_read",
+        "file_grew",
+        "unsettled_service",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotProbeDetail:
+    """Secret-free, allowlisted refusing branch of ``snapshot_probe_failed`` (#406)."""
+
+    step: str
+    exit_status: int | None = None
+    transport_error: str | None = None
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.step not in _SNAPSHOT_PROBE_STEPS
+            or (self.exit_status is not None and type(self.exit_status) is not int)
+            or (
+                self.transport_error is not None
+                and (
+                    not isinstance(self.transport_error, str)
+                    or (
+                        self.transport_error not in _KNOWN_TRANSPORT_CODES
+                        and _TRANSPORT_CLASS_NAME.fullmatch(self.transport_error) is None
+                    )
+                )
+            )
+            or (self.reason is not None and self.reason not in _SNAPSHOT_PROBE_REASONS)
+        ):
+            raise ValueError("invalid_snapshot_probe_detail")
+
+    def as_diagnostics(self) -> dict[str, object]:
+        return {
+            "step": self.step,
+            "exit_status": self.exit_status,
+            "transport_error": self.transport_error,
+            "reason": self.reason,
+        }
+
+
+_SNAPSHOT_TIMING_REASONS = frozenset({"call_timeout", "sample_gap"})
+
+
+def _parse_probe_reason(stderr: str) -> str | None:
+    """Accept only an exact allowlisted final probe token; discard arbitrary stderr."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not lines:
+        return None
+    token = lines[-1]
+    return token if token in _SNAPSHOT_PROBE_REASONS else None
+
+
+def is_snapshot_timing_retryable(result: RunResult) -> bool:
+    """Return True only for a clean layout-timing exit eligible for #219 retry."""
+    if result.interrupted or result.exit_status != SNAPSHOT_TIMING_EXIT or result.stdout != "":
+        return False
+    stripped = result.stderr.strip()
+    return stripped == "" or stripped in _SNAPSHOT_TIMING_REASONS
+
+
 class SnapshotProbeUnsettled(PanelOpError):
     """``snapshot_probe_failed`` because one core unit had not settled."""
 
     def __init__(self, service: UnsettledService) -> None:
         super().__init__("snapshot_probe_failed")
         self.service = service
+        self.probe_detail = SnapshotProbeDetail(step="layout", reason="unsettled_service")
 
 
 def _crash_looping(samples: Sequence[ServiceSample]) -> bool:
@@ -1128,7 +1207,10 @@ def _layout_probe_command(sampling: SnapshotSampling = SNAPSHOT_SAMPLING) -> str
     )
     return (
         f"{_PANEL_PYTHON} - <<'BRILLIANT_MQTT_SNAPSHOT'\n"
-        "import json, os, re, subprocess, time\n"
+        "import json, os, re, subprocess, sys, time\n"
+        "def fail(code, reason):\n"
+        "    sys.stderr.write(reason + '\\n')\n"
+        "    raise SystemExit(code)\n"
         "started = time.monotonic()\n"
         f"deadline = started + {float(sampling.deadline_seconds)!r}\n"
         f"window = {float(sampling.window_seconds)!r}\n"
@@ -1149,7 +1231,7 @@ def _layout_probe_command(sampling: SnapshotSampling = SNAPSHOT_SAMPLING) -> str
         f"services = {services!r}\n"
         "if os.path.lexists(current):\n"
         "    if not os.path.islink(current):\n"
-        "        raise SystemExit(41)\n"
+        "        fail(41, 'not_symlink')\n"
         "    layout = 'release_link'\n"
         "    target = os.readlink(current)\n"
         "    selections = []\n"
@@ -1174,7 +1256,7 @@ def _layout_probe_command(sampling: SnapshotSampling = SNAPSHOT_SAMPLING) -> str
         "            check=False, text=True, timeout=call_timeout,\n"
         "        )\n"
         "    except subprocess.TimeoutExpired:\n"
-        "        raise SystemExit(timing_exit)\n"
+        "        fail(timing_exit, 'call_timeout')\n"
         "enabled = {}\n"
         "for component_id, service_name in services:\n"
         "    value = systemctl('is-enabled', service_name).stdout.strip()\n"
@@ -1189,37 +1271,37 @@ def _layout_probe_command(sampling: SnapshotSampling = SNAPSHOT_SAMPLING) -> str
         "                   'static', 'transient'):\n"
         "        enabled[component_id] = False\n"
         "    else:\n"
-        "        raise SystemExit(45)\n"
+        "        fail(45, 'is_enabled_unexpected')\n"
         "names = tuple(service_name for _, service_name in services)\n"
         "def sample_round():\n"
         "    result = systemctl('show', '-p', 'ActiveState', '-p', 'SubState',\n"
         "                       '-p', 'NRestarts', *names)\n"
         "    output = result.stdout\n"
         "    if result.returncode != 0 or not output.endswith('\\n'):\n"
-        "        raise SystemExit(45)\n"
+        "        fail(45, 'systemctl_show_failed')\n"
         "    blocks = output[:-1].split('\\n\\n')\n"
         "    if len(blocks) != len(names):\n"
-        "        raise SystemExit(45)\n"
+        "        fail(45, 'systemctl_show_malformed')\n"
         "    readings = []\n"
         "    for block in blocks:\n"
         "        values = {}\n"
         "        for line in block.split('\\n'):\n"
         "            key, separator, value = line.partition('=')\n"
         "            if not separator or key not in properties or key in values:\n"
-        "                raise SystemExit(45)\n"
+        "                fail(45, 'systemctl_show_malformed')\n"
         "            values[key] = value\n"
         "        if len(values) != len(properties):\n"
-        "            raise SystemExit(45)\n"
+        "            fail(45, 'systemctl_show_malformed')\n"
         "        if values['ActiveState'] not in known_states:\n"
-        "            raise SystemExit(45)\n"
+        "            fail(45, 'systemctl_show_malformed')\n"
         "        if sub_state_pattern.fullmatch(values['SubState']) is None:\n"
-        "            raise SystemExit(45)\n"
+        "            fail(45, 'systemctl_show_malformed')\n"
         "        restarts = values['NRestarts']\n"
         # systemd prints an unset counter as `[not set]` (or nothing): unknown.
         "        if restarts in ('', '[not set]'):\n"
         "            restarts = ''\n"
         "        elif restarts_pattern.fullmatch(restarts) is None:\n"
-        "            raise SystemExit(45)\n"
+        "            fail(45, 'systemctl_show_malformed')\n"
         "        readings.append((values['ActiveState'], values['SubState'], restarts))\n"
         "    return readings\n"
         "samples = {component_id: [] for component_id, _ in services}\n"
@@ -1233,9 +1315,9 @@ def _layout_probe_command(sampling: SnapshotSampling = SNAPSHOT_SAMPLING) -> str
         "while True:\n"
         "    round_started = time.monotonic()\n"
         "    if round_started >= deadline:\n"
-        "        raise SystemExit(45)\n"
+        "        fail(45, 'deadline_exceeded')\n"
         "    if previous_round is not None and round_started - previous_round > maximum_gap:\n"
-        "        raise SystemExit(timing_exit)\n"
+        "        fail(timing_exit, 'sample_gap')\n"
         "    readings = sample_round()\n"
         "    for (component, _), reading in zip(services, readings):\n"
         "        if (reading[:2] not in (('active', 'running'), ('inactive', 'dead'))\n"
@@ -1247,9 +1329,9 @@ def _layout_probe_command(sampling: SnapshotSampling = SNAPSHOT_SAMPLING) -> str
         "    earliest_read = round_started if previous_round is None else previous_round\n"
         "    finished = time.monotonic()\n"
         "    if finished > deadline:\n"
-        "        raise SystemExit(45)\n"
+        "        fail(45, 'deadline_exceeded')\n"
         "    if finished - earliest_read > maximum_gap:\n"
-        "        raise SystemExit(timing_exit)\n"
+        "        fail(timing_exit, 'sample_gap')\n"
         "    previous_round = round_started\n"
         "    rounds += 1\n"
         "    for (component_id, _), reading in zip(services, readings):\n"
@@ -1286,7 +1368,10 @@ def _layout_probe_command(sampling: SnapshotSampling = SNAPSHOT_SAMPLING) -> str
 def _file_probe_command(path: str, maximum_bytes: int) -> str:
     return (
         f"{_PANEL_PYTHON} - <<'BRILLIANT_MQTT_FILE_SNAPSHOT'\n"
-        "import base64, errno, json, os, stat\n"
+        "import base64, errno, json, os, stat, sys\n"
+        "def fail(code, reason):\n"
+        "    sys.stderr.write(reason + '\\n')\n"
+        "    raise SystemExit(code)\n"
         f"path = {path!r}\n"
         f"maximum = {maximum_bytes}\n"
         "try:\n"
@@ -1302,17 +1387,17 @@ def _file_probe_command(path: str, maximum_bytes: int) -> str:
         "try:\n"
         "    metadata = os.fstat(descriptor)\n"
         "    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > maximum:\n"
-        "        raise SystemExit(42)\n"
+        "        fail(42, 'file_invalid')\n"
         "    chunks = []\n"
         "    remaining = metadata.st_size\n"
         "    while remaining:\n"
         "        chunk = os.read(descriptor, min(remaining, 65536))\n"
         "        if not chunk:\n"
-        "            raise SystemExit(43)\n"
+        "            fail(43, 'file_short_read')\n"
         "        chunks.append(chunk)\n"
         "        remaining -= len(chunk)\n"
         "    if os.read(descriptor, 1):\n"
-        "        raise SystemExit(44)\n"
+        "        fail(44, 'file_grew')\n"
         "finally:\n"
         "    os.close(descriptor)\n"
         "content = b''.join(chunks)\n"
@@ -1446,6 +1531,21 @@ def _parse_file_snapshot(raw: str, maximum_bytes: int) -> FileSnapshot | None:
     return FileSnapshot(content=content, mode=mode)
 
 
+async def _snapshot_probe_run(shell: PanelShell, command: str, step: str) -> RunResult:
+    """Run one snapshot probe step and attach its allowlisted refusal branch (#406)."""
+    try:
+        return await _provisioning_run(shell, command, "snapshot_probe_failed")
+    except PanelOpError as error:
+        if str(error).split(":", 1)[0] == "snapshot_probe_failed":
+            error.probe_detail = SnapshotProbeDetail(
+                step=step,
+                exit_status=error.exit_status,
+                transport_error=error.transport_error,
+                reason=_parse_probe_reason(error.stderr),
+            )
+        raise
+
+
 async def snapshot_panel(shell: PanelShell) -> PanelSnapshot:
     """Capture bounded, exact rollback state for the three fleet-owned services.
 
@@ -1456,11 +1556,7 @@ async def snapshot_panel(shell: PanelShell) -> PanelSnapshot:
     rollback waiting forever for its health. Missing agent files do not prove
     systemd absence: a loaded, disabled unit can still be auto-restarting.
     """
-    layout_result = await _provisioning_run(
-        shell,
-        SNAPSHOT_LAYOUT_COMMAND,
-        "snapshot_probe_failed",
-    )
+    layout_result = await _snapshot_probe_run(shell, SNAPSHOT_LAYOUT_COMMAND, "layout")
     layout_value = _json_object(
         layout_result.stdout,
         frozenset({"active_release_target", "enabled", "layout", "samples"}),
@@ -1510,7 +1606,7 @@ async def snapshot_panel(shell: PanelShell) -> PanelSnapshot:
 
     parsed_files: dict[str, FileSnapshot] = {}
     for key, command in SNAPSHOT_FILE_COMMANDS.items():
-        result = await _provisioning_run(shell, command, "snapshot_probe_failed")
+        result = await _snapshot_probe_run(shell, command, key)
         maximum = _MAX_VERSION_BYTES if key == "version" else MAX_SNAPSHOT_FILE_BYTES
         parsed = _parse_file_snapshot(result.stdout, maximum)
         if parsed is None:

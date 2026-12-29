@@ -3118,6 +3118,38 @@ def test_service_state_is_only_valid_for_a_snapshot_probe_refusal() -> None:
         PanelProvisioningError("snapshot_failed", service_state=service)
 
 
+async def test_snapshot_probe_refusal_preserves_probe_detail_and_logs_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#406: fresh onboarding logs and preserves allowlisted snapshot probe detail."""
+    harness = _Harness()
+    detail = panel_ops.SnapshotProbeDetail(step="layout", exit_status=46, reason="sample_gap")
+
+    async def failed(_shell: PanelShell) -> panel_ops.PanelSnapshot:
+        err = panel_ops.PanelOpError(
+            "snapshot_probe_failed", exit_status=46, stderr="SECRET 192.0.2.9"
+        )
+        err.probe_detail = detail
+        raise err
+
+    monkeypatch.setattr(harness.operations, "snapshot_panel", failed)
+    with caplog.at_level("WARNING"), pytest.raises(PanelProvisioningError) as raised:
+        await harness.provisioner().async_install(_request(), _fleet(), harness.progress)
+
+    assert raised.value.code == "snapshot_probe_failed"
+    assert raised.value.service_state is None
+    assert raised.value.probe_detail == detail
+    assert "SECRET" not in repr(raised.value)
+    assert "192.0.2.9" not in caplog.text
+    assert "SECRET" not in caplog.text
+    assert "step=layout" in caplog.text
+    assert "exit_status=46" in caplog.text
+    assert "reason=sample_gap" in caplog.text
+
+    with pytest.raises(ValueError, match="invalid_panel_provisioning_error_code"):
+        PanelProvisioningError("snapshot_failed", probe_detail=detail)
+
+
 async def test_cancelling_install_waiter_preserves_shared_lock_owner() -> None:
     harness = _Harness()
     lock = asyncio.Lock()
