@@ -27,16 +27,20 @@ panel. The public stable release remains `v0.12.3` while live qualification
   level of detail already provided for discard proofs (which now also pick up
   the probe's reason token alongside exit codes 41–46) (#406, #407).
 - **Integration:** accept panel health reports as old as the panel's own resync
-  window and show a dropped update once without claiming it never started (#219, #403).
+  window (capped at 3,660 s) and show a dropped update once without claiming it
+  never started (#219, #403).
 - **Integration:** allow a removed panel to be added again during its retained
-  soak window, preserve its mesh opt-out, and reload the fleet cleanly (#226, #400).
+  soak window, preserve its mesh opt-out, and reload the fleet cleanly; custom
+  poll/resync intervals, feature overrides, and optional-component selections
+  are not restored automatically (#226, #400).
 - **Integration:** restart a running but offline bridge during a manual repair (#391, #402).
 - **Agent:** allow a mesh leader without a usable mesh view to step aside based
   on mesh state and let a recovered panel lead again without an hour-long wait
   (#390, #397, #399).
-- **Agent:** keep panels online when Atmosphere fails to start within two minutes,
-  bound virtual-slider startup, and harden rare silent-bus paths in sliders and
-  the scene bridge (#391, #394, #396, #398, #401).
+- **Agent:** continue bringing the panel online without Atmosphere (removing
+  Atmosphere entities while it is not running) if Atmosphere fails to start
+  within two minutes, bound virtual-slider startup, and harden rare silent-bus
+  paths in sliders and the scene bridge (#391, #394, #396, #398, #401).
 
 ## [0.18.8] - 2026-12-24
 
@@ -2089,7 +2093,8 @@ panel redeploy is needed.
 - JoyfulHouse OSS docs standard: LICENSE (MIT), INSTALL.md, CHANGELOG.md,
   FUNDING.yml, CODEOWNERS, and the canonical `docs/` set.
 
-[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.8...HEAD
+[Unreleased]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.9...HEAD
+[0.18.9]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.8...v0.18.9
 [0.18.8]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.7...v0.18.8
 [0.18.7]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.6...v0.18.7
 [0.18.6]: https://github.com/joyfulhouse/brilliant-mqtt/compare/v0.18.5...v0.18.6
