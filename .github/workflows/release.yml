@@ -44,7 +44,7 @@ jobs:
       - name: Build the separate offscreen client and review inventory
         run: uv run --frozen python -m tools.build_kiosk_client kiosk-preview
       - name: Upload the integration, voice and offscreen preview assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: true
           files: |
