@@ -34,13 +34,14 @@ panel. The public stable release remains `v0.12.3` while live qualification
   poll/resync intervals, feature overrides, and optional-component selections
   are not restored automatically (#226, #400).
 - **Integration:** restart a running but offline bridge during a manual repair (#391, #402).
-- **Agent:** allow a mesh leader without a usable mesh view to step aside based
-  on mesh state and let a recovered panel lead again without an hour-long wait
-  (#390, #397, #399).
+- **Agent:** a mesh leader without a usable mesh view now makes room for another
+  panel based on mesh state, and can lead again once it has recovered (#390,
+  #397, #399).
 - **Agent:** continue bringing the panel online without Atmosphere (removing
-  Atmosphere entities while it is not running) if Atmosphere fails to start
-  within two minutes, bound virtual-slider startup, and harden rare silent-bus
-  paths in sliders and the scene bridge (#391, #394, #396, #398, #401).
+  Atmosphere entities while it is not running) after repeated failed starts over
+  two minutes (Atmosphere is off by default), bound virtual-slider startup, and
+  harden rare silent-bus paths in sliders and the scene bridge (#391, #394,
+  #396, #398, #401).
 
 ## [0.18.8] - 2026-12-24
 
