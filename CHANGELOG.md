@@ -13,8 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `snapshot_probe_failed`, log a secret-free warning and record the allowlisted
   refusing branch (`step`, `exit_status`, `transport_error`, and `reason`) under
   `add_panel_blockers.last_failure.probe_detail` in diagnostics, matching the
-  level of detail already provided for discard proofs (which now also append the
-  allowlisted reason token alongside exit codes 41–46) (#406).
+  level of detail already provided for discard proofs (which now also pick up
+  the probe's reason token alongside exit codes 41–46) (#406).
 
 ## [0.18.8] - 2026-12-24
 

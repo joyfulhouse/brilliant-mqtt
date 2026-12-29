@@ -560,9 +560,10 @@ Home Assistant logs one secret-free warning naming the allowlisted probe `step`
 `deadline_exceeded`, `call_timeout`, `sample_gap`, `file_invalid`,
 `file_short_read`, `file_grew`, or `unsettled_service`), and records the same
 bounded object under `add_panel_blockers.last_failure.probe_detail` in
-diagnostics (#406). Discard proofs also include the allowlisted reason token
-alongside the exit status (for example `exit 46: call_timeout`). No addresses,
-credentials, or raw command output are exported.
+diagnostics (#406). No addresses, credentials, or raw command output are
+exported in onboarding diagnostics or logs. Discard proofs also pick up the
+probe's stderr token alongside exit codes 41–46 (for example
+`exit 46: call_timeout`, alongside their existing redacted-stderr fallback).
 
 If Add Brilliant panel is interrupted after activation but before Home Assistant
 created the panel entry, the execution journal stays at an onboarding phase such
