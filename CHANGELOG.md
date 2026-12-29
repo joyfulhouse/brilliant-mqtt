@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.9] - 2026-12-29
+
+Pre-release. Integration and panel agent 0.18.9 use ordinal 24. Voice stays at
+0.1.1 and the separate preview client stays at 0.1.1. On the panel the bridge
+itself changes; the bus watchdog, Wi-Fi watchdog and other components are
+unchanged.
+
+These fixes were verified in simulations and unit tests, not yet on a real
+panel. The public stable release remains `v0.12.3` while live qualification
+(#164) is outstanding.
+
 ### Fixed
 
 - **Integration:** when fresh onboarding (`Add Brilliant panel`) refuses with
@@ -14,7 +25,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusing branch (`step`, `exit_status`, `transport_error`, and `reason`) under
   `add_panel_blockers.last_failure.probe_detail` in diagnostics, matching the
   level of detail already provided for discard proofs (which now also pick up
-  the probe's reason token alongside exit codes 41–46) (#406).
+  the probe's reason token alongside exit codes 41–46) (#406, #407).
+- **Integration:** accept panel health reports as old as the panel's own resync
+  window and show a dropped update once without claiming it never started (#219, #403).
+- **Integration:** allow a removed panel to be added again during its retained
+  soak window, preserve its mesh opt-out, and reload the fleet cleanly (#226, #400).
+- **Integration:** restart a running but offline bridge during a manual repair (#391, #402).
+- **Agent:** allow a mesh leader without a usable mesh view to step aside based
+  on mesh state and let a recovered panel lead again without an hour-long wait
+  (#390, #397, #399).
+- **Agent:** keep panels online when Atmosphere fails to start within two minutes,
+  bound virtual-slider startup, and harden rare silent-bus paths in sliders and
+  the scene bridge (#391, #394, #396, #398, #401).
 
 ## [0.18.8] - 2026-12-24
 
