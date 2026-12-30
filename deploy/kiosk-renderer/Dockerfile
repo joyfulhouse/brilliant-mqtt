@@ -1,4 +1,4 @@
-FROM python:3.13-slim-trixie
+FROM python:3.15-slim-trixie
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright \
     PATH="/opt/preview/bin:${PATH}" \
